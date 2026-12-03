@@ -100,7 +100,7 @@ final class AppDelegate: NSObject { @objc func forceQuit() {} }
             precondition(fields["mouse_input"] as? String == "standard","\(fields)")
             // Every report (REC-63); 1.6.4 removed the setting that lowered it (REC-83).
             precondition(fields["mouse_rate"] as? String == "all","\(fields)")
-            // Faster key response (Settings › Advanced, PR #73): experimental, off by default.
+            // Faster key response (Settings › General › Mouse, PR #73): experimental, off by default.
             precondition(fields["faster_keys"] as? String == "off","\(fields)")
             precondition(["allowed","denied","undecided"].contains(fields["input_monitoring"] as? String ?? ""),"\(fields)")
             // Discord (DiscordFeature.swift, schema 7): off until the player turns it on, no Discord talked to here, and never what the card shows.

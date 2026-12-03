@@ -351,7 +351,7 @@
 +NSWindow *macdrv_v1_canvas_owner(NSWindow *window);
 --- /dev/null
 +++ b/dlls/winemac.drv/cocoa_v1.m
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,553 @@
 +/* Fixed logical game canvas inside native macOS fullscreen.
 + * The normal Wine coordinate system and native display mode remain unchanged
 + * for unregistered windows. All geometry state is owned by the Cocoa thread.
@@ -380,6 +380,10 @@
 +    /* Overlay presentation window state (see overlayAttach). */
 +    NSWindow *overlay;
 +    NSView *metalView;
++    /* The empty overlay is on screen and the view moves in at the end of overlayHostDelay
++       (overlayAttach); the serial tells a stale delayed step from the current one. */
++    BOOL overlayPending;
++    unsigned overlaySerial;
 +    NSRect savedMetalFrame;
 +    NSUInteger savedMetalAutoresizing;
 +    BOOL overlayActive;
@@ -397,10 +401,12 @@
 + * the canvas is fullscreen the game's Metal view is therefore hosted in such a
 + * window, placed over the Wine window's content area: never key, ignoring
 + * mouse events, so the Wine window keeps focus, input, cursor clipping and the
-+ * input mapping. It is a standalone window above the menu bar level that joins
-+ * the fullscreen space (a child window or a normal-level auxiliary window in
-+ * the space is displayed but Core Animation reports no presentation times for
-+ * it, measured 2026-09-13), shown only while the Wine window has focus. The
++ * input mapping. It is a standalone window above the menu bar level in the
++ * fullscreen space, shown only while the Wine window has focus. (On 2026-09-13
++ * child and normal-level windows got no presentation times; that was the layer
++ * moved into a window ordered in at the same moment, see overlayHostDelay. With
++ * that fixed they present, but only the menu bar level gets the direct path on
++ * the built-in display.) The
 + * first such window created for a fullscreen space never reports presentation
 + * times while every later one does (probe and fixture, 2026-09-13), so a
 + * throwaway window is created first and each attach uses a fresh overlay. The view returns to the Wine
@@ -432,8 +438,11 @@
 +    [overlay setIgnoresMouseEvents:YES];
 +    [overlay setAnimationBehavior:NSWindowAnimationBehaviorNone];
 +    [overlay setLevel:NSMainMenuWindowLevel + 1];
-+    [overlay setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
-+                                    NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle];
++    /* Only in the Space it is ordered into, the game's fullscreen Space (overlayAttach orders it in
++       only while the game is in front), so it slides away with that Space. Joining all Spaces and
++       staying put kept it over the Space the player swiped to until focus moved; the menu bar
++       level alone gives the direct path (display_path_probe allspaces=0, 2026-11-30). */
++    [overlay setCollectionBehavior:NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle];
 +    overlay.contentView.wantsLayer = YES;
 +    overlay.contentView.layer.backgroundColor = NSColor.blackColor.CGColor;
 +    return overlay;
@@ -529,6 +538,12 @@
 +static void overlayObserve(void);
 +
 +static void overlayDetach(WineWindow *window, OWCanvas *state) {
++    if (state->overlayPending) {
++        state->overlayPending = NO;
++        state->overlaySerial++;
++        [state->overlay orderOut:nil];
++        record(window, "overlay_cancelled");
++    }
 +    if (!state->overlayActive) return;
 +    NSView *view = state->metalView;
 +    [state->overlay orderOut:nil];
@@ -545,20 +560,17 @@
 +    record(window, "overlay_detached");
 +}
 +
-+static void overlayAttach(WineWindow *window, OWCanvas *state) {
-+    if (!overlayEnabled() || !state->active || state->transitioning) return;
-+    NSView *view = clientMetalView(state);
-+    if (state->overlayActive) {
-+        if (!view) return;
-+        /* A new swapchain view appeared while the overlay held the old one. */
-+        overlayDetach(window, state);
-+    }
-+    if (!view || view.superview != state->client) return;
-+    NSRect content = [window contentRectForFrameRect:window.frame];
-+    overlayWarmUp(content);
-+    [state->overlay release];
-+    state->overlay = makeOverlayWindow(content);
-+    overlayObserve();
++/* The overlay window must already be on screen when the game's layer moves into it. Moved
++ * into a window ordered in at the same time, a layer that had been presenting in the Wine
++ * window gets no presentation times from Core Animation and its drawables come at 120 a
++ * second whatever the display (tests/presentation/display_path_probe.m: hostorderfirst,
++ * 2026-11-30; 16 ms was enough, none was not, the warm-up window alone did not help). So the
++ * empty overlay is ordered in first and the view follows after this delay, if the canvas is
++ * still fullscreen, focused and showing the same view. */
++static const double overlayHostDelay = 0.1;
++
++static void overlayHost(WineWindow *window, OWCanvas *state, NSView *view) {
++    state->overlayPending = NO;
 +    state->metalView = [view retain];
 +    state->savedMetalFrame = view.frame;
 +    state->savedMetalAutoresizing = view.autoresizingMask;
@@ -567,14 +579,53 @@
 +    [state->overlay.contentView addSubview:view];
 +    state->overlayActive = YES;
 +    overlayLayout(window, state);
-+    if (window.isKeyWindow) [state->overlay orderFrontRegardless];
++    [state->overlay orderFrontRegardless];
 +    record(window, "overlay_attached");
 +}
 +
++static void overlayAttach(WineWindow *window, OWCanvas *state) {
++    if (!overlayEnabled() || !state->active || state->transitioning) return;
++    NSView *view = clientMetalView(state);
++    if (state->overlayActive) {
++        if (!view) return;
++        /* A new swapchain view appeared while the overlay held the old one. */
++        overlayDetach(window, state);
++    }
++    if (state->overlayPending) return;
++    /* Only in front: the overlay is never shown for a window the player has left. */
++    if (!view || view.superview != state->client || !NSApp.isActive || !window.isKeyWindow) return;
++    NSRect content = [window contentRectForFrameRect:window.frame];
++    overlayWarmUp(content);
++    [state->overlay release];
++    state->overlay = makeOverlayWindow(content);
++    overlayObserve();
++    [state->overlay orderFrontRegardless];
++    state->overlayPending = YES;
++    unsigned serial = ++state->overlaySerial;
++    record(window, "overlay_ordered");
++    [window retain];
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(overlayHostDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
++        OWCanvas *now = canvas(window);
++        if (now && now->overlayPending && now->overlaySerial == serial) {
++            NSView *current = clientMetalView(now);
++            if (now->active && !now->transitioning && NSApp.isActive && window.isKeyWindow &&
++                current == view && current.superview == now->client)
++                overlayHost(window, now, current);
++            else
++                overlayDetach(window, now);  /* cancels: the next layout or focus starts again */
++        }
++        [window release];
++    });
++}
++
++/* Leaving gives the view back to the Wine window; coming back attaches it again in two steps
++ * (overlayAttach). Re-showing an overlay that kept the layer while hidden is the same move
++ * into a window ordered in at once. */
 +static void overlayFocus(WineWindow *window, OWCanvas *state, BOOL focused) {
-+    if (!state->overlayActive) return;
-+    if (focused) { overlayLayout(window, state); [state->overlay orderFrontRegardless]; }
-+    else [state->overlay orderOut:nil];
++    if (focused) {
++        if (state->overlayActive) { overlayLayout(window, state); [state->overlay orderFrontRegardless]; }
++        else overlayAttach(window, state);
++    } else overlayDetach(window, state);
 +}
 +
 +/* Cmd-Tab and hide/unhide: the overlay is removed when the application
@@ -586,7 +637,7 @@
 +static void overlayReactivate(void) {
 +    for (NSWindow *candidate in NSApp.windows) {
 +        OWCanvas *state = [candidate isKindOfClass:WineWindow.class] ? canvas((WineWindow *)candidate) : nil;
-+        if (!state || !state->overlayActive) continue;
++        if (!state || !state->active) continue;
 +        if (NSApp.isActive && NSApp.keyWindow == nil && candidate.isVisible) [candidate makeKeyAndOrderFront:nil];
 +        overlayFocus((WineWindow *)candidate, state, NSApp.isActive && candidate.isKeyWindow);
 +    }
@@ -595,7 +646,7 @@
 +static void overlayDeactivate(void) {
 +    for (NSWindow *candidate in NSApp.windows) {
 +        OWCanvas *state = [candidate isKindOfClass:WineWindow.class] ? canvas((WineWindow *)candidate) : nil;
-+        if (state && state->overlayActive) overlayFocus((WineWindow *)candidate, state, NO);
++        if (state && (state->overlayActive || state->overlayPending)) overlayFocus((WineWindow *)candidate, state, NO);
 +    }
 +}
 +

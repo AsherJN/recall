@@ -48,7 +48,7 @@
    "url": "https://media.codeweavers.com/pub/crossover/source/crossover-sources-26.3.0.tar.gz",
    "license": "LGPL-2.1-or-later plus component notices",
    "patch": "patches/wine-v1-canvas.patch",
-   "patch_sha256": "33d57c155761838988d98777a7cddb1b2d00417d07b2e19ca9533221aa9b6f65",
+   "patch_sha256": "9330cab51c59edbd5b8e992f7ba3b71b2dac7ecd2bd50bc4ad1d9cb629441eb4",
    "additional_patch": "patches/wine-mouselook.patch",
    "additional_patch_sha256": "4e9d4ab2aff6ec38b03100d4802d2764efe1e33caf151cdb4c5de7a8dfa3dfdb",
    "additional_patch_applies_after": "patches/wine-v1-canvas.patch",
@@ -67,15 +67,47 @@
     },
     {
      "patch": "patches/wine-winemac-activation.patch",
-     "sha256": "6689832868fcab1194c11b0ac8cf89e335c396fe06ba5f386f99147e279621e4"
+     "sha256": "40d8586149d0e68fbc42294d0d29206952021d637dfc84be4d55ff1a15b3e00f"
     },
     {
      "patch": "patches/wine-audio-devices.patch",
      "sha256": "a75446af346c92362afb277cdc8d8a542629c02ad7d7512c7aaa60a42956d225"
     },
     {
+     "patch": "patches/wine-coreaudio-headphone-surround.patch",
+     "sha256": "25f5a9aa8ab98e329b43c2ad7a41374dcb4cf547bc55ca332977e9423c32315b"
+    },
+    {
+     "patch": "patches/wine-coreaudio-surround-headphones-only.patch",
+     "sha256": "c6278a4017a786086fb0750d3edec385aa288a8e42b2d92050e70e41516a73f7"
+    },
+    {
+     "patch": "patches/wine-coreaudio-svallaudio-bypass.patch",
+     "sha256": "310e77dd4c5b22c1637af9bb8fd29fabf540e75746926c7c1a62fa1fea19b172"
+    },
+    {
      "patch": "patches/wine-service-security.patch",
      "sha256": "964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25"
+    },
+    {
+     "patch": "patches/wine-winemac-game-shortcuts.patch",
+     "sha256": "eb2c666bb28aaf40e5d7829d8429a82c83d75ee05cb506a31aa1c4a418adb887"
+    },
+    {
+     "patch": "patches/wine-winebus-xinput-any-pad.patch",
+     "sha256": "b6cf1700cbe8767e5a4bd7370703f8b3c6f0b041108d9b211e1b50c822020f29"
+    },
+    {
+     "patch": "patches/wine-xinput-hotplug-check.patch",
+     "sha256": "a1a8541750040ba59a83a0104fdc7ca453d19becae2dfe57323e05b23427b90d"
+    },
+    {
+     "patch": "patches/wine-macos-avx-signal-context.patch",
+     "sha256": "45b991e4766fef92b369f4493f39b801fba95a7bf0edfdd140cfa5d22742e443"
+    },
+    {
+     "patch": "patches/wine-socket-recvtos-cmsg.patch",
+     "sha256": "c53c5097297ed54da2fa30924f6e947ad4ff09a89208483b49cb6352630a8957"
     },
     {
      "patch": "patches/wine-media-foundation.patch",
@@ -151,7 +183,7 @@
   },
   {
    "path": "patches/wine-v1-canvas.patch",
-   "sha256": "33d57c155761838988d98777a7cddb1b2d00417d07b2e19ca9533221aa9b6f65"
+   "sha256": "9330cab51c59edbd5b8e992f7ba3b71b2dac7ecd2bd50bc4ad1d9cb629441eb4"
   },
   {
    "path": "patches/wine-mouselook.patch",
@@ -191,15 +223,47 @@
   },
   {
    "path": "patches/wine-winemac-activation.patch",
-   "sha256": "6689832868fcab1194c11b0ac8cf89e335c396fe06ba5f386f99147e279621e4"
+   "sha256": "40d8586149d0e68fbc42294d0d29206952021d637dfc84be4d55ff1a15b3e00f"
   },
   {
    "path": "patches/wine-audio-devices.patch",
    "sha256": "a75446af346c92362afb277cdc8d8a542629c02ad7d7512c7aaa60a42956d225"
   },
   {
+   "path": "patches/wine-coreaudio-headphone-surround.patch",
+   "sha256": "25f5a9aa8ab98e329b43c2ad7a41374dcb4cf547bc55ca332977e9423c32315b"
+  },
+  {
+   "path": "patches/wine-coreaudio-surround-headphones-only.patch",
+   "sha256": "c6278a4017a786086fb0750d3edec385aa288a8e42b2d92050e70e41516a73f7"
+  },
+  {
+   "path": "patches/wine-coreaudio-svallaudio-bypass.patch",
+   "sha256": "310e77dd4c5b22c1637af9bb8fd29fabf540e75746926c7c1a62fa1fea19b172"
+  },
+  {
    "path": "patches/wine-service-security.patch",
    "sha256": "964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25"
+  },
+  {
+   "path": "patches/wine-winemac-game-shortcuts.patch",
+   "sha256": "eb2c666bb28aaf40e5d7829d8429a82c83d75ee05cb506a31aa1c4a418adb887"
+  },
+  {
+   "path": "patches/wine-winebus-xinput-any-pad.patch",
+   "sha256": "b6cf1700cbe8767e5a4bd7370703f8b3c6f0b041108d9b211e1b50c822020f29"
+  },
+  {
+   "path": "patches/wine-xinput-hotplug-check.patch",
+   "sha256": "a1a8541750040ba59a83a0104fdc7ca453d19becae2dfe57323e05b23427b90d"
+  },
+  {
+   "path": "patches/wine-macos-avx-signal-context.patch",
+   "sha256": "45b991e4766fef92b369f4493f39b801fba95a7bf0edfdd140cfa5d22742e443"
+  },
+  {
+   "path": "patches/wine-socket-recvtos-cmsg.patch",
+   "sha256": "c53c5097297ed54da2fa30924f6e947ad4ff09a89208483b49cb6352630a8957"
   },
   {
    "path": "patches/wine-media-foundation.patch",

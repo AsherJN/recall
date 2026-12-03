@@ -1,0 +1,232 @@
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index 4821511..e2414e5 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -45,6 +45,7 @@
+ #include <unistd.h>
+ #include <dlfcn.h>
+ #include <pthread.h>
++#include <pwd.h>
+ 
+ #include <CoreAudio/CoreAudio.h>
+ #include <AudioToolbox/AudioFormat.h>
+@@ -109,6 +110,8 @@ struct coreaudio_stream
+     WAVEFORMATEX *fmt;
+     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
+     struct binaural *binaural;
++    /* bypassing SvallAudio: opened on the headphones it plays on instead of on SvallAudio */
++    BOOL bypass;
+ };
+ 
+ /* Headphone surround (WINE_HEADPHONE_SURROUND=1): a stereo output device is offered to
+@@ -629,19 +632,143 @@ static BOOL macos_says_headphones(AudioDeviceID dev)
+     return yes;
+ }
+ 
++static int svallaudio_marked_headphones(const char *uid);
++
+ static BOOL device_is_headphones(AudioDeviceID dev)
+ {
+     char *uid = device_uid(dev);
+-    int marked = output_marked_headphones(uid);
+-    BOOL yes = marked >= 0 ? marked : macos_says_headphones(dev);
++    int marked = output_marked_headphones(uid), shared = marked >= 0 ? -1 : svallaudio_marked_headphones(uid);
++    BOOL yes = marked >= 0 ? marked : shared >= 0 ? shared : macos_says_headphones(dev);
+     TRACE("output %s: %s (%s)\n", debugstr_a(uid), yes ? "headphones" : "not headphones",
+-          marked >= 0 ? "marked in Recall" : "detected");
++          marked >= 0 ? "marked in Recall" : shared >= 0 ? "marked in SvallAudio" : "detected");
+     free(uid);
+     return yes;
+ }
+ 
++/* SvallAudio (a Mac app with its own driver, from SteamDriver): a 7.1 output device, "SvallAudio",
++ * that renders everything the Mac plays for headphones, about 12 ms later than headphone surround
++ * here. Its folder, ~/Library/Application Support/SvallAudio, holds which outputs are headphones
++ * (outputs.json, {"<UID>": "headphones" | "not-headphones"}) and the headphones it plays on
++ * (svallaudio/output.json). Wine's HOME is Recall's own folder, so the user's home comes from the
++ * password database. */
++static const char svallaudio_uid[] = "SvallAudio_UID";
++
++static char *svallaudio_path(const char *rel)
++{
++    struct passwd *pw = getpwuid(getuid());
++    char *path;
++    size_t len;
++    if(!pw || !pw->pw_dir || !(path = malloc(len = strlen(pw->pw_dir) + strlen(rel) + 48))) return NULL;
++    snprintf(path, len, "%s/Library/Application Support/SvallAudio/%s", pw->pw_dir, rel);
++    return path;
++}
++
++static char *read_small_file(const char *path)
++{
++    char *text = NULL;
++    long size;
++    FILE *f;
++    if(!path || !(f = fopen(path, "rb"))) return NULL;
++    fseek(f, 0, SEEK_END);
++    size = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    if(size > 0 && size < (1 << 20) && (text = malloc(size + 1)) && fread(text, 1, size, f) == (size_t)size) text[size] = 0;
++    else { free(text); text = NULL; }
++    fclose(f);
++    return text;
++}
++
++/* 1: SvallAudio's list says headphones, 0: not headphones, -1: not listed (or no SvallAudio) */
++static int svallaudio_marked_headphones(const char *uid)
++{
++    char *path = svallaudio_path("outputs.json"), *text = read_small_file(path), *key = NULL, *at, *end;
++    int result = -1;
++
++    free(path);
++    if(!text || !uid || !(key = malloc(strlen(uid) + 3))) goto done;
++    snprintf(key, strlen(uid) + 3, "\"%s\"", uid);
++    if(!(at = strstr(text, key))) goto done;
++    at += strlen(key);
++    while(*at == ' ' || *at == '\t' || *at == '\n' || *at == '\r') at++;
++    if(*at++ != ':') goto done;
++    while(*at == ' ' || *at == '\t' || *at == '\n' || *at == '\r') at++;
++    if(*at++ != '"' || !(end = strchr(at, '"'))) goto done;
++    if(end - at == 10 && !strncmp(at, "headphones", 10)) result = 1;
++    else if(end - at == 14 && !strncmp(at, "not-headphones", 14)) result = 0;
++done:
++    free(key);
++    free(text);
++    return result;
++}
++
++static BOOL is_svallaudio(AudioDeviceID dev)
++{
++    char *uid = device_uid(dev);
++    BOOL yes = uid && !strcmp(uid, svallaudio_uid);
++    free(uid);
++    return yes;
++}
++
++/* The headphones SvallAudio plays on; kAudioObjectUnknown when it names none that exists. */
++static AudioDeviceID svallaudio_output(void)
++{
++    char *path = svallaudio_path("svallaudio/output.json"), *text = read_small_file(path), *at, *end;
++    AudioDeviceID id = kAudioObjectUnknown;
++
++    free(path);
++    if(text && (at = strstr(text, "\"output\"")) && (at = strchr(at + 8, ':')) && (at = strchr(at, '"')) && (end = strchr(++at, '"'))){
++        AudioObjectPropertyAddress addr = {kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
++        CFStringRef uid;
++        UInt32 n = sizeof(id);
++        *end = 0;
++        if((uid = CFStringCreateWithCString(NULL, at, kCFStringEncodingUTF8))){
++            if(AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, sizeof(uid), &uid, &n, &id) != noErr) id = kAudioObjectUnknown;
++            CFRelease(uid);
++        }
++    }
++    free(text);
++    return id;
++}
++
++/* Bypassing SvallAudio: with headphone surround on, a render stream opened on SvallAudio plays on
++ * the headphones SvallAudio plays on instead, rendered by headphone surround here, ~12 ms sooner.
++ * Everything else the Mac plays still goes through SvallAudio. While one plays,
++ * SvallAudio/games/bypass/<pid> holds the program's name, which SvallAudio shows. */
++static AudioDeviceID svallaudio_bypass_target(EDataFlow flow, AudioDeviceID dev)
++{
++    if(flow != eRender || !headphone_surround() || dev == kAudioObjectUnknown || !is_svallaudio(dev)) return kAudioObjectUnknown;
++    return svallaudio_output();
++}
++
++static pthread_mutex_t bypass_lock = PTHREAD_MUTEX_INITIALIZER;
++static unsigned int bypass_count;
++
++static void bypass_note(BOOL on, const WCHAR *name)
++{
++    char rel[64], *path, text[256] = "";
++    FILE *f;
++
++    snprintf(rel, sizeof(rel), "games/bypass/%d", (int)getpid());
++    if(!(path = svallaudio_path(rel))) return;
++    if(on){
++        char *games = svallaudio_path("games"), *dir = svallaudio_path("games/bypass");
++        if(games) mkdir(games, 0755);
++        if(dir) mkdir(dir, 0755);
++        free(games);
++        free(dir);
++        if(name){
++            DWORD len = 0;
++            while(name[len]) len++;   /* WCHAR is 16-bit here: not the C library's wcslen */
++            ntdll_wcstoumbs(name, len, text, sizeof(text) - 1, FALSE);
++        }
++        if((f = fopen(path, "w"))){ fputs(text[0] ? text : "Overwatch", f); fclose(f); }
++    }else
++        unlink(path);
++    free(path);
++}
++
+ /* Whether a render stream in this format on this device is played as headphone surround. */
+-static BOOL binaural_wanted(EDataFlow flow, AudioDeviceID device, const WAVEFORMATEX *fmt)
++static BOOL binaural_wanted_on(EDataFlow flow, AudioDeviceID device, const WAVEFORMATEX *fmt, BOOL headphones)
+ {
+     BOOL is_float;
+     UINT dev_channels;
+@@ -651,7 +778,12 @@ static BOOL binaural_wanted(EDataFlow flow, AudioDeviceID device, const WAVEFORM
+     if(!binaural_bytes(fmt, &is_float) || fmt->nBlockAlign != fmt->nChannels * binaural_bytes(fmt, &is_float))
+         return FALSE;
+     dev_channels = device_channel_count(device, flow);
+-    return dev_channels > 0 && dev_channels <= 2 && device_is_headphones(device);
++    return dev_channels > 0 && dev_channels <= 2 && (headphones || device_is_headphones(device));
++}
++
++static BOOL binaural_wanted(EDataFlow flow, AudioDeviceID device, const WAVEFORMATEX *fmt)
++{
++    return binaural_wanted_on(flow, device, fmt, FALSE);
+ }
+ 
+ static enum surround_pos binaural_position(DWORD bit, DWORD mask)
+@@ -1409,6 +1541,14 @@ static NTSTATUS unix_create_stream(void *args)
+     stream->period = params->period;
+     stream->period_frames = muldiv(params->period, stream->fmt->nSamplesPerSec, 10000000);
+     stream->dev_id = dev_id_from_device(params->device);
++    {
++        AudioDeviceID to = svallaudio_bypass_target(params->flow, stream->dev_id);
++        if(to != kAudioObjectUnknown){
++            TRACE("bypassing SvallAudio: on device %u\n", (unsigned int)to);
++            stream->dev_id = to;
++            stream->bypass = TRUE;
++        }
++    }
+     stream->device_serial = __atomic_load_n(&device_listed_serial, __ATOMIC_ACQUIRE);
+     stream->flow = params->flow;
+     stream->flags = params->flags;
+@@ -1423,7 +1563,7 @@ static NTSTATUS unix_create_stream(void *args)
+         goto end;
+     }
+ 
+-    if(binaural_wanted(stream->flow, stream->dev_id, stream->fmt)){
++    if(binaural_wanted_on(stream->flow, stream->dev_id, stream->fmt, stream->bypass)){
+         stream->binaural = binaural_create(stream->fmt);
+         TRACE("headphone surround for this %u-channel stream\n", stream->fmt->nChannels);
+     }
+@@ -1504,6 +1644,11 @@ end:
+     } else {
+         *params->channel_count = params->fmt->nChannels;
+         *params->stream = (stream_handle)(UINT_PTR)stream;
++        if(stream->bypass){
++            pthread_mutex_lock(&bypass_lock);
++            if(!bypass_count++) bypass_note(TRUE, params->name);
++            pthread_mutex_unlock(&bypass_lock);
++        }
+     }
+ 
+     return STATUS_SUCCESS;
+@@ -1521,6 +1666,12 @@ static NTSTATUS unix_release_stream( void *args )
+         NtClose(params->timer_thread);
+     }
+ 
++    if(stream->bypass){
++        pthread_mutex_lock(&bypass_lock);
++        if(!--bypass_count) bypass_note(FALSE, NULL);
++        pthread_mutex_unlock(&bypass_lock);
++    }
++
+     if(stream->unit){
+         AudioOutputUnitStop(stream->unit);
+         AudioComponentInstanceDispose(stream->unit);

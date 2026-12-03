@@ -103,6 +103,21 @@ final class AppModel {
     var fasterKeys=UserDefaults.standard.bool(forKey:"fasterKeys") {
         didSet { UserDefaults.standard.set(fasterKeys,forKey:"fasterKeys") }
     }
+    /// Headphone surround (Settings › Audio, experimental; worker: launch --surround; from
+    /// SteamDriver, @Seglats): Wine's Core Audio driver offers a stereo output to Overwatch as 7.1
+    /// and renders every speaker for headphones with measured head responses
+    /// (patches/wine-coreaudio-headphone-surround.patch). Off by default. Like the HUD, Battle.net
+    /// carries it from when it opens.
+    var headphoneSurround=UserDefaults.standard.bool(forKey:"headphoneSurround") {
+        didSet { UserDefaults.standard.set(headphoneSurround,forKey:"headphoneSurround") }
+    }
+    /// Key combos (Settings › General, KeyOverridesSheet; worker: launch --shortcuts, from SteamDriver,
+    /// @Seglats): macOS system shortcuts that go to Overwatch instead of macOS while it's in front, as
+    /// "ctrl+space". Empty by default: nothing is overridden until the player adds one. Like the HUD,
+    /// Battle.net carries it from when it opens.
+    var keyOverrides=(UserDefaults.standard.stringArray(forKey:"keyOverrides") ?? []).filter(KeyOverrides.valid) {
+        didSet { UserDefaults.standard.set(keyOverrides,forKey:"keyOverrides") }
+    }
     /// MetalFX upscaling (worker: launch --metalfx, portable_metalfx.h): Overwatch offers NVIDIA
     /// DLSS in its Video settings, and Recall runs it on Apple's MetalFX. Off by default. Like the
     /// HUD, Battle.net carries it from when it opens.
@@ -1341,7 +1356,7 @@ final class AppModel {
         do {
             launchEvents=try await service.run("launch",(play ? ["--play","1"] : [])+["--metal-hud",metalHUD ? "1" : "0",
                 "--metalfx",metalFXUpscaling ? "1" : "0","--sharpening",metalFXSharpening.rawValue,"--game-mode",gameMode ? "1" : "0",
-                "--mouse",mouseInput.rawValue,"--faster-keys",fasterKeys ? "1" : "0"] +
+                "--mouse",mouseInput.rawValue,"--faster-keys",fasterKeys ? "1" : "0","--surround",headphoneSurround ? "1" : "0","--shortcuts",keyOverrides.joined(separator:",")] +
                 logging.launchArguments(custom:loggingCustom) +
                 (rendererLines.isEmpty ? [] : ["--renderer-custom",rendererLines.joined(separator:"\n")]),event:receive)
         } catch {
@@ -1727,11 +1742,12 @@ final class AppModel {
         // discord_presence (DiscordFeature.report); security_software, the apps found that scan files
         // as they're written, or none, unavailable or not_checked, and repair, where the last repair
         // since the app opened started and how it ended, or not_run (REC-94); faster_keys, "on" or
-        // "off" (Settings › Advanced, PR #73).
+        // "off" (Settings › Advanced, PR #73); key_overrides, how many key combos go to the game
+        // (Settings › General, from SteamDriver).
         let fresh=loadChecked.map { Date().timeIntervalSince($0) < 15 } ?? false
         let otherApps:[String:Any]=["at_last_launch":launchLoad ?? "none","now":fresh ? macLoad.report as Any : "not_checked"]
         var data:[String:Any]=["schema":7,"discord_presence":discord.report,"game_mode":gameMode ? "on" : "off","custom_renderer":rendererCustomOn ? "on" : "off","display_sync":RendererSettings.displaySync(root:root),
-                                "mouse_input":mouseInput.rawValue,"mouse_rate":"all","faster_keys":fasterKeys ? "on" : "off","input_monitoring":InputMonitoring.access.rawValue,
+                                "mouse_input":mouseInput.rawValue,"mouse_rate":"all","faster_keys":fasterKeys ? "on" : "off","headphone_surround":headphoneSurround ? "on" : "off","key_overrides":keyOverrides.count,"input_monitoring":InputMonitoring.access.rawValue,
                                 "other_apps":otherApps,"logging":logs,"battlenet":battleNet,"app_language":AppLanguage.current,"default_browser":browser,"main_display":display,"app_version":release?.appVersion ?? "unknown","runtime_version":state["active_runtime"] as? String ?? "not_installed","macos":ProcessInfo.processInfo.operatingSystemVersionString,"memory_gib":ProcessInfo.processInfo.physicalMemory>>30,"architecture":"arm64","free_gib":freeBytes>>30,"game_installed":gameInstalled,"display_resolution":"\(resolution.width)x\(resolution.height)","metalfx_upscaling":metalFXUpscaling ? "on" : "off","metalfx_sharpening":metalFXSharpening.rawValue,"install_location":InstallLocation.isStandard(root) ? "default" : (InstallLocation.isInternal(root) ? "other_internal" : "external"),"recent_stages":lastEvents,"last_error":failure.reportCode,"shaders":ShaderRecord.read(root:root),"shader_memory":shaderMemory]
         if rendererCustomOn { data["custom_renderer_lines"]=rendererLines }
         data["security_software"]=securityCheck.report
