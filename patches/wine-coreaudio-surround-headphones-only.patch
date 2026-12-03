@@ -1,8 +1,8 @@
 diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
-index 13e17e3..4821511 100644
+index c2a1733..8b1f921 100644
 --- a/dlls/winecoreaudio.drv/coreaudio.c
 +++ b/dlls/winecoreaudio.drv/coreaudio.c
-@@ -543,6 +543,103 @@ static UINT binaural_bytes(const WAVEFORMATEX *fmt, BOOL *is_float)
+@@ -554,6 +554,103 @@ static UINT binaural_bytes(const WAVEFORMATEX *fmt, BOOL *is_float)
      return 0;
  }
  
@@ -106,7 +106,7 @@ index 13e17e3..4821511 100644
  /* Whether a render stream in this format on this device is played as headphone surround. */
  static BOOL binaural_wanted(EDataFlow flow, AudioDeviceID device, const WAVEFORMATEX *fmt)
  {
-@@ -554,7 +651,7 @@ static BOOL binaural_wanted(EDataFlow flow, AudioDeviceID device, const WAVEFORM
+@@ -565,7 +662,7 @@ static BOOL binaural_wanted(EDataFlow flow, AudioDeviceID device, const WAVEFORM
      if(!binaural_bytes(fmt, &is_float) || fmt->nBlockAlign != fmt->nChannels * binaural_bytes(fmt, &is_float))
          return FALSE;
      dev_channels = device_channel_count(device, flow);
@@ -115,7 +115,7 @@ index 13e17e3..4821511 100644
  }
  
  static enum surround_pos binaural_position(DWORD bit, DWORD mask)
-@@ -1683,9 +1780,9 @@ static NTSTATUS unix_get_mix_format(void *args)
+@@ -1695,9 +1792,9 @@ static NTSTATUS unix_get_mix_format(void *args)
      }
      params->fmt->Format.nSamplesPerSec = rate;
  

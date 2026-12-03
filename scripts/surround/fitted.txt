@@ -1,0 +1,32 @@
+# Headphone surround's fitted settings: the 28 values of SteamDriver's fitted model (fixed ones, then
+# the 14 the Settings sheet offers, SurroundKnobs in SurroundSettings.swift; tests/test_surround_fitted.py
+# keeps the two equal). build_native_app.py bakes them into Resources/Surround/surround-fitted.sdsurr with
+# the live preview (scripts/surround_preview.c), the filters Wine plays unless the player saved their own.
+ild_lo=0.834084
+ild_hi=1.0258
+contrast=0.434911
+smooth=0.9529
+xover=18.1179
+eq=0.663981
+lo_f=171.974
+hi_f=5578.91
+d_side=0
+d_back=0
+early=0
+room_lp=1033.36
+tail_lp=6271.11
+tail_ms=5.04038
+front=42.6106
+side=85.3018
+back=136.767
+el_front=-17.9653
+el_side=17.3703
+el_back=3.02427
+ild=0.747875
+itd=0.980094
+tail=0.716398
+rt=0.43569
+lo_g=-3.53549
+hi_g=-9.11723
+g_side=0.136804
+g_back=-0.535721

@@ -1,5 +1,5 @@
 diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
-index 4821511..e2414e5 100644
+index 8b1f921..003661b 100644
 --- a/dlls/winecoreaudio.drv/coreaudio.c
 +++ b/dlls/winecoreaudio.drv/coreaudio.c
 @@ -45,6 +45,7 @@
@@ -19,7 +19,7 @@ index 4821511..e2414e5 100644
  };
  
  /* Headphone surround (WINE_HEADPHONE_SURROUND=1): a stereo output device is offered to
-@@ -629,19 +632,143 @@ static BOOL macos_says_headphones(AudioDeviceID dev)
+@@ -640,19 +643,143 @@ static BOOL macos_says_headphones(AudioDeviceID dev)
      return yes;
  }
  
@@ -167,7 +167,7 @@ index 4821511..e2414e5 100644
  {
      BOOL is_float;
      UINT dev_channels;
-@@ -651,7 +778,12 @@ static BOOL binaural_wanted(EDataFlow flow, AudioDeviceID device, const WAVEFORM
+@@ -662,7 +789,12 @@ static BOOL binaural_wanted(EDataFlow flow, AudioDeviceID device, const WAVEFORM
      if(!binaural_bytes(fmt, &is_float) || fmt->nBlockAlign != fmt->nChannels * binaural_bytes(fmt, &is_float))
          return FALSE;
      dev_channels = device_channel_count(device, flow);
@@ -181,7 +181,7 @@ index 4821511..e2414e5 100644
  }
  
  static enum surround_pos binaural_position(DWORD bit, DWORD mask)
-@@ -1409,6 +1541,14 @@ static NTSTATUS unix_create_stream(void *args)
+@@ -1421,6 +1553,14 @@ static NTSTATUS unix_create_stream(void *args)
      stream->period = params->period;
      stream->period_frames = muldiv(params->period, stream->fmt->nSamplesPerSec, 10000000);
      stream->dev_id = dev_id_from_device(params->device);
@@ -196,7 +196,7 @@ index 4821511..e2414e5 100644
      stream->device_serial = __atomic_load_n(&device_listed_serial, __ATOMIC_ACQUIRE);
      stream->flow = params->flow;
      stream->flags = params->flags;
-@@ -1423,7 +1563,7 @@ static NTSTATUS unix_create_stream(void *args)
+@@ -1435,7 +1575,7 @@ static NTSTATUS unix_create_stream(void *args)
          goto end;
      }
  
@@ -205,7 +205,7 @@ index 4821511..e2414e5 100644
          stream->binaural = binaural_create(stream->fmt);
          TRACE("headphone surround for this %u-channel stream\n", stream->fmt->nChannels);
      }
-@@ -1504,6 +1644,11 @@ end:
+@@ -1516,6 +1656,11 @@ end:
      } else {
          *params->channel_count = params->fmt->nChannels;
          *params->stream = (stream_handle)(UINT_PTR)stream;
@@ -217,7 +217,7 @@ index 4821511..e2414e5 100644
      }
  
      return STATUS_SUCCESS;
-@@ -1521,6 +1666,12 @@ static NTSTATUS unix_release_stream( void *args )
+@@ -1533,6 +1678,12 @@ static NTSTATUS unix_release_stream( void *args )
          NtClose(params->timer_thread);
      }
  

@@ -75,15 +75,15 @@
     },
     {
      "patch": "patches/wine-coreaudio-headphone-surround.patch",
-     "sha256": "25f5a9aa8ab98e329b43c2ad7a41374dcb4cf547bc55ca332977e9423c32315b"
+     "sha256": "0f6e4f35d5de83a689125848c14745f1c0ea4f9f583c54bdb80190d47abb4a87"
     },
     {
      "patch": "patches/wine-coreaudio-surround-headphones-only.patch",
-     "sha256": "c6278a4017a786086fb0750d3edec385aa288a8e42b2d92050e70e41516a73f7"
+     "sha256": "98f490ec5e2fd798b7cee3ed5e88fed82eb198fd6d314c194e94ab44b635f1eb"
     },
     {
      "patch": "patches/wine-coreaudio-svallaudio-bypass.patch",
-     "sha256": "310e77dd4c5b22c1637af9bb8fd29fabf540e75746926c7c1a62fa1fea19b172"
+     "sha256": "d1e131b6e05e7b36bce2d2e6d7c19ead8c775060af1c506784f1cfe209c5c737"
     },
     {
      "patch": "patches/wine-service-security.patch",
@@ -231,15 +231,15 @@
   },
   {
    "path": "patches/wine-coreaudio-headphone-surround.patch",
-   "sha256": "25f5a9aa8ab98e329b43c2ad7a41374dcb4cf547bc55ca332977e9423c32315b"
+   "sha256": "0f6e4f35d5de83a689125848c14745f1c0ea4f9f583c54bdb80190d47abb4a87"
   },
   {
    "path": "patches/wine-coreaudio-surround-headphones-only.patch",
-   "sha256": "c6278a4017a786086fb0750d3edec385aa288a8e42b2d92050e70e41516a73f7"
+   "sha256": "98f490ec5e2fd798b7cee3ed5e88fed82eb198fd6d314c194e94ab44b635f1eb"
   },
   {
    "path": "patches/wine-coreaudio-svallaudio-bypass.patch",
-   "sha256": "310e77dd4c5b22c1637af9bb8fd29fabf540e75746926c7c1a62fa1fea19b172"
+   "sha256": "d1e131b6e05e7b36bce2d2e6d7c19ead8c775060af1c506784f1cfe209c5c737"
   },
   {
    "path": "patches/wine-service-security.patch",

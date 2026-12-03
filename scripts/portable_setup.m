@@ -656,6 +656,7 @@ static BOOL fasterKeys=NO;
  * and render the speakers for headphones (patches/wine-coreaudio-headphone-surround.patch), only on
  * outputs that are headphones (WINE_HEADPHONE_OUTPUTS, wine-coreaudio-surround-headphones-only.patch). */
 static BOOL headphoneSurround=NO;
+static NSString *surroundFilters=@"";
 /* Key combos (Settings › General; launch --shortcuts "ctrl+space,cmd+space", from SteamDriver):
  * WINEMAC_GAME_SHORTCUTS has the window driver switch the WindowServer shortcuts with those combos
  * off while the game is in front (patches/wine-winemac-game-shortcuts.patch). That switch outlives
@@ -710,10 +711,10 @@ static NSMutableDictionary *clientEnvironment(NSMutableDictionary *env, BOOL siz
          * Outputs, HeadphoneOutputs.swift); without the file, macOS's own detection decides
          * (patches/wine-coreaudio-surround-headphones-only.patch). */
         env[@"WINE_HEADPHONE_OUTPUTS"]=join(root,@"headphone-outputs.tsv");
-        /* The player's own sound (Settings › Audio › Headphone surround › Settings…, SurroundSettings.swift):
-         * filters the live preview baked; without the file, the driver's built-in fitted filters. */
-        NSString *filters=join(root,@"surround-settings.sdsurr");
-        if([NSFileManager.defaultManager fileExistsAtPath:filters])env[@"WINE_HEADPHONE_SURROUND_FILTERS"]=filters;
+        /* The filters (launch --surround-filters, SurroundSettings.filters): the player's own from
+         * Settings › Audio › Headphone surround › Settings…, else the fitted ones the app ships. The
+         * driver keeps surround off without a file it can read. */
+        if(surroundFilters.length)env[@"WINE_HEADPHONE_SURROUND_FILTERS"]=surroundFilters;
     }
     restoreShortcuts();
     if(shortcuts.length && [fm createDirectoryAtPath:shortcutRecords() withIntermediateDirectories:YES attributes:nil error:nil]) {
@@ -1015,6 +1016,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         if([@[@"2000",@"1000",@"500",@"250"] containsObject:options[@"mouse-rate"] ?: @""])mouseRate=options[@"mouse-rate"];
         fasterKeys=[options[@"faster-keys"] isEqual:@"1"];
         headphoneSurround=[options[@"surround"] isEqual:@"1"];
+        surroundFilters=[options[@"surround-filters"] isKindOfClass:NSString.class] ? options[@"surround-filters"] : @"";
         NSString *wanted=options[@"shortcuts"] ?: @"";
         if(wanted.length<=1000 && [wanted rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
            @"abcdefghijklmnopqrstuvwxyz0123456789+,=-[]\\'/.`"] invertedSet]].location==NSNotFound)shortcuts=wanted;

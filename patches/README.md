@@ -401,10 +401,13 @@ off unless set). A render device with one or two channels is offered to Windows 
 each multichannel stream then reaches the audio unit as stereo float, every speaker convolved for
 both ears with measured head responses (MIT's KEMAR, Gardner and Martin, 1994) reshaped with
 settings SteamDriver fitted to a reference headphone renderer, plus a short, quiet reverb tail.
-`surround_ir.h` holds each speaker position's filter per ear at 48 kHz, resampled to the stream's
-rate. `WINE_HEADPHONE_SURROUND_FILTERS` can name a file of the player's own filters (SteamDriver's
-live preview bakes one; Recall doesn't make one yet), otherwise the fitted filters are used. It is
-SteamDriver's three surround patches as one, written against Recall's Core Audio changes.
+The filters come from a file, `WINE_HEADPHONE_SURROUND_FILTERS` (29,272 bytes: `SDSURR1`, rate, taps,
+positions, gains, the tail, then each position's filter per ear at 48 kHz, resampled to the stream's
+rate): the app passes the player's own from Headphone surround › Settings…, else the fitted ones it
+ships (`Resources/Surround/surround-fitted.sdsurr`, baked at build time by `scripts/surround_preview.c`
+from `scripts/surround/fitted.txt`). Without a file the driver can read, surround stays off and
+programs get the device's own format. It is SteamDriver's three surround patches as one, written
+against Recall's Core Audio changes, with the fitted filters moved out of the source into that file.
 
 `wine-coreaudio-surround-headphones-only.patch` (applies after `wine-coreaudio-headphone-surround.patch`)
 plays headphone surround only on headphones; speakers stay stereo. Settings › Audio › Headphone

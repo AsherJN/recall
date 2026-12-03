@@ -108,6 +108,10 @@ def build(output,workspace,runtime_archive,icon=None,identity=None,preview=False
         ROOT/'scripts/surround_preview.c','-framework','AudioToolbox','-o',helpers/'surround_preview')
     (resources/'Surround').mkdir()
     for name in ('kemar.head','ball-bounce.wav'):shutil.copy2(ROOT/'scripts/surround'/name,resources/'Surround'/name)
+    # The fitted filters Wine plays unless the player saved their own (SurroundSettings.filters): Wine's
+    # driver has none built in. Baked by the preview from scripts/surround/fitted.txt.
+    fitted=[line for line in (ROOT/'scripts/surround/fitted.txt').read_text().splitlines() if line and not line.startswith('#')]
+    run(helpers/'surround_preview',resources/'Surround/kemar.head',resources/'Surround/ball-bounce.wav',*fitted,'--bake='+str(resources/'Surround/surround-fitted.sdsurr'))
     rosetta=helpers/'Rosetta Check.app/Contents';(rosetta/'MacOS').mkdir(parents=True)
     source=output.parent/'rosetta-check.c';source.write_text('int main(void) { return 0; }\n')
     run('/usr/bin/clang','-ffile-prefix-map='+str(ROOT)+'=/ow2-source','-arch','x86_64','-mmacosx-version-min='+MINIMUM_MACOS,source,'-o',rosetta/'MacOS/RosettaCheck')

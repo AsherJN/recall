@@ -10,7 +10,8 @@ import SwiftUI
 /// so a change is heard at once without Wine. Save has it bake the same filters, gains and tail
 /// into <root>/surround-settings.sdsurr, which the worker passes to Wine as
 /// WINE_HEADPHONE_SURROUND_FILTERS (wine-coreaudio-headphone-surround.patch loads it) from the next
-/// launch. Back at the fitted values and saved, the file goes and Wine plays its built-in filters.
+/// launch. Back at the fitted values and saved, the file goes and Wine plays the fitted file the app
+/// ships (Resources/Surround/surround-fitted.sdsurr, baked from scripts/surround/fitted.txt).
 enum SurroundKnobs {
     struct Knob:Identifiable {
         let key:String,group:Group,fitted:Double,range:ClosedRange<Double>,unit:String
@@ -108,6 +109,13 @@ enum SurroundKnobs {
     /// The settings (JSON, to show them again) and the baked filters Wine loads, in Recall's folder.
     nonisolated static func settingsFile(root:URL)->URL { root.appendingPathComponent("surround-settings.json") }
     nonisolated static func bakedFile(root:URL)->URL { root.appendingPathComponent("surround-settings.sdsurr") }
+    /// The filters Wine plays (worker: launch --surround-filters): the player's saved ones, else the
+    /// fitted ones baked into Resources/Surround by build_native_app.py. The driver has none built in.
+    nonisolated static func filters(root:URL)->URL? {
+        let own=bakedFile(root:root)
+        if FileManager.default.fileExists(atPath:own.path) { return own }
+        return Bundle.main.url(forResource:"surround-fitted",withExtension:"sdsurr",subdirectory:"Surround")
+    }
 
     private let root:URL
     private var task:Process?
@@ -189,7 +197,7 @@ enum SurroundKnobs {
         send("set "+knobArguments().joined(separator:" "))
     }
     /// Save for Overwatch: bakes the filters (or, at the fitted values, removes the file so Wine
-    /// plays its built-in ones) and keeps the values for next time.
+    /// plays the fitted ones the app ships) and keeps the values for next time.
     func save(_ done:@escaping (Bool)->Void) {
         let fm=FileManager.default
         if isFitted {

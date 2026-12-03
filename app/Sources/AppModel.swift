@@ -1356,7 +1356,7 @@ final class AppModel {
         do {
             launchEvents=try await service.run("launch",(play ? ["--play","1"] : [])+["--metal-hud",metalHUD ? "1" : "0",
                 "--metalfx",metalFXUpscaling ? "1" : "0","--sharpening",metalFXSharpening.rawValue,"--game-mode",gameMode ? "1" : "0",
-                "--mouse",mouseInput.rawValue,"--faster-keys",fasterKeys ? "1" : "0","--surround",headphoneSurround ? "1" : "0","--shortcuts",keyOverrides.joined(separator:",")] +
+                "--mouse",mouseInput.rawValue,"--faster-keys",fasterKeys ? "1" : "0","--surround",headphoneSurround ? "1" : "0","--surround-filters",SurroundSettings.filters(root:root)?.path ?? "","--shortcuts",keyOverrides.joined(separator:",")] +
                 logging.launchArguments(custom:loggingCustom) +
                 (rendererLines.isEmpty ? [] : ["--renderer-custom",rendererLines.joined(separator:"\n")]),event:receive)
         } catch {
