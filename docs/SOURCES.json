@@ -67,7 +67,7 @@
     },
     {
      "patch": "patches/wine-winemac-activation.patch",
-     "sha256": "40d8586149d0e68fbc42294d0d29206952021d637dfc84be4d55ff1a15b3e00f"
+     "sha256": "2cc17213ca9168a7b5fb890d97c60206443b76d2127fe7a612218198369e22fa"
     },
     {
      "patch": "patches/wine-audio-devices.patch",
@@ -223,7 +223,7 @@
   },
   {
    "path": "patches/wine-winemac-activation.patch",
-   "sha256": "40d8586149d0e68fbc42294d0d29206952021d637dfc84be4d55ff1a15b3e00f"
+   "sha256": "2cc17213ca9168a7b5fb890d97c60206443b76d2127fe7a612218198369e22fa"
   },
   {
    "path": "patches/wine-audio-devices.patch",

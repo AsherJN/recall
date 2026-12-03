@@ -2778,12 +2778,13 @@ index 94fe12a..6d8bee0 100644
              [self setOpaque:YES];
          }
          else if ([self isOpaque] && self.needsTransparency)
-@@ -2135,6 +2442,13 @@ - (void) postKey:(uint16_t)keyCode
+@@ -2135,6 +2442,14 @@ - (void) postKey:(uint16_t)keyCode
          CGEventRef cgevent;
          WineApplicationController* controller = [WineApplicationController sharedController];
  
-+        /* The same key already went from IOHIDManager (WINEMAC_KEY_SOURCE=hid): drop this copy. */
-+        if (!hid_key_appkit_copy(keyCode, pressed, [theEvent isARepeat]))
++        /* The same key already went from IOHIDManager (WINEMAC_KEY_SOURCE=hid): drop this copy.  Only key
++           events answer isARepeat: flagsChanged: (Shift, Control, Option, Caps Lock) comes here too. */
++        if (!hid_key_appkit_copy(keyCode, pressed, ([theEvent type] == NSEventTypeKeyDown || [theEvent type] == NSEventTypeKeyUp) && [theEvent isARepeat]))
 +        {
 +            [controller noteKey:keyCode pressed:pressed];
 +            return;
