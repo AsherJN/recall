@@ -419,7 +419,7 @@ class DisplaySetup(setup.NativeSetup):
         lowered=launched('--mouse','high-precision','--mouse-rate','500')
         self.assertEqual((lowered['WINEMAC_RAW_SOURCE'],lowered[rate]),('hid','2000'))
         self.assertNotIn(rate,launched('--mouse','classic','--mouse-rate','500'))
-        # Faster key response (Settings › Advanced, experimental, PR #73): only --faster-keys 1 has
+        # Faster key response (Settings › General › Mouse, experimental, PR #73): only --faster-keys 1 has
         # the window driver turn AppKit's display-synchronized event loop off.
         cycle='WINEMAC_APPKIT_UPDATE_CYCLE'
         self.assertNotIn(cycle,hud)

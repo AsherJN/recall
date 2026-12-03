@@ -4,6 +4,7 @@
  * downloaded executable instructions. JSON events are deliberately account-free.
  */
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #import <AppKit/AppKit.h>
 #import <CoreAudio/CoreAudio.h>
 #import <IOKit/IOKitLib.h>
@@ -642,12 +643,51 @@ static NSMutableDictionary *battleNetSize(NSMutableDictionary *env, NSString *in
  * deliveries a second: the driver's WINEMAC_MOUSELOOK_RAW_INTERVAL_US, 0 for every report (the
  * default, and anything unknown) or a million over 2000, 1000, 500 or 250. Classic leaves the
  * driver's own 1 ms, its 1.4 timing.
- * And Faster key response (Settings › Advanced, experimental, off by default; launch --faster-keys 1;
+ * And Faster key response (Settings › General › Mouse, experimental, off by default; launch --faster-keys 1;
  * PR #73): WINEMAC_APPKIT_UPDATE_CYCLE=0 has the window driver turn AppKit's display-synchronized
  * event loop off, so keys stop waiting for the next display refresh, at the cost of handling every
- * pointer event macOS sends. */
+ * pointer event macOS sends; and with Input Monitoring allowed, WINEMAC_KEY_SOURCE=hid reads the keys
+ * from IOHID, about 3 ms sooner still (wine-winemac-activation.patch). High-precision reads only the
+ * mouse: without Faster key response the worker sets WINEMAC_KEY_SOURCE=appkit. */
 static NSString *mouseInput=@"standard",*mouseRate=@"all";
 static BOOL fasterKeys=NO;
+/* Headphone surround (Settings › Audio, experimental, off by default; launch --surround 1; from
+ * SteamDriver): WINE_HEADPHONE_SURROUND=1 has Wine's Core Audio driver offer a stereo output as 7.1
+ * and render the speakers for headphones (patches/wine-coreaudio-headphone-surround.patch), only on
+ * outputs that are headphones (WINE_HEADPHONE_OUTPUTS, wine-coreaudio-surround-headphones-only.patch). */
+static BOOL headphoneSurround=NO;
+static NSString *surroundFilters=@"";
+/* Key combos (Settings › General; launch --shortcuts "ctrl+space,cmd+space", from SteamDriver):
+ * WINEMAC_GAME_SHORTCUTS has the window driver switch the WindowServer shortcuts with those combos
+ * off while the game is in front (patches/wine-winemac-game-shortcuts.patch). That switch outlives
+ * the process, so the driver first writes the ids to shortcuts-taken/<pid> in the data folder;
+ * restoreShortcuts switches back on the ids of every process that is gone (before each launch and
+ * on uninstall), however the game ended. Only the combo characters the app writes are accepted. */
+static NSString *shortcuts=@"";
+static NSString *shortcutRecords(void) { return join(root,@"shortcuts-taken"); }
+static void restoreShortcuts(void) {
+    typedef int (*SetEnabled)(int, bool);
+    static SetEnabled setEnabled;
+    NSArray *files=[fm contentsOfDirectoryAtPath:shortcutRecords() error:nil] ?: @[];
+    for(NSString *name in files) {
+        int pid=name.intValue;
+        if(pid<=0 || ![[NSString stringWithFormat:@"%d",pid] isEqual:name])continue;
+        if(kill(pid,0)==0 || errno!=ESRCH)continue;  // still running: its driver hands them back itself
+        if(!setEnabled) {
+            void *skyLight=dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",RTLD_LAZY);
+            setEnabled=skyLight ? (SetEnabled)dlsym(skyLight,"CGSSetSymbolicHotKeyEnabled") : NULL;
+            if(!setEnabled)return;
+        }
+        NSString *path=join(shortcutRecords(),name);
+        NSMutableArray *ids=[NSMutableArray array];
+        for(NSString *line in [([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"") componentsSeparatedByString:@"\n"]) {
+            int id=line.intValue;
+            if(id>0 && id<512 && [[NSString stringWithFormat:@"%d",id] isEqual:line]) {setEnabled(id,true);[ids addObject:@(id)];}
+        }
+        [fm removeItemAtPath:path error:nil];
+        if(ids.count)event(@"shortcuts_restored",@{@"pid":@(pid),@"ids":ids});
+    }
+}
 static NSString *mouseIntervalMicroseconds(void) {
     return [mouseRate isEqual:@"all"] ? @"0" : [NSString stringWithFormat:@"%d",1000000/mouseRate.intValue];
 }
@@ -660,7 +700,27 @@ static NSMutableDictionary *clientEnvironment(NSMutableDictionary *env, BOOL siz
         env[@"WINEMAC_MOUSELOOK_RAW_INTERVAL_US"]=mouseIntervalMicroseconds();
     }
     if(koreanSupportChosen())env[@"WINEMAC_SCREEN_READBACK"]=@"1";
+    /* Faster key response is the only setting that reads the keyboard: WINEMAC_KEY_SOURCE=hid has the
+     * driver take keys from IOHID with Recall's Input Monitoring permission (it stays with AppKit
+     * without it). Always set, so High-precision alone never turns it on. */
+    env[@"WINEMAC_KEY_SOURCE"]=fasterKeys ? @"hid" : @"appkit";
     if(fasterKeys)env[@"WINEMAC_APPKIT_UPDATE_CYCLE"]=@"0";
+    if(headphoneSurround){
+        env[@"WINE_HEADPHONE_SURROUND"]=@"1";
+        /* Only on headphones: the outputs the player marked (Settings › Audio › Headphone surround ›
+         * Outputs, HeadphoneOutputs.swift); without the file, macOS's own detection decides
+         * (patches/wine-coreaudio-surround-headphones-only.patch). */
+        env[@"WINE_HEADPHONE_OUTPUTS"]=join(root,@"headphone-outputs.tsv");
+        /* The filters (launch --surround-filters, SurroundSettings.filters): the player's own from
+         * Settings › Audio › Headphone surround › Settings…, else the fitted ones the app ships. The
+         * driver keeps surround off without a file it can read. */
+        if(surroundFilters.length)env[@"WINE_HEADPHONE_SURROUND_FILTERS"]=surroundFilters;
+    }
+    restoreShortcuts();
+    if(shortcuts.length && [fm createDirectoryAtPath:shortcutRecords() withIntermediateDirectories:YES attributes:nil error:nil]) {
+        env[@"WINEMAC_GAME_SHORTCUTS"]=shortcuts;
+        env[@"WINEMAC_GAME_SHORTCUTS_RECORD"]=shortcutRecords();
+    }
     if(!gameMode)[env removeObjectForKey:@"WINE_GAME_MODE"];
     if(hud)[env addEntriesFromDictionary:@{@"MTL_HUD_ENABLED":@"1",@"MTL_HUD_DISABLE_MENU_BAR":@"1",
         @"MTL_HUD_ELEMENTS":@"device,rosetta,layersize,memory,gamemode,fps,gputime,frameinterval,frameintervalgraph,shaders"}];
@@ -852,7 +912,7 @@ static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL 
     NSMutableDictionary *record=[@{@"logging":loggingName(chosen),@"winedebug":env[@"WINEDEBUG"],@"dxmt_log_level":env[@"DXMT_LOG_LEVEL"],
         @"runtime":state()[@"active_runtime"],@"region":state()[@"battlenet_region"] ?: @"global",@"korean_support":@(koreanSupportChosen()),
         @"game_mode":@(gameMode),@"metalfx":@(metalfx),@"metal_hud":@(hud),@"mouse_input":mouseInput,
-        @"mouse_rate":[mouseInput isEqual:@"classic"] ? @"classic" : mouseRate,@"faster_keys":@(fasterKeys)} mutableCopy];
+        @"mouse_rate":[mouseInput isEqual:@"classic"] ? @"classic" : mouseRate,@"faster_keys":@(fasterKeys),@"headphone_surround":@(headphoneSurround)} mutableCopy];
     if([chosen containsObject:@"custom"])record[@"logging_custom"]=loggingCustom;
     NSString *session=startSessionLog(record);
     // Mouse (REC-51): the window driver writes its report beside the session's record, one file per
@@ -910,6 +970,7 @@ static void uninstall(void) {
     // and caches. ownRoot already refused any directory without the marker.
     closeClient(@"close_game_before_uninstall");
     stopAfterSession();
+    restoreShortcuts();  // the game is closed: hand back anything a crashed one left off
     // Move, never delete: the folder is recoverable from the Trash with Put
     // Back. On the same volume this is a rename even for a full game install.
     NSURL *trashed=nil;NSError *error=nil;
@@ -954,6 +1015,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         if([@[@"classic",@"high-precision"] containsObject:options[@"mouse"] ?: @""])mouseInput=options[@"mouse"];
         if([@[@"2000",@"1000",@"500",@"250"] containsObject:options[@"mouse-rate"] ?: @""])mouseRate=options[@"mouse-rate"];
         fasterKeys=[options[@"faster-keys"] isEqual:@"1"];
+        headphoneSurround=[options[@"surround"] isEqual:@"1"];
+        surroundFilters=[options[@"surround-filters"] isKindOfClass:NSString.class] ? options[@"surround-filters"] : @"";
+        NSString *wanted=options[@"shortcuts"] ?: @"";
+        if(wanted.length<=1000 && [wanted rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
+           @"abcdefghijklmnopqrstuvwxyz0123456789+,=-[]\\'/.`"] invertedSet]].location==NSNotFound)shortcuts=wanted;
         if([command isEqual:@"preflight"])preflight();
         else if([command isEqual:@"status"]) {
             // The resolution Overwatch opens at next on the main display.
@@ -1060,7 +1126,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         // --metal-hud 1 shows Apple's Metal Performance HUD over Overwatch (Settings); off by default.
         // --game-mode 0 starts Overwatch without macOS Game Mode (the app's switch, off by default from 1.6); on otherwise.
         // --metalfx 1 offers DLSS on MetalFX, with --sharpening off|low|high (Settings); off by default.
-        // --faster-keys 1 turns AppKit's display-synchronized event loop off (Settings › Advanced); off by default.
+        // --faster-keys 1 turns AppKit's display-synchronized event loop off (Settings › General › Mouse); off by default.
         // --logging off, or any of crashes,graphics,battlenet,mouse,custom joined with commas, with
         // --logging-custom <WINEDEBUG text> for custom (Settings › Advanced); off by default.
         // --mouse standard|classic|high-precision chooses how the game gets the mouse (Settings › General); standard by default.

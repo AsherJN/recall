@@ -1,0 +1,566 @@
+diff --git a/dlls/winebus.sys/bus_xbox360.c b/dlls/winebus.sys/bus_xbox360.c
+index 36363a3..71c43f6 100644
+--- a/dlls/winebus.sys/bus_xbox360.c
++++ b/dlls/winebus.sys/bus_xbox360.c
+@@ -25,6 +25,7 @@
+ 
+ #include <stdarg.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #if defined(HAVE_IOKIT_USB_IOUSBLIB_H)
+ #define DWORD UInt32
+@@ -56,6 +57,7 @@
+ #include <IOKit/IOKitLib.h>
+ #include <IOKit/IOCFPlugIn.h>
+ #include <IOKit/usb/IOUSBLib.h>
++#include <CoreFoundation/CoreFoundation.h>  /* CFNumber, for find_xinput_interface */
+ #undef ULONG
+ #undef E_INVALIDARG
+ #undef E_OUTOFMEMORY
+@@ -117,6 +119,7 @@ struct xbox_device
+ 
+     IOUSBInterfaceInterface550 **interface;
+     CFRunLoopSourceRef source;
++    UInt8 in_pipe, out_pipe;
+ 
+     char buffer[64];
+ };
+@@ -126,6 +129,54 @@ static inline struct xbox_device *impl_from_unix_device(struct unix_device *ifac
+     return CONTAINING_RECORD(iface, struct xbox_device, unix_device);
+ }
+ 
++static BOOL sequoia_or_later(void);
++
++/* The device's Xbox 360 wired interface (class 255, subclass 93, protocol 1), found in the
++ * registry without opening the device: composite pads (8BitDo's "for PC" models add HID keyboard
++ * and mouse interfaces) have other interfaces in use by macOS, which USBDeviceOpen and
++ * SetConfiguration would disturb. Returns a retained interface service, or 0. */
++static io_service_t find_xinput_interface(io_object_t device)
++{
++    io_iterator_t iter;
++    io_service_t entry, found = 0;
++
++    if (IORegistryEntryCreateIterator(device, kIOServicePlane, kIORegistryIterateRecursively, &iter) != KERN_SUCCESS)
++        return 0;
++    while (!found && (entry = IOIteratorNext(iter)))
++    {
++        static const char *keys[3] = {"bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"};
++        static const int want[3] = {255, 93, 1};
++        int i, value;
++
++        for (i = 0; i < 3; i++)
++        {
++            CFStringRef key = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
++            CFTypeRef number = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
++            CFRelease(key);
++            value = -1;
++            if (number)
++            {
++                if (CFGetTypeID(number) == CFNumberGetTypeID()) CFNumberGetValue(number, kCFNumberIntType, &value);
++                CFRelease(number);
++            }
++            if (value != want[i]) break;
++        }
++        /* Only this device's own interfaces: a hub's subtree holds the devices behind it. */
++        if (i == 3)
++        {
++            io_registry_entry_t parent = 0;
++            if (IORegistryEntryGetParentEntry(entry, kIOServicePlane, &parent) == KERN_SUCCESS)
++            {
++                if (IOObjectIsEqualTo(parent, device)) found = entry;
++                IOObjectRelease(parent);
++            }
++        }
++        if (!found) IOObjectRelease(entry);
++    }
++    IOObjectRelease(iter);
++    return found;
++}
++
+ static struct xbox_device *find_device_from_io_object(io_object_t object)
+ {
+     struct xbox_device *impl;
+@@ -136,99 +187,21 @@ static struct xbox_device *find_device_from_io_object(io_object_t object)
+     return NULL;
+ }
+ 
+-static const unsigned char ReportDescriptor[] = {
+-    0x05, 0x01,                    // USAGE_PAGE (Generic Desktop)
+-    0x09, 0x05,                    // USAGE (Game Pad)
+-    0xa1, 0x01,                    // COLLECTION (Application)
+-    0x05, 0x01,                    //   USAGE_PAGE (Generic Desktop)
+-    0x09, 0x3a,                    //   USAGE (Counted Buffer)
+-    0xa1, 0x02,                    //   COLLECTION (Logical)
+-    0x75, 0x08,                    //     REPORT_SIZE (8)
+-    0x95, 0x02,                    //     REPORT_COUNT (2)
+-    0x05, 0x01,                    //     USAGE_PAGE (Generic Desktop)
+-    0x09, 0x3f,                    //     USAGE (Reserved)
+-    0x09, 0x3b,                    //     USAGE (Byte Count)
+-    0x81, 0x01,                    //     INPUT (Cnst,Ary,Abs)
+-    0x05, 0x01,                    //     USAGE_PAGE (Generic Desktop)
+-    0x09, 0x39,                    //     USAGE (Hatswitch)
+-    0x15, 0x01,                    //     LOGICAL_MINIMUM (1)
+-    0x25, 0x08,                    //     LOGICAL_MAXIMUM (0x08)
+-    0x35, 0x00,                    //     PHYSICAL_MINIMUM (0)
+-    0x45, 0x08,                    //     PHYSICAL_MAXIMUM (8)
+-    0x75, 0x04,                    //     REPORT_SIZE (4)
+-    0x95, 0x01,                    //     REPORT_COUNT (1)
+-    0x81, 0x02,                    //     INPUT (Data,Var,Abs)
+-    0x75, 0x01,                    //     REPORT_SIZE (1)
+-    0x15, 0x00,                    //     LOGICAL_MINIMUM (0)
+-    0x25, 0x01,                    //     LOGICAL_MAXIMUM (1)
+-    0x35, 0x00,                    //     PHYSICAL_MINIMUM (0)
+-    0x45, 0x01,                    //     PHYSICAL_MAXIMUM (1)
+-    0x95, 0x04,                    //     REPORT_COUNT (4)
+-    0x05, 0x09,                    //     USAGE_PAGE (Button)
+-    0x09, 0x08,                    //     USAGE (Button 8)
+-    0x09, 0x07,                    //     USAGE (Button 7)
+-    0x09, 0x09,                    //     USAGE (Button 9)
+-    0x09, 0x0a,                    //     USAGE (Button 10)
+-    0x81, 0x02,                    //     INPUT (Data,Var,Abs)
+-    0x75, 0x01,                    //     REPORT_SIZE (1)
+-    0x15, 0x00,                    //     LOGICAL_MINIMUM (0)
+-    0x25, 0x01,                    //     LOGICAL_MAXIMUM (1)
+-    0x35, 0x00,                    //     PHYSICAL_MINIMUM (0)
+-    0x45, 0x01,                    //     PHYSICAL_MAXIMUM (1)
+-    0x95, 0x03,                    //     REPORT_COUNT (3)
+-    0x05, 0x09,                    //     USAGE_PAGE (Button)
+-    0x09, 0x05,                    //     USAGE (Button 5)
+-    0x09, 0x06,                    //     USAGE (Button 6)
+-    0x09, 0x0b,                    //     USAGE (Button 11)
+-    0x81, 0x02,                    //     INPUT (Data,Var,Abs)
+-    0x75, 0x01,                    //     REPORT_SIZE (1)
+-    0x95, 0x01,                    //     REPORT_COUNT (1)
+-    0x81, 0x01,                    //     INPUT (Cnst,Ary,Abs)
+-    0x75, 0x01,                    //     REPORT_SIZE (1)
+-    0x15, 0x00,                    //     LOGICAL_MINIMUM (0)
+-    0x25, 0x01,                    //     LOGICAL_MAXIMUM (1)
+-    0x35, 0x00,                    //     PHYSICAL_MINIMUM (0)
+-    0x45, 0x01,                    //     PHYSICAL_MAXIMUM (1)
+-    0x95, 0x04,                    //     REPORT_COUNT (4)
+-    0x05, 0x09,                    //     USAGE_PAGE (Button)
+-    0x19, 0x01,                    //     USAGE_MINIMUM (Button 1)
+-    0x29, 0x04,                    //     USAGE_MAXIMUM (Button 4)
+-    0x81, 0x02,                    //     INPUT (Data,Var,Abs)
+-    0x75, 0x08,                    //     REPORT_SIZE (8)
+-    0x15, 0x00,                    //     LOGICAL_MINIMUM (0)
+-    0x26, 0xff, 0x00,              //     LOGICAL_MAXIMUM (255)
+-    0x35, 0x00,                    //     PHYSICAL_MINIMUM (0)
+-    0x46, 0xff, 0x00,              //     PHYSICAL_MAXIMUM (255)
+-    0x95, 0x02,                    //     REPORT_COUNT (2)
+-    0x05, 0x01,                    //     USAGE_PAGE (Generic Desktop)
+-    0x09, 0x32,                    //     USAGE (Z)
+-    0x09, 0x35,                    //     USAGE (Rz)
+-    0x81, 0x02,                    //     INPUT (Data,Var,Abs)
+-    0x75, 0x10,                    //     REPORT_SIZE (16)
+-    0x16, 0x00, 0x80,              //     LOGICAL_MINIMUM (-32768)
+-    0x26, 0xff, 0x7f,              //     LOGICAL_MAXIMUM (32767)
+-    0x36, 0x00, 0x80,              //     PHYSICAL_MINIMUM (-32768)
+-    0x46, 0xff, 0x7f,              //     PHYSICAL_MAXIMUM (32767)
+-    0x05, 0x01,                    //     USAGE_PAGE (Generic Desktop)
+-    0x09, 0x01,                    //     USAGE (Pointer)
+-    0xa1, 0x00,                    //     COLLECTION (Physical)
+-    0x95, 0x02,                    //       REPORT_COUNT (2)
+-    0x05, 0x01,                    //       USAGE_PAGE (Generic Desktop)
+-    0x09, 0x30,                    //       USAGE (X)
+-    0x09, 0x31,                    //       USAGE (Y)
+-    0x81, 0x02,                    //       INPUT (Data,Var,Abs)
+-    0xc0,                          //     END_COLLECTION
+-    0x05, 0x01,                    //     USAGE_PAGE (Generic Desktop)
+-    0x09, 0x01,                    //     USAGE (Pointer)
+-    0xa1, 0x00,                    //     COLLECTION (Physical)
+-    0x95, 0x02,                    //       REPORT_COUNT (2)
+-    0x05, 0x01,                    //       USAGE_PAGE (Generic Desktop)
+-    0x09, 0x33,                    //       USAGE (Rx)
+-    0x09, 0x34,                    //       USAGE (Ry)
+-    0x81, 0x02,                    //       INPUT (Data,Var,Abs)
+-    0xc0,                          //     END_COLLECTION
+-    0xc0,                          //   END_COLLECTION
+-    0xc0                           // END_COLLECTION
++/* The pad is a standard winebus gamepad (hid_device_add_gamepad, as bus_sdl.c builds its
++ * controllers): X, Y, RX, RY, Z (LT), RZ (RT), a hat switch and buttons in the order
++ * Windows.Gaming.Input, DirectInput and XInput expect of winebus gamepads. The old hand-written
++ * descriptor listed the triggers before the sticks and the buttons in the pad's bit order, so
++ * Windows.Gaming.Input (which reads through DirectInput) saw neither A/B nor the triggers. */
++static const USAGE_AND_PAGE gamepad_usage = {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_GAMEPAD};
++
++/* The pad's buttons (XUSB wButtons) as bus_sdl.c numbers a controller's buttons. */
++static const struct { WORD xusb; ULONG index; } xusb_buttons[] =
++{
++    {0x1000, 0}, {0x2000, 1}, {0x4000, 2}, {0x8000, 3},   /* A, B, X, Y */
++    {0x0100, 4}, {0x0200, 5}, {0x0020, 6}, {0x0010, 7},   /* LB, RB, Back, Start */
++    {0x0040, 8}, {0x0080, 9},                             /* LS, RS */
++    {0x0001, 10}, {0x0008, 11}, {0x0002, 12}, {0x0004, 13},  /* D-pad up, right, down, left */
++    {0x0400, 16},                                         /* Guide */
+ };
+ 
+ typedef struct _HEADER {
+@@ -287,105 +260,99 @@ static void ReadCompletion(void *refCon, IOReturn result, void *arg0)
+     struct unix_device *device = (struct unix_device *)refCon;
+     struct xbox_device *private = impl_from_unix_device(device);
+     IN_REPORT *report = (IN_REPORT*)private->buffer;
++    struct hid_device_state *state = &device->hid_device_state;
+     UInt32 numBytesRead = (UINT_PTR)arg0;
+-    int hatswitch;
+-
+-    /* Invert Y axis */
+-    if (report->hat_left_y < -32767)
+-        report->hat_left_y = 32767;
+-    else
+-        report->hat_left_y = -1*report->hat_left_y;
+-    if (report->hat_right_y < -32767)
+-        report->hat_right_y = 32767;
+-    else
+-        report->hat_right_y = -1*report->hat_right_y;
+-
+-    /* Convert D-pad button bitmask to hat switch:
+-     * 8 1 2
+-     * 7 0 3
+-     * 6 5 4
+-     */
+-    switch (report->buttons & 0xF)
++    unsigned int i;
++    WORD xusb;
++
++    /* An error (unplugged, aborted by stop) ends the read loop; re-queuing would spin. */
++    if (result != kIOReturnSuccess)
+     {
+-        case 0x1: hatswitch = 1; break;
+-        case 0x2: hatswitch = 5; break;
+-        case 0x4: hatswitch = 7; break;
+-        case 0x5: hatswitch = 8; break;
+-        case 0x6: hatswitch = 6; break;
+-        case 0x8: hatswitch = 3; break;
+-        case 0x9: hatswitch = 2; break;
+-        case 0xA: hatswitch = 4; break;
+-        default:  hatswitch = 0; break;
++        if (result != kIOReturnAborted) WARN("read failed %#x, stopping input from this pad\n", result);
++        return;
+     }
+-    report->buttons &= 0xFFF0;
+-    report->buttons |= hatswitch;
+-
+-    bus_event_queue_input_report(&event_queue, device, (BYTE *)report, FIELD_OFFSET(IN_REPORT, reserved));
+ 
++    /* Only input reports (00 14 ...) are input; the pad also sends LED state (01 03),
++     * connection (02 03, 08 ..) and headset messages, which used to reach the game as input. */
++    if (numBytesRead < FIELD_OFFSET(IN_REPORT, reserved) || report->header.cmd != 0x00 || report->header.size != 0x14)
++        goto next;
++
++    /* Y stays as the pad sends it (up = positive): winebus's gamepad reports use the XUSB/GIP
++     * convention (bus_sdl.c flips SDL's Y to match), and xinput reads them unchanged. The old
++     * inversion here made both sticks' up/down inverted in games. */
++
++    xusb = report->buttons;
++
++    hid_device_set_abs_axis(device, 0, report->hat_left_x);
++    hid_device_set_abs_axis(device, 1, report->hat_left_y);
++    hid_device_set_abs_axis(device, 2, report->hat_right_x);
++    hid_device_set_abs_axis(device, 3, report->hat_right_y);
++    hid_device_set_abs_axis(device, 4, (BYTE)report->trigger_left * 32767 / 255);
++    hid_device_set_abs_axis(device, 5, (BYTE)report->trigger_right * 32767 / 255);
++    hid_device_set_hatswitch_x(device, 0, ((xusb & 0x0008) ? 1 : 0) - ((xusb & 0x0004) ? 1 : 0));
++    hid_device_set_hatswitch_y(device, 0, ((xusb & 0x0002) ? 1 : 0) - ((xusb & 0x0001) ? 1 : 0));
++    for (i = 0; i < ARRAY_SIZE(xusb_buttons); i++)
++        hid_device_set_button(device, xusb_buttons[i].index, (xusb & xusb_buttons[i].xusb) != 0);
++    bus_event_queue_input_report(&event_queue, device, state->report_buf, state->report_len);
++
++next:
+     numBytesRead = sizeof(private->buffer) - 1;
+ 
+-    (*private->interface)->ReadPipeAsync(private->interface, 1,
++    result = (*private->interface)->ReadPipeAsync(private->interface, private->in_pipe,
+                             private->buffer, numBytesRead, ReadCompletion,
+                             device);
++    if (result != kIOReturnSuccess) WARN("ReadPipeAsync failed %#x, stopping input from this pad\n", result);
+ }
+ 
+ /* Handlers */
+ 
+ static void xbox_device_destroy(struct unix_device *iface)
+ {
+-    struct xbox_device *impl = impl_from_unix_device(iface);
+-
++    /* unix_device_decref frees the device after this; freeing it here too was a double free. */
+     TRACE("iface %p.\n", iface);
+-
+-    free(impl);
+ }
+ 
+-static NTSTATUS xbox_device_get_report_descriptor(struct unix_device *iface, BYTE *buffer,
+-                                                  DWORD length, DWORD *out_length)
++static NTSTATUS xbox_device_haptics_start(struct unix_device *iface, UINT duration_ms,
++                                          USHORT rumble_intensity, USHORT buzz_intensity,
++                                          USHORT left_intensity, USHORT right_intensity)
+ {
+-    int data_length = sizeof(ReportDescriptor);
+-
+-    TRACE("iface %p, buffer %p, length %u, out_length %p.\n", iface, buffer, length, out_length);
++    return STATUS_NOT_SUPPORTED;
++}
+ 
+-    *out_length = data_length;
+-    if (length < data_length)
+-        return STATUS_BUFFER_TOO_SMALL;
++static NTSTATUS xbox_device_haptics_stop(struct unix_device *iface)
++{
++    return STATUS_NOT_SUPPORTED;
++}
+ 
+-    memcpy(buffer, ReportDescriptor, data_length);
+-    return STATUS_SUCCESS;
++static NTSTATUS xbox_device_physical_device_control(struct unix_device *iface, USAGE control)
++{
++    return STATUS_NOT_SUPPORTED;
+ }
+ 
+-static void xbox_device_set_output_report(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++static NTSTATUS xbox_device_physical_device_set_gain(struct unix_device *iface, BYTE percent)
+ {
+-    FIXME("iface %p, packet %p, io %p stub!\n", iface, packet, io);
+-    io->Information = 0;
+-    io->Status = STATUS_UNSUCCESSFUL;
++    return STATUS_NOT_SUPPORTED;
+ }
+ 
+-static void xbox_device_get_feature_report(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++static NTSTATUS xbox_device_physical_effect_control(struct unix_device *iface, BYTE index,
++                                                    USAGE control, BYTE iterations)
+ {
+-    FIXME("iface %p, packet %p, io %p stub!\n", iface, packet, io);
+-    io->Information = 0;
+-    io->Status = STATUS_UNSUCCESSFUL;
++    return STATUS_NOT_SUPPORTED;
+ }
+ 
+-static void xbox_device_set_feature_report(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++static NTSTATUS xbox_device_physical_effect_update(struct unix_device *iface, BYTE index,
++                                                   struct effect_params *params)
+ {
+-    FIXME("iface %p, packet %p, io %p stub!\n", iface, packet, io);
+-    io->Information = 0;
+-    io->Status = STATUS_UNSUCCESSFUL;
++    return STATUS_NOT_SUPPORTED;
+ }
+ 
+ static NTSTATUS xbox_device_start(struct unix_device *iface)
+ {
+     struct xbox_device *private = impl_from_unix_device(iface);
+     IOCFPlugInInterface **plugInInterface = NULL;
+-    IOUSBConfigurationDescriptor *desc = NULL;
+-    IOUSBFindInterfaceRequest intf;
+     io_service_t usbInterface;
+     UInt32 numBytesRead;
+-    io_iterator_t iter;
+-    UInt8 numConfig;
++    UInt8 pipe, endpoints = 0;
+     IOReturn ret;
+     SInt32 score;
+ 
+@@ -394,37 +361,9 @@ static NTSTATUS xbox_device_start(struct unix_device *iface)
+     if (private->interface != NULL)
+         return STATUS_SUCCESS;
+ 
+-    ret = (*private->dev)->GetNumberOfConfigurations(private->dev, &numConfig);
+-    if (ret != kIOReturnSuccess || numConfig < 1)
+-        return STATUS_UNSUCCESSFUL;
+-
+-    ret = (*private->dev)->GetConfigurationDescriptorPtr(private->dev, 0, &desc);
+-    if (ret != kIOReturnSuccess || desc == NULL)
+-        return STATUS_UNSUCCESSFUL;
+-
+-    ret = (*private->dev)->USBDeviceOpen(private->dev);
+-    if (ret != kIOReturnSuccess)
+-        return STATUS_UNSUCCESSFUL;
+-
+-    ret = (*private->dev)->SetConfiguration(private->dev, desc->bConfigurationValue);
+-    if (ret != kIOReturnSuccess)
+-    {
+-        (*private->dev)->USBDeviceClose(private->dev);
+-        return STATUS_UNSUCCESSFUL;
+-    }
+-
+-    /* XBox 360 */
+-    intf.bInterfaceClass=kIOUSBFindInterfaceDontCare;
+-    intf.bInterfaceSubClass=93;
+-    intf.bInterfaceProtocol=1;
+-    intf.bAlternateSetting=kIOUSBFindInterfaceDontCare;
+-
+-    ret = (*private->dev)->CreateInterfaceIterator(private->dev, &intf, &iter);
+-    usbInterface = IOIteratorNext(iter);
+-    IOObjectRelease(iter);
+-    (*private->dev)->USBDeviceClose(private->dev);
+-
+-    if (!usbInterface)
++    /* The interface alone, without opening the device or setting its configuration (the device
++     * is configured already; its other interfaces may be in use, see find_xinput_interface). */
++    if (!(usbInterface = find_xinput_interface(private->object)))
+         return STATUS_UNSUCCESSFUL;
+ 
+     ret = IOCreatePlugInInterfaceForService(usbInterface,
+@@ -446,7 +385,57 @@ static NTSTATUS xbox_device_start(struct unix_device *iface)
+ 
+     ret = (*private->interface)->USBInterfaceOpen(private->interface);
+     if (ret != kIOReturnSuccess)
++    {
++        /* macOS Steam's own controller support opens wired Xbox-protocol pads exclusively. */
++        WARN("cannot open the pad's Xbox 360 interface (%#x)%s\n", ret,
++             ret == kIOReturnExclusiveAccess ? ": another program holds it (Steam's controller support?)" : "");
++        (*private->interface)->Release(private->interface);
++        private->interface = NULL;
++        return STATUS_UNSUCCESSFUL;
++    }
++
++    /* The interrupt pipes, rather than assuming the IN pipe is 1. */
++    private->in_pipe = private->out_pipe = 0;
++    (*private->interface)->GetNumEndpoints(private->interface, &endpoints);
++    for (pipe = 1; pipe <= endpoints; pipe++)
++    {
++        UInt8 direction, number, type, interval;
++        UInt16 max_packet;
++
++        if ((*private->interface)->GetPipeProperties(private->interface, pipe, &direction, &number,
++                                                     &type, &max_packet, &interval) != kIOReturnSuccess)
++            continue;
++        if (type != kUSBInterrupt) continue;
++        if (direction == kUSBIn && !private->in_pipe) private->in_pipe = pipe;
++        if (direction == kUSBOut && !private->out_pipe) private->out_pipe = pipe;
++        TRACE("pipe %u: endpoint %u %s, max packet %u, interval %u\n", pipe, number,
++              direction == kUSBIn ? "in" : "out", max_packet, interval);
++    }
++    if (!private->in_pipe)
++    {
++        WARN("no interrupt IN pipe on the pad's Xbox 360 interface\n");
+         return STATUS_UNSUCCESSFUL;
++    }
++
++    /* What Windows' XUSB driver and Linux's xpad send first: a vendor control read many
++     * non-Microsoft pads wait for before they send input, then the player-1 LED command. */
++    {
++        UInt8 data[20];
++        IOUSBDevRequest request =
++        {
++            .bmRequestType = USBmakebmRequestType(kUSBIn, kUSBVendor, kUSBInterface),
++            .bRequest = 0x01, .wValue = 0x0100, .wIndex = 0, .wLength = sizeof(data), .pData = data,
++        };
++        static UInt8 led[3] = {0x01, 0x03, 0x02};
++
++        ret = (*private->interface)->ControlRequest(private->interface, 0, &request);
++        TRACE("start-up control read %#x, %u bytes\n", ret, (unsigned)request.wLenDone);
++        if (private->out_pipe)
++        {
++            ret = (*private->interface)->WritePipe(private->interface, private->out_pipe, led, sizeof(led));
++            TRACE("player LED %#x\n", ret);
++        }
++    }
+ 
+     ret = (*private->interface)->CreateInterfaceAsyncEventSource(private->interface, &private->source);
+     if (ret != kIOReturnSuccess)
+@@ -456,7 +445,7 @@ static NTSTATUS xbox_device_start(struct unix_device *iface)
+ 
+     /* Start event queue */
+     numBytesRead = sizeof(private->buffer) - 1;
+-    ret = (*private->interface)->ReadPipeAsync(private->interface, 1,
++    ret = (*private->interface)->ReadPipeAsync(private->interface, private->in_pipe,
+                             private->buffer, numBytesRead, ReadCompletion,
+                             iface);
+     if (ret != kIOReturnSuccess)
+@@ -490,15 +479,17 @@ static void xbox_device_stop(struct unix_device *iface)
+     pthread_mutex_unlock(&xbox_cs);
+ }
+ 
+-static const struct raw_device_vtbl xbox_device_vtbl =
++static const struct hid_device_vtbl xbox_device_vtbl =
+ {
+     xbox_device_destroy,
+     xbox_device_start,
+     xbox_device_stop,
+-    xbox_device_get_report_descriptor,
+-    xbox_device_set_output_report,
+-    xbox_device_get_feature_report,
+-    xbox_device_set_feature_report,
++    xbox_device_haptics_start,
++    xbox_device_haptics_stop,
++    xbox_device_physical_device_control,
++    xbox_device_physical_device_set_gain,
++    xbox_device_physical_effect_control,
++    xbox_device_physical_effect_update,
+ };
+ 
+ static void process_IOService_Device(io_object_t object)
+@@ -516,6 +507,7 @@ static void process_IOService_Device(io_object_t object)
+     SInt32 score;
+     HRESULT res;
+     WORD vid, pid, rel;
++    io_service_t xinput_intf;
+     UInt32 uid;
+     UInt8 idx;
+ 
+@@ -555,13 +547,33 @@ static void process_IOService_Device(io_object_t object)
+ 
+     TRACE("object %#x, dev %p, desc %s.\n", object, dev, debugstr_device_desc(&desc));
+ 
+-    if (!is_xbox_gamepad(vid, pid))
++    /* Any pad with an Xbox 360 wired interface, not only Microsoft's: third-party pads in XInput
++     * mode (8BitDo's "normal" mode, and many others) are not HID, so neither macOS nor SDL sees
++     * them and this bus is their only way in. On macOS 15 and later GameController.framework
++     * drives Microsoft's own wired 360 pads, which then reach Wine through SDL; taking those
++     * here as well would list them twice. */
++    if (!(xinput_intf = find_xinput_interface(object)))
++    {
++        TRACE("no Xbox 360 wired interface\n");
++        goto failed;
++    }
++    IOObjectRelease(xinput_intf);
++    if (sequoia_or_later() && is_xbox_gamepad(vid, pid))
+     {
+-        TRACE("Not an xbox gamepad\n");
++        TRACE("Microsoft pad, left to GameController.framework\n");
+         goto failed;
+     }
+ 
+-    if (!(impl = raw_device_create(&xbox_device_vtbl, sizeof(struct xbox_device)))) goto failed;
++    if (!(impl = hid_device_create(&xbox_device_vtbl, sizeof(struct xbox_device)))) goto failed;
++    if (!hid_device_begin_report_descriptor(&impl->unix_device, &gamepad_usage) ||
++        !hid_device_add_gamepad(&impl->unix_device) ||
++        !hid_device_end_report_descriptor(&impl->unix_device))
++    {
++        ERR("could not build the gamepad report descriptor\n");
++        impl->unix_device.vtbl->destroy(&impl->unix_device);
++        free(impl);
++        goto failed;
++    }
+     list_add_tail(&device_list, &impl->unix_device.entry);
+     impl->object = object;
+     impl->dev = dev;
+@@ -623,13 +635,8 @@ NTSTATUS xbox_bus_init(void *args)
+ 
+     TRACE("args %p\n", args);
+ 
+-    /* In Sequoia and later, GameController.framework supports wired XBOX 360 controllers */
+-    if (sequoia_or_later())
+-    {
+-        TRACE("disabled: running on macOS Sequoia or later\n");
+-        return STATUS_SUCCESS;
+-    }
+-
++    /* Runs on macOS 15 and later too, for the pads GameController.framework does not drive
++     * (process_IOService_Device leaves Microsoft's own to it). */
+     options = *(struct xbox_bus_options *)args;
+ 
+     run_loop = CFRunLoopGetCurrent();
+@@ -666,13 +673,6 @@ NTSTATUS xbox_bus_wait(void *args)
+     /* cleanup previously returned event */
+     bus_event_cleanup(result);
+ 
+-    /* In Sequoia and later, GameController.framework supports wired XBOX 360 controllers */
+-    if (sequoia_or_later())
+-    {
+-        TRACE("disabled: running on macOS Sequoia or later\n");
+-        return STATUS_SUCCESS;
+-    }
+-
+     do
+     {
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;

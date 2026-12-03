@@ -107,7 +107,16 @@ in this order, with `wine-portable-directory-boolean.patch` and Soju's
 `ncrypt-persisted-keys.patch` after the second.
 
 `wine-v1-canvas.patch` preserves the fullscreen and focus integration of the
-Mac driver.
+Mac driver. Its overlay presentation (`DXMT_CANVAS_OVERLAY=1`, off in Recall; see
+[DEVELOPMENT.md](../docs/DEVELOPMENT.md) for why) orders the empty overlay window in first and
+moves the game's Metal view into it about 0.1 s later: moved in at once, the layer got no
+presentation times and the game was capped at 120 fps. It gives the view back to the Wine window
+when the game loses focus and attaches it again on return, and the overlay joins only the
+fullscreen Space, so a Spaces swipe no longer leaves it over the Space the player moves to.
+These fixes keep the option usable for anyone with a reason to try it, but for Overwatch it did
+not reduce latency: on a 160 Hz monitor, key press to screen measured 52.5 ms with it off and
+52.7 ms with it on (filmed at 240 fps, about 80 presses each, `scripts/video_latency.py`), and it
+roughly doubled frame-time spikes.
 
 `wine-mouselook.patch` adds mouselook with raw mouse input for games listed in
 `WINEMAC_MOUSELOOK`; the app lists `Overwatch.exe`. While such a game hides and
@@ -128,7 +137,12 @@ matches. From 1.1, the programs named in `WINE_GAME_MODE` (Recall sets
 `Overwatch.exe`) start from the engine's game app,
 `lib/wine/game-mode/Overwatch.app`: a copy of Wine's loader in a bundle that
 declares itself a game, which is what macOS needs to turn Game Mode on.
-`scripts/game_mode_app.py` makes it. A thread's alert index under msync is no
+`scripts/game_mode_app.py` makes it. Checked in game on 2026-11-30 (`tests/game_mode/play.py`):
+Game Mode came on within about 3 seconds of Overwatch coming to the front, every time, and macOS's
+`gamepolicyd` named the game app's `LSSupportsGameMode` as the reason. SteamDriver goes further
+(`WINE_GAME_MODE=*`: every program from a shared `Game.app`, plus a fix for 32-bit programs whose
+loader is missing), which some of its games need; Recall needs neither, since Overwatch is already
+recognised as a game and is a 64-bit program. A thread's alert index under msync is no
 longer closed as if it were a file descriptor when the thread exits: that closed
 whichever file the process had under the same number, often one of Overwatch's
 game archives, whose next read then failed and crashed the game (issues #40 and
@@ -216,7 +230,11 @@ patches above:
   what they were aimed at;
 - while a window covers a whole screen (a borderless game) and the game is the
   active app, the menu bar and Dock are hidden, as Windows keeps the taskbar
-  under a borderless game;
+  under a borderless game. They are left alone while the game is in the
+  background (from SteamDriver, @Seglats): macOS applies them only to the front
+  app, and changing them after a Cmd-Tab made WindowServer bring the game back
+  to the front, taking the mouse and keyboard 20–30 ms later whenever the new
+  app had no window on the game's screen;
 - with Korean account support on (`WINEMAC_SCREEN_READBACK=1`, which the app sets on the Korea region),
   reading the screen back (BitBlt or StretchBlt from the screen) gives a black
   image instead of failing, so the anti-cheat in the Korean build of Overwatch
@@ -232,6 +250,20 @@ patches above:
   - if the Game Controller mouse input goes quiet, pointer events stand in at the
     mouse's own scale, and its handlers are set again. A trackpad alone keeps the
     pointer's scale, so it can aim too.
+- a screen-parameter notice that changes nothing Wine uses (displays, modes, each screen's frame and
+  usable area) no longer re-syncs Wine's display list. A MacBook display's EDR headroom steps 10-20
+  times a second while its brightness adapts, above all for half a minute after an app switch or a
+  fullscreen change; every step made explorer rebuild the display devices (30-120 ms under win32u's
+  display lock) and the game waited for that lock: about half of all key presses stalled ~37 ms, and
+  after Command-Tab the game drew nothing, the held fullscreen exit was applied and it froze. Now the
+  game draws 0.25 s after a return and key presses do not stall (`docs/LATENCY.md`).
+- with `WINEMAC_KEY_SOURCE=hid` (the worker sets it for Faster key response; High-precision alone never
+  reads the keyboard) and Input Monitoring, keys are read from
+  IOHIDManager on their own queue and posted straight to the key Wine window (AppKit hands them to the
+  main thread 6-7 ms after the keyboard); AppKit's copy is dropped, so no key is doubled. Only while the
+  game is active with a Wine key window, no secure text input and no Command held; modifiers, repeats
+  and ISO section/grave stay with AppKit. Unset or `WINEMAC_KEY_SOURCE=appkit` leaves keys to AppKit. With real presses:
+  key to screen 15.9 -> 12.9 ms, press to window procedure 5.3 -> 2.4 ms (`docs/LATENCY.md`).
 
   Without the variable, input behaves as in 1.4.
 - with `WINEMAC_INPUT_VARIANT=classic`, which the app sets for its Classic mouse
@@ -317,6 +349,100 @@ this build doesn't include. The patch:
   failing the file. Its AAC track marks each frame as needing the one before it, so Apple's players
   and others trim the encoder's priming alike and the sound starts with the picture in both.
 Saving as WebM, which the game encodes itself, is unchanged.
+
+`wine-winemac-game-shortcuts.patch` (contributed by @Seglats, from SteamDriver) sends the macOS
+system shortcuts a player chooses (Settings › General › Key combos, for example ⌃ Space or
+Spotlight's ⌘ Space) to the game instead of macOS while the game is in front. Nothing changes until
+a player adds a combo. `WINEMAC_GAME_SHORTCUTS` lists them (`ctrl+space,cmd+shift+tab`); when the
+game becomes active, each enabled WindowServer shortcut with a listed combo is switched off
+(`CGSSetSymbolicHotKeyEnabled`, no permission needed) and switched back on when the game resigns or
+exits. That switch is session-wide and outlives the process, so the ids are first written to
+`WINEMAC_GAME_SHORTCUTS_RECORD/<pid>`; nothing is switched off if that fails, and Recall switches
+recorded ids back on at its next launch and when it is uninstalled, however the game ended. System
+Settings and the shortcut preferences are never written. Force Quit, Lock Screen and other apps' own
+global hotkeys always stay with macOS.
+
+`wine-winebus-xinput-any-pad.patch` (contributed by @Seglats, from SteamDriver) gives Overwatch
+controllers in Xbox mode (XInput) that aren't Microsoft's, such as 8BitDo pads in their normal mode
+on the dongle or a cable. They present a USB interface of class 255, subclass 93, protocol 1, which
+isn't HID: macOS, its GameController framework and SDL never see them, so the game got no
+controller. Wine's Xbox 360 bus (`winebus.sys`) could read them but accepted only Microsoft's ids and
+switched itself off on macOS 15 and later. Now it:
+- takes any device with that interface; on macOS 15 and later Microsoft's own wired 360 pads stay with
+  GameController (they reach Wine through SDL), so nothing is listed twice;
+- opens only that interface instead of the whole device (composite pads have other interfaces in use
+  by macOS), and looks up its interrupt pipes;
+- sends the vendor read and player-1 LED command Windows' and Linux's drivers send first;
+- forwards only input reports (LED, connection and headset messages reached the game as input), and
+  ends the read loop on a read error;
+- keeps the sticks' up as up (the old inversion predates Wine 9's XUSB convention);
+- presents the pad as a standard winebus gamepad: the descriptor `hid_device_add_gamepad` builds,
+  which every SDL controller gets (X, Y, RX, RY, then Z and RZ for the triggers, a hat switch, the
+  buttons in `bus_sdl.c`'s numbering), filled from each USB report. Windows.Gaming.Input reads the
+  pad through DirectInput, whose slots follow the descriptor's order, and its gamepad mapping is
+  written for that layout; with the old hand-written descriptor a WGI game saw the D-pad but no
+  A/B, and read the sticks as triggers. XInput looks buttons up by usage and was right either way;
+- logs when another program holds the interface exclusively.
+The 8BitDo Ultimate 2 on its dongle reports 1,000 times a second this way, against 25 in its Nintendo
+mode.
+
+`wine-xinput-hotplug-check.patch` (contributed by @Seglats, from SteamDriver) picks up a controller
+switched on or plugged in while the game runs. Games check empty XInput slots once per device change,
+and Wine announced the change 1–4 ms before XInput had opened the new device, so that one check
+missed it until some later change. XInput's state and capability calls on an empty slot now look for
+new devices themselves when the system's device classes changed since the last look (a registry
+change notification), so the scan runs once per device change; for a second after a change, a listed
+device that can't be opened yet is looked for again, as Windows does. Adding and removing devices
+share a lock, since the scan can run on the game's thread as well as XInput's.
+
+`wine-coreaudio-headphone-surround.patch` (contributed by @Seglats, from SteamDriver; applies after
+`wine-audio-devices.patch`) is Settings › Audio › Headphone surround (`WINE_HEADPHONE_SURROUND=1`,
+off unless set). A render device with one or two channels is offered to Windows programs as 7.1;
+each multichannel stream then reaches the audio unit as stereo float, every speaker convolved for
+both ears with measured head responses (MIT's KEMAR, Gardner and Martin, 1994) reshaped with
+settings SteamDriver fitted to a reference headphone renderer, plus a short, quiet reverb tail.
+The filters come from a file, `WINE_HEADPHONE_SURROUND_FILTERS` (29,272 bytes: `SDSURR1`, rate, taps,
+positions, gains, the tail, then each position's filter per ear at 48 kHz, resampled to the stream's
+rate): the app passes the player's own from Headphone surround › Settings…, else the fitted ones it
+ships (`Resources/Surround/surround-fitted.sdsurr`, baked at build time by `scripts/surround_preview.c`
+from `scripts/surround/fitted.txt`). Without a file the driver can read, surround stays off and
+programs get the device's own format. It is SteamDriver's three surround patches as one, written
+against Recall's Core Audio changes, with the fitted filters moved out of the source into that file.
+
+`wine-coreaudio-surround-headphones-only.patch` (applies after `wine-coreaudio-headphone-surround.patch`)
+plays headphone surround only on headphones; speakers stay stereo. Settings › Audio › Headphone
+surround › Outputs lists the Mac's outputs and lets the player mark which are headphones; the worker
+passes that file as `WINE_HEADPHONE_OUTPUTS` (`<device UID>\theadphones` or `\tnot-headphones` per
+line). An output the file doesn't list is headphones when macOS says so: a stream whose terminal is
+headphones, the built-in jack's headphone source, or a Bluetooth device named like headphones. It is
+decided when a stream starts and when a program asks for the mix format. From SteamDriver's
+`wine-coreaudio-surround-headphones-only.patch`, reading Recall's file instead of SvallAudio's.
+
+`wine-coreaudio-svallaudio-bypass.patch` (applies after `wine-coreaudio-surround-headphones-only.patch`)
+skips SvallAudio, a Mac app with its own 7.1 output device that renders everything the Mac plays for
+headphones about 12 ms later than Wine's headphone surround. With headphone surround on, a render stream
+opened on SvallAudio (`SvallAudio_UID`) plays on the headphones SvallAudio plays on
+(`~/Library/Application Support/SvallAudio/svallaudio/output.json`) instead, with headphone surround here;
+everything else on the Mac still goes through SvallAudio. While one plays, `games/bypass/<pid>` there
+holds the program's name, which SvallAudio shows. An output neither Recall's list nor the player has
+marked is headphones when SvallAudio's `outputs.json` says so, before macOS's detection. The folder is
+found through the user's real home: Wine's `HOME` is Recall's own. From SteamDriver's patch of the same
+name, without its follow-the-default output (Recall's `wine-audio-devices.patch` tells the game about
+output changes instead). `tests/audio/bypass_check.c` plays like a game to check it.
+
+`wine-macos-avx-signal-context.patch` (contributed by @Seglats, from SteamDriver) keeps the AVX
+registers' upper halves (YMM0–15) through exceptions and thread suspension. macOS signal contexts,
+Rosetta's included, carry the AVX state, but not in the XSAVE layout Wine reads on Linux, so Wine
+never read it: exception contexts and `GetThreadContext` of a suspended thread had stale upper
+halves, and continuing from an exception didn't restore them. Recall advertises AVX to the game
+(`ROSETTA_ADVERTISE_AVX=1`), so any exception handled in AVX code could corrupt those registers. The
+upper halves are now copied from the signal context into the exception context's XSAVE area and
+written back when execution continues.
+
+`wine-socket-recvtos-cmsg.patch` (contributed by @Seglats, from SteamDriver) passes the received
+TOS byte of a UDP packet on to Windows programs that ask for it (`IP_RECVTOS`). macOS and the BSDs
+deliver it under `IP_RECVTOS`, Linux under `IP_TOS`, and Wine only knew Linux's name, so the control
+message was dropped. On SteamDriver this ended an assert in Steam's networking.
 
 Apply each patch once, in this order, first using `git apply --check`.
 Do not combine them with historical candidate patch variants.

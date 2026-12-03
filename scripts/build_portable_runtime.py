@@ -75,9 +75,17 @@ V1_PATCHES = {
     'wine-server-registry-save.patch': '8f89556d5daff60c75ae60720ae5125c68021abc244a95df5f6352468323a1a3',
     'wine-ntdll-syscall-log.patch': '6954daf1e96013d2508920b2999b2532e135541838958d04bb0baccab25b78a1',
     'wine-win32u-display-log.patch': '80274025293382aef5d3042e11cea71e855a3768589b3ef6f57a9f9a3e026613',
-    'wine-winemac-activation.patch': '6689832868fcab1194c11b0ac8cf89e335c396fe06ba5f386f99147e279621e4',
+    'wine-winemac-activation.patch': '2cc17213ca9168a7b5fb890d97c60206443b76d2127fe7a612218198369e22fa',
     'wine-audio-devices.patch': 'a75446af346c92362afb277cdc8d8a542629c02ad7d7512c7aaa60a42956d225',
+    'wine-coreaudio-headphone-surround.patch': '0f6e4f35d5de83a689125848c14745f1c0ea4f9f583c54bdb80190d47abb4a87',
+    'wine-coreaudio-surround-headphones-only.patch': '98f490ec5e2fd798b7cee3ed5e88fed82eb198fd6d314c194e94ab44b635f1eb',
+    'wine-coreaudio-svallaudio-bypass.patch': 'd1e131b6e05e7b36bce2d2e6d7c19ead8c775060af1c506784f1cfe209c5c737',
     'wine-service-security.patch': '964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25',
+    'wine-winemac-game-shortcuts.patch': 'eb2c666bb28aaf40e5d7829d8429a82c83d75ee05cb506a31aa1c4a418adb887',
+    'wine-winebus-xinput-any-pad.patch': 'b6cf1700cbe8767e5a4bd7370703f8b3c6f0b041108d9b211e1b50c822020f29',
+    'wine-xinput-hotplug-check.patch': 'a1a8541750040ba59a83a0104fdc7ca453d19becae2dfe57323e05b23427b90d',
+    'wine-macos-avx-signal-context.patch': '45b991e4766fef92b369f4493f39b801fba95a7bf0edfdd140cfa5d22742e443',
+    'wine-socket-recvtos-cmsg.patch': 'c53c5097297ed54da2fa30924f6e947ad4ff09a89208483b49cb6352630a8957',
 }
 
 
@@ -105,7 +113,7 @@ def build(work, tools, headers, jobs):
     soju = extract(work, 'soju') / ('soju-' + SOJU)
     mono = extract(work, 'mono') / 'wine-mono-10.4.1'
     patch = ROOT / 'patches/wine-v1-canvas.patch'
-    if sha(patch) != '33d57c155761838988d98777a7cddb1b2d00417d07b2e19ca9533221aa9b6f65':
+    if sha(patch) != '9330cab51c59edbd5b8e992f7ba3b71b2dac7ecd2bd50bc4ad1d9cb629441eb4':
         raise RuntimeError('The accepted native driver patch changed')
     apply_once(wine, patch)
     # Mouselook with raw mouse input, accepted after the owner's play-tests on

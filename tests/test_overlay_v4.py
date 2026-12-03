@@ -29,9 +29,11 @@ class OverlayOption(unittest.TestCase):
     def test_driver_hosts_the_view_in_a_non_key_mouse_transparent_child_window(self):
         source = (DRIVER / "cocoa_v1.m").read_text()
         for needle in ['getenv("DXMT_CANVAS_OVERLAY")', "canBecomeKeyWindow { return NO; }", "setIgnoresMouseEvents:YES",
-                       "setLevel:NSMainMenuWindowLevel + 1", "NSWindowCollectionBehaviorCanJoinAllSpaces", "orderFrontRegardless", "overlayWarmUp(content)", "NSApplicationDidBecomeActiveNotification",
-                       "macdrv_v1_canvas_owner", '"overlay_attached"', '"overlay_detached"']:
+                       "setLevel:NSMainMenuWindowLevel + 1", "NSWindowCollectionBehaviorFullScreenAuxiliary", "orderFrontRegardless", "overlayWarmUp(content)", "NSApplicationDidBecomeActiveNotification",
+                       "macdrv_v1_canvas_owner", '"overlay_ordered"', '"overlay_attached"', '"overlay_detached"', "overlayHostDelay"]:
             self.assertIn(needle, source, needle)
+        # Only in the game's fullscreen Space: on all Spaces it stayed over the Space the player swiped to.
+        self.assertNotIn("NSWindowCollectionBehaviorCanJoinAllSpaces", source)
         self.assertIn("macdrv_v1_canvas_owner", (DRIVER / "cocoa_v1.h").read_text())
         # Mouse moves looked up by window number must map the overlay back to its Wine owner.
         self.assertIn("macdrv_v1_canvas_owner([NSApp windowWithWindowNumber:windowUnderNumber])",
