@@ -79,13 +79,10 @@ V1_PATCHES = {
     'wine-audio-devices.patch': 'a75446af346c92362afb277cdc8d8a542629c02ad7d7512c7aaa60a42956d225',
     'wine-coreaudio-headphone-surround.patch': '0f6e4f35d5de83a689125848c14745f1c0ea4f9f583c54bdb80190d47abb4a87',
     'wine-coreaudio-surround-headphones-only.patch': '98f490ec5e2fd798b7cee3ed5e88fed82eb198fd6d314c194e94ab44b635f1eb',
-    'wine-coreaudio-svallaudio-bypass.patch': 'd1e131b6e05e7b36bce2d2e6d7c19ead8c775060af1c506784f1cfe209c5c737',
     'wine-service-security.patch': '964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25',
     'wine-winemac-game-shortcuts.patch': 'eb2c666bb28aaf40e5d7829d8429a82c83d75ee05cb506a31aa1c4a418adb887',
     'wine-winebus-xinput-any-pad.patch': 'b6cf1700cbe8767e5a4bd7370703f8b3c6f0b041108d9b211e1b50c822020f29',
     'wine-xinput-hotplug-check.patch': 'a1a8541750040ba59a83a0104fdc7ca453d19becae2dfe57323e05b23427b90d',
-    'wine-macos-avx-signal-context.patch': '45b991e4766fef92b369f4493f39b801fba95a7bf0edfdd140cfa5d22742e443',
-    'wine-socket-recvtos-cmsg.patch': 'c53c5097297ed54da2fa30924f6e947ad4ff09a89208483b49cb6352630a8957',
 }
 
 

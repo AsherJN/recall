@@ -103,15 +103,15 @@ def build(output,workspace,runtime_archive,icon=None,identity=None,preview=False
     # Settings › Audio › Headphone surround › Settings…' live preview (SurroundSettings.swift,
     # scripts/surround_preview.c, from SteamDriver): the fitted model with the player's settings, played
     # natively; Save bakes the file Wine loads. Its head table (MIT KEMAR, licenses/MIT-KEMAR-HRTF.txt)
-    # and test sound (licenses/PIXABAY-BALL-BOUNCE.txt) go in Resources/Surround.
+    # goes in Resources/Surround; the test sound is made by the helper itself.
     run('/usr/bin/clang','-ffile-prefix-map='+str(ROOT)+'=/ow2-source','-O2','-arch','arm64','-mmacosx-version-min='+MINIMUM_MACOS,'-I',ROOT/'scripts',
         ROOT/'scripts/surround_preview.c','-framework','AudioToolbox','-o',helpers/'surround_preview')
     (resources/'Surround').mkdir()
-    for name in ('kemar.head','ball-bounce.wav'):shutil.copy2(ROOT/'scripts/surround'/name,resources/'Surround'/name)
+    shutil.copy2(ROOT/'scripts/surround/kemar.head',resources/'Surround/kemar.head')
     # The fitted filters Wine plays unless the player saved their own (SurroundSettings.filters): Wine's
     # driver has none built in. Baked by the preview from scripts/surround/fitted.txt.
     fitted=[line for line in (ROOT/'scripts/surround/fitted.txt').read_text().splitlines() if line and not line.startswith('#')]
-    run(helpers/'surround_preview',resources/'Surround/kemar.head',resources/'Surround/ball-bounce.wav',*fitted,'--bake='+str(resources/'Surround/surround-fitted.sdsurr'))
+    run(helpers/'surround_preview',resources/'Surround/kemar.head',*fitted,'--bake='+str(resources/'Surround/surround-fitted.sdsurr'))
     rosetta=helpers/'Rosetta Check.app/Contents';(rosetta/'MacOS').mkdir(parents=True)
     source=output.parent/'rosetta-check.c';source.write_text('int main(void) { return 0; }\n')
     run('/usr/bin/clang','-ffile-prefix-map='+str(ROOT)+'=/ow2-source','-arch','x86_64','-mmacosx-version-min='+MINIMUM_MACOS,source,'-o',rosetta/'MacOS/RosettaCheck')
@@ -130,9 +130,6 @@ def build(output,workspace,runtime_archive,icon=None,identity=None,preview=False
                 if member.isfile() and member.name.startswith('licenses/') and '..' not in Path(member.name).parts:
                     target=resources/'Licenses'/Path(member.name).relative_to('licenses')
                     target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(archive.extractfile(member).read())
-    # The headphone surround test sound's terms (Resources/Surround/ball-bounce.wav); KEMAR's come with the runtime.
-    (resources/'Licenses').mkdir(exist_ok=True)
-    shutil.copy2(ROOT/'licenses/PIXABAY-BALL-BOUNCE.txt',resources/'Licenses/PIXABAY-BALL-BOUNCE.txt')
     shutil.copy2(ROOT/'licenses/PROJECT-APACHE-2.0',resources/'PROJECT-LICENSE.txt')
     shutil.copy2(ROOT/'licenses/PROJECT-NOTICE',resources/'NOTICE.txt')
     shutil.copy2(ROOT/'licenses/GITHUB-MARK-NOTICE.txt',resources/'GITHUB-MARK-NOTICE.txt')

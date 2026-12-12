@@ -82,10 +82,6 @@
      "sha256": "98f490ec5e2fd798b7cee3ed5e88fed82eb198fd6d314c194e94ab44b635f1eb"
     },
     {
-     "patch": "patches/wine-coreaudio-svallaudio-bypass.patch",
-     "sha256": "d1e131b6e05e7b36bce2d2e6d7c19ead8c775060af1c506784f1cfe209c5c737"
-    },
-    {
      "patch": "patches/wine-service-security.patch",
      "sha256": "964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25"
     },
@@ -100,14 +96,6 @@
     {
      "patch": "patches/wine-xinput-hotplug-check.patch",
      "sha256": "a1a8541750040ba59a83a0104fdc7ca453d19becae2dfe57323e05b23427b90d"
-    },
-    {
-     "patch": "patches/wine-macos-avx-signal-context.patch",
-     "sha256": "45b991e4766fef92b369f4493f39b801fba95a7bf0edfdd140cfa5d22742e443"
-    },
-    {
-     "patch": "patches/wine-socket-recvtos-cmsg.patch",
-     "sha256": "c53c5097297ed54da2fa30924f6e947ad4ff09a89208483b49cb6352630a8957"
     },
     {
      "patch": "patches/wine-media-foundation.patch",
@@ -238,10 +226,6 @@
    "sha256": "98f490ec5e2fd798b7cee3ed5e88fed82eb198fd6d314c194e94ab44b635f1eb"
   },
   {
-   "path": "patches/wine-coreaudio-svallaudio-bypass.patch",
-   "sha256": "d1e131b6e05e7b36bce2d2e6d7c19ead8c775060af1c506784f1cfe209c5c737"
-  },
-  {
    "path": "patches/wine-service-security.patch",
    "sha256": "964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25"
   },
@@ -256,14 +240,6 @@
   {
    "path": "patches/wine-xinput-hotplug-check.patch",
    "sha256": "a1a8541750040ba59a83a0104fdc7ca453d19becae2dfe57323e05b23427b90d"
-  },
-  {
-   "path": "patches/wine-macos-avx-signal-context.patch",
-   "sha256": "45b991e4766fef92b369f4493f39b801fba95a7bf0edfdd140cfa5d22742e443"
-  },
-  {
-   "path": "patches/wine-socket-recvtos-cmsg.patch",
-   "sha256": "c53c5097297ed54da2fa30924f6e947ad4ff09a89208483b49cb6352630a8957"
   },
   {
    "path": "patches/wine-media-foundation.patch",

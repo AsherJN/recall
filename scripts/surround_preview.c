@@ -6,13 +6,16 @@
  * so a changed knob is heard at once. Save bakes the knobs into the file Wine's driver loads for
  * games (wine-coreaudio-headphone-surround-settings.patch): the same filters, gains and tail.
  *
- *   surround_preview HEAD CLIP [knob=value ...] [--bake=PATH]
- *     HEAD: the head table (scripts/surround/kemar.head); CLIP: the ball bounce (a WAV)
+ *   surround_preview HEAD [knob=value ...] [--bake=PATH]
+ *     HEAD: the head table (scripts/surround/kemar.head)
  *     --bake=PATH: only bake PATH and exit, without playing (tests)
+ *
+ * The test is a short knock made here (test_sound), repeated around the listener
+ * (surround_signal.h); no recording is shipped.
  *
  * Standard input: "play", "pause", "seek S", "gain X" (0-1), "surround 1|0" (0: the plain stereo mix
  * a game makes without headphone surround, as Wine's Off), "set knob=value ...", "file PATH" (a WAV,
- * 3 to 8 channels or stereo), "test" (back to the ball test), "bake PATH", "quit".
+ * 3 to 8 channels or stereo), "test" (back to the knock test), "bake PATH", "quit".
  * Standard output: "length S", "ready", "time S" (four times a second), "hit DEGREES PATTERN",
  * "file CHANNELS RATE SECONDS", "end" (played to the end), "baked PATH", "error TEXT".
  *
@@ -240,6 +243,38 @@ static void callback(void *user, AudioQueueRef q, AudioQueueBufferRef b)
     AudioQueueEnqueueBuffer(q, b, 0, NULL);
 }
 
+/* The test sound: a short knock, made here so that no recording is shipped. A burst of noise for
+ * the click (hearing a direction needs the whole spectrum, the highs most of all) over four damped
+ * tones for the body. 0.2 s, mono, nothing below 80 Hz, a 1 ms fade in, a fade out over the last
+ * 60 %, peak 0.6. The same every time. */
+static float *test_sound(size_t *frames_out)
+{
+    static const struct { float hz, decay, level; } tone[] = {{540, 0.040f, 1.0f}, {1310, 0.028f, 0.7f}, {2870, 0.018f, 0.5f}, {5900, 0.010f, 0.35f}};
+    size_t n = RATE / 5, fade_in = RATE / 1000, fade_out = n * 2 / 5, i;
+    float *x = malloc(n * sizeof(float)), rumble = 0, peak = 0;
+    const float rumble_k = 1 - expf(-2 * (float)M_PI * 80 / RATE);
+    uint32_t seed = 0x02f6e2b1;
+    unsigned k;
+
+    if (!x) return NULL;
+    for (i = 0; i < n; i++) {
+        float t = (float)i / RATE, v;
+        seed = seed * 1664525u + 1013904223u;
+        v = 0.9f * ((float)(seed >> 8) / 8388608.0f - 1.0f) * expf(-t / 0.006f);
+        for (k = 0; k < sizeof(tone) / sizeof(tone[0]); k++)
+            v += tone[k].level * sinf(2 * (float)M_PI * tone[k].hz * t) * expf(-t / tone[k].decay);
+        rumble += rumble_k * (v - rumble);
+        v -= rumble;
+        if (i < fade_in) v *= (float)i / fade_in;
+        if (i > fade_out) v *= 0.5f + 0.5f * cosf((float)M_PI * (i - fade_out) / (n - fade_out));
+        x[i] = v;
+        if (fabsf(v) > peak) peak = fabsf(v);
+    }
+    for (i = 0; i < n; i++) x[i] *= 0.6f / peak;
+    *frames_out = n;
+    return x;
+}
+
 static void use_test(void)
 {
     source = NULL; five_one = 0;
@@ -275,12 +310,11 @@ int main(int argc, char **argv)
     const char *why;
     unsigned long long frames;
     int channels, rate, fo, i;
-    float *clip71;
     const char *bake_only = NULL;
 
-    if (argc < 3) { fprintf(stderr, "usage: surround_preview HEAD CLIP [knob=value ...]\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: surround_preview HEAD [knob=value ...] [--bake=PATH]\n"); return 2; }
     if (!load_head(argv[1])) { say("error the head table can't be read"); return 1; }
-    for (i = 3; i < argc; i++) {
+    for (i = 2; i < argc; i++) {
         char *eq = strchr(argv[i], '=');
         if (!strncmp(argv[i], "--bake=", 7)) { bake_only = argv[i] + 7; continue; }
         if (eq) { *eq = 0; if (!set_knob(argv[i], (float)atof(eq + 1))) { say("error no knob %s", argv[i]); return 1; } }
@@ -291,11 +325,7 @@ int main(int argc, char **argv)
         say("baked %s", bake_only);
         return 0;
     }
-    if (!(clip71 = load_wav(argv[2], &frames, &channels, &rate, &fo, &why))) { say("error the test sound: %s", why); return 1; }
-    clip = malloc(frames * sizeof(float));
-    for (unsigned long long k = 0; k < frames; k++) clip[k] = clip71[k * 8 + 2];   /* mono: the centre */
-    clip_frames = frames;
-    free(clip71);
+    if (!(clip = test_sound(&clip_frames))) { say("error the test sound couldn't be made"); return 1; }
     use_test();
     configure_for_source();
     say("length %.1f", (double)total / RATE);

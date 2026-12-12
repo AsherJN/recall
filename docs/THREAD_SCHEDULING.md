@@ -1,9 +1,8 @@
 # Wine thread scheduling on Apple Silicon
 
-Findings carried over from SteamDriver (`../macsteam`,
-`environments/finals/tests/rosetta_nt/R26_CPU_PROFILE.md`, measured 2026-11-25 with THE FINALS on
-the same Wine base). They apply to Recall because the mechanism is in wineserver, not in the game.
-Not re-measured with Overwatch.
+Findings carried over from SteamDriver, @Seglats's own project (measured 2026-11-25 with THE FINALS
+on the same Wine base; its tools and logs are not part of this repository). They apply to Recall
+because the mechanism is in wineserver, not in the game. Not re-measured with Overwatch.
 
 ## Wine threads carry no QoS class
 
@@ -24,7 +23,7 @@ Windows priority → Mach base priority, measured (`ps -M`):
 
 On Apple Silicon, which cluster a thread runs on follows its QoS class and thread-group
 recommendations, which Wine threads lack. SteamDriver tried pushing below-normal threads into the
-background band (`STEAMDRIVER_BG_THREADS=1`, `wine-server-bg-threads.patch`: importance ≤ −12,
+background band (a SteamDriver switch and patch, not in this repository: importance ≤ −12,
 base < 20) to move background workers off the fastest cores:
 
 | 10-minute A/B, practice range | off | on |

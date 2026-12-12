@@ -3,15 +3,14 @@
 The map of Recall's two transport legs — a key reaching the game, and a finished frame reaching
 the screen — stage by stage: what happens, where in the code, what each stage costs natively and
 under Wine, and what has been tried. Mostly about what Recall adds around the game's own frame;
-its frame rate is covered in [Frame rate](#frame-rate-in-scope-from-2026-12-03).
+its frame rate is covered in [Frame rate](#frame-rate).
 
-Setup for every number below: Apple Silicon MacBook, LG 38GN950 at 160 Hz (Adaptive-Sync off),
-wired 1 kHz keyboard. Medians unless marked.
+Measured by @Seglats (pull request #89) on an Apple Silicon MacBook with an LG 38GN950 at 160 Hz
+(Adaptive-Sync off) and a wired 1 kHz keyboard. Medians unless marked.
 
-The numbers here come from measurement tools that are not part of this repository: a Direct3D 11
-stand-in run under Wine with injected and real key presses, native test apps, a layer probe, and
-automated practice-range sessions. Where a file under `tests/latency/`, `tests/game_mode/session.py`
-or `scripts/` is named below, it is one of those tools, kept on the author's branch.
+The numbers come from his own measurement tools, which are not part of this repository: a
+Direct3D 11 stand-in run under Wine with injected and real key presses, native test apps, a layer
+probe, and automated practice-range sessions.
 
 ## The whole path at a glance
 
@@ -26,39 +25,38 @@ key down ──USB──▶ IOHID (kernel stamp) ──▶ WindowServer ──�
 
 | leg | stage | native app | under Wine | lever | status |
 |---|---|---|---|---|---|
-| input | **frame stalls on key presses** (MacBook display's EDR steps) | none | ~half of all presses stall 30–60 ms; key→screen mean 31–36 ms | skip screen-parameter notices that change nothing Wine uses | **fix measured** in the stand-in: 17.4 ms, no stalls ([below](#key-presses-stall-the-game-the-edr-screen-parameter-storm)); not shipped yet |
-| input | key → app's main thread (`sendEvent:`) | 6.4–6.9 ms (real keys); 3.8 (injected, fullscreen) | 2.6–3.6 (injected) | read keys with IOHIDManager on a thread: 0.05 ms | measured natively (−6 to −9 ms); not built in Wine |
+| input | **frame stalls on key presses** (MacBook display's EDR steps) | none | ~half of all presses stall 30–60 ms; key→screen mean 31–36 ms | skip screen-parameter notices that change nothing Wine uses | **fixed** in `wine-winemac-activation.patch`: 17.4 ms in the stand-in, no stalls ([below](#key-presses-stall-the-game-the-edr-screen-parameter-storm)) |
+| input | key → app's main thread (`sendEvent:`) | 6.4–6.9 ms (real keys); 3.8 (injected, fullscreen) | 2.6–3.6 (injected) | read keys with IOHIDManager on a thread: 0.05 ms | **built**, on with Faster key response: −3.0 ms in the stand-in ([below](#keys-from-iohidmanager-built-and-measured-2026-12-03)) |
 | input | Wine's main-thread handling | — | 0.11 ms | | negligible |
 | input | main thread → game's window procedure | — | 2.1–4.1 ms, about half a frame of it the game's once-per-frame read | | measured |
 | output | Present → GPU done | the game's GPU work | same | | out of scope |
-| output | GPU done → on screen | 1.1 ms (arm64) | **3.5 ms → 1.8 ms** with `dxgi.framebufferOnly` | framebuffer-only layer | **done**: profile default (commit 16be118) |
+| output | GPU done → on screen | 1.1 ms (arm64) | **3.5 ms → 1.8 ms** with `dxgi.framebufferOnly` | framebuffer-only layer | **done**: on in the game's profile |
 | output | scan-out | 0–6.25 ms by screen row | same | refresh rate only | fixed |
 
 ## Key presses stall the game: the EDR screen-parameter storm
 
-Found 2026-12-02 with the stand-in (`tests/latency/run.py` with injected presses), Wine's own traces
-and win32u's display log. **The largest input cost found, on a MacBook with its lid open.**
+Found 2026-12-02 with the stand-in (injected presses), Wine's own traces and win32u's display
+log. **The largest input cost found, on a MacBook with its lid open.**
 
 1. The built-in display's EDR headroom steps in hundredths (1.001, 1.002, …) while its brightness
    adapts, and macOS posts `NSApplicationDidChangeScreenParametersNotification` for every step,
-   10–20 a second (the layer probe logs them with each screen's values: frames, modes and work
-   areas never change).
+   10–20 a second (frames, modes and work areas never change).
 2. winemac answers each one in `cocoa_app.m` `-applicationDidChangeScreenParameters:` →
    `sendDisplaysChanged:FALSE`: a `DISPLAYS_CHANGED` event to every Wine process.
 3. explorer.exe owns the desktop window, so it acts on them: `display.c` `macdrv_displays_changed` →
    `NtUserCallNoParam_DisplayModeChanged` → win32u `sysparams.c` `update_display_cache(TRUE)` → a
    forced display-device rebuild (`macdrv_UpdateDisplayDevices`, registry rewrite) under the
    `display_device_init` mutex and a new monitor serial. 434 rebuilds in 30 s, median 30 ms each,
-   p90 74, max 117 (`WINE_DISPLAY_LOG`, the `display-log` variant): the lock is held ~40 % of the time.
+   p90 74, max 117 (`WINE_DISPLAY_LOG`): the lock is held ~40 % of the time.
 4. The game thread, reading its messages (`NtUserPeekMessage`), needs the display list for the
    key's hardware message; the serial is stale, so `lock_display_devices` re-reads the registry
    under the same mutex and waits for explorer (stack samples: 31 % of the game thread's time in
    `NtUserPeekMessage` → `NtWaitForSingleObject`). In Wine's trace the key reached wineserver and
    the next step (`ImmProcessKey`) came 10–60 ms later in 24 of 57 presses.
 5. Result: about half of all key presses stall the frame loop for ~37 ms (up to 83). Native apps
-   get the same notifications and are not affected (`native/output/stall_check.py`: no stalls).
+   get the same notifications and are not affected.
 
-**Fix** (`tests/latency/fixes/winemac-screen-parameters.diff`, on top of the #53 activation fix):
+**Fix** (in `patches/wine-winemac-activation.patch`, on top of the #53 activation fix):
 `-applicationDidChangeScreenParameters:` compares the displays (`display_configuration()`: IDs,
 bounds, modes) and each screen's frame and usable area with what Wine was last told, and returns
 without `DISPLAYS_CHANGED` when nothing changed (counted as `screen_changes_unchanged` in the input
@@ -71,29 +69,26 @@ report). Stand-in, alternating stock / fix / #53-only engines, every press count
 | **with the fix** | **1** | **0 %** | **17.4** | **16.6** | **23.3** |
 
 **In the game** (2026-12-02, practice range, no input in play, warm-up then stock / fix / fix /
-stock, `logs/queue/20261202-223532-edr-fix-in-the-game`): the storm is there too: stock **721–725
+stock): the storm is there too: stock **721–725
 forced display rebuilds per session** (482 in the 300 s warm-up), the fix **1**. Frame pacing without
 key presses was not better with the fix: one clean fix session had 110 frame spikes per minute
 against 16–22 for stock (the other fix session included a 6-minute load in its window).
 
-**Freezes after switching back (Command-Tab): the same storm.** `session.py --activity` (space
+**Freezes after switching back (Command-Tab): the same storm.** An automated session (space
 every 0.6–2 s, Command-Tab away for 4 s and back every ~20 s, a click into the game after returning):
 
 | engine | first frame after each return | fullscreen exit applied | forced rebuilds | space presses stalled |
 |---|---|---|---|---|
-| stock (active runtime 20261028.2, no #53) | 5.5 s, then nothing for 10+ s (three times) | yes, then a 34 s freeze | thousands | 11 of 25 |
+| stock (runtime 20261028.2, no #53) | 5.5 s, then nothing for 10+ s (three times) | yes, then a 34 s freeze | thousands | 11 of 25 |
 | **#53 + EDR fix** | **0.25 s** (3 of 3) | **never** | **1** | **1 of 59** |
 
-What happens without the fix (`logs/game-mode/play-on-20261202-234318`): switching away makes Overwatch
+What happens without the fix: switching away makes Overwatch
 ask to go windowed, which the canvas holds (`exit_held`); switching back makes the built-in display's
 EDR headroom ramp, 136 screen-parameter notices in 6 s, and back-to-back forced display rebuilds
 (30–120 ms each, from explorer and the game's own process) keep win32u's display lock held, so the
 game draws nothing; after 3 s the held exit is applied (`EXIT_HELD_GRACE`, `cocoa_v1.m`), the window
 leaves and re-enters macOS fullscreen, loses focus again, and the game stays frozen. With the fix
 the game draws a quarter of a second after the return and the held exit is never applied.
-
-Note: the active runtime here was phase2-20261028.2, older than the installed Recall 1.6.4 expects
-(phase2-20261113.1, which has #53); the EDR fix is needed on top of either.
 
 **When the storm hits in the game.** Not all the time: in each stock session the ~720 rebuilds came in
 the first ~50 s, from Battle.net opening through the game going fullscreen and its first 20–30 s of
@@ -109,7 +104,7 @@ spikes per minute, game variation).
 **Idle frame spikes: the fix is smoother, not worse.** An early, small comparison suggested the fix
 added idle spikes (15–44 per minute against 0–9); a timed build showed its handler takes under 1 ms
 and no spike falls near a notice. The proper A/B (frames only, stock / #53 control / fix alternating,
-three rounds each in the same storm, `logs/queue/20261202-231425-idle-spikes-stock-control-fix`):
+three rounds each in the same storm):
 
 | engine | spikes per minute | 1 % low fps | forced rebuilds per run |
 |---|---|---|---|
@@ -122,28 +117,15 @@ the rebuilds disturb frames even without key presses, and the fix removes that t
 fix session with 110 spikes per minute is the same kind of variation until a longer A B A says
 otherwise.
 
-**Input with the fix** (stand-in, no stalls, `queue/20261202-225708-input-after-edr-fix`): press →
+**Input with the fix** (stand-in, no stalls): press →
 Wine's main thread 3.2 ms, Wine's handling 0.11, main thread → window procedure 2.2 ms with a
 once-per-frame read but **0.37 ms with `poll`** (the stand-in reading messages every ~0.2 ms): Wine's
 own transport is ~0.5 ms; the rest is macOS delivery and the game's own read. esync: no gain;
 `framebufferOnly` −1.4 ms key → screen.
 
-Status (2026-12-02, late): **folded into `patches/wine-winemac-activation.patch`** (sha256 pinned in
-`scripts/build_portable_runtime.py` and `docs/SOURCES.json`). The patch was rebuilt on the clean
-base it applies to (CrossOver 26.3 sources + `wine-v1-canvas.patch` + `wine-mouselook.patch`): only
-its `cocoa_app.m` section changed, it reproduces the fixed tree exactly, and `cocoa_app.m` compiles.
-A runtime built from this patch carries the fix. On the development Mac it was also installed into
-the active runtime (phase2-20261028.2) on 2026-12-02 with `runtime/wine-dev/winemac.sh install`
-(`restore` puts the shipped driver back), and `dxgi.framebufferOnly = True` was set as a custom
-renderer line in Recall's settings (Settings › Advanced › Custom renderer settings). Confirmed on that installed runtime
-(`logs/game-mode/session-20261203-000026`, `--activity`, `framebufferOnly` on): first frame 0.26,
-0.25 and 0.24 s after three returns, no held exit applied, 0 of 63 space presses followed by a
->25 ms gap, 1 display rebuild, GPU end → shown 1.92 ms.
-
-Earlier status: built and measured in the stand-in (`runtime/wine-dev/winemac.sh build`, engines cloned under
-`build/latency-engine/`); to ship it, fold the diff into `patches/wine-winemac-activation.patch`
-(needs the Phase 2 source tree, `scripts/build_wine_native.py winemac`) and confirm in the game. The first game attempt with a copied engine failed on Little Snitch prompts (a re-signed engine is
-a new app to the firewall, so Battle.net never connected): see `tests/game_mode/README.md`.
+**Confirmed in the game** with the fix and `dxgi.framebufferOnly` on (the same automated session
+with Command-Tab): first frame 0.26, 0.25 and 0.24 s after three returns, no held exit applied, 0 of
+63 space presses followed by a >25 ms gap, 1 display rebuild, GPU end → shown 1.92 ms.
 
 ## Input: key to the game
 
@@ -153,8 +135,7 @@ The keyboard reports over USB at 1 kHz; IOHID stamps the report in the kernel. W
 it into a CGEvent and routes it to the frontmost app's event port. AppKit's main thread picks it up
 on its next run-loop turn and calls `-[NSApplication sendEvent:]`.
 
-Measured natively (`tests/latency/native/input/keypaths.m`, against the kernel's stamp, real keys,
-fullscreen with Game Mode, rendering):
+Measured natively (against the kernel's stamp, real keys, fullscreen with Game Mode, rendering):
 
 | where the key is seen | median | p90 |
 |---|---|---|
@@ -170,7 +151,7 @@ Turning AppKit's update cycle off (`NSApplicationUpdateCycleEnabled`, Wine's
 
 ### 2. Wine's main thread
 
-Code (winemac.drv, `runtime/wine-dev/sources/wine/dlls/winemac.drv/`):
+Code (winemac.drv, `dlls/winemac.drv/` in the Wine sources):
 
 - `cocoa_app.m` `-[WineApplication sendEvent:]` → `-[WineApplicationController handleEvent:]`:
   mouse moves, mouselook and hot keys are handled here; a key-down is passed to its window's
@@ -182,10 +163,10 @@ Code (winemac.drv, `runtime/wine-dev/sources/wine/dlls/winemac.drv/`):
 - `cocoa_event.m` `-[WineEventQueue postEvent:]` → `signalEventAvailable` writes one byte to the
   queue's pipe so a waiting game thread wakes.
 
-Wine's own handling on the main thread is ~0.1 ms (timed by the layer probe's `sendEvent:` hook).
-With injected presses (no keyboard: `tests/latency/press.m` posts at the HID event tap), a key
+Wine's own handling on the main thread is ~0.1 ms (timed with a hook on `sendEvent:`).
+With injected presses (no keyboard: posted at the HID event tap), a key
 reaches Wine's main thread 2.6–3.6 ms after posting, the same as a native fullscreen app's
-`sendEvent:` (3.8 ms, `native/input/run.py --inject`): macOS delivers to Wine as fast as to any app.
+`sendEvent:` (3.8 ms): macOS delivers to Wine as fast as to any app.
 esync, Game Mode off, Faster key response and no `TranslateMessage` made no difference beyond noise.
 
 ### 3. Into the game thread and wineserver
@@ -201,11 +182,10 @@ esync, Game Mode off, Faster key response and no `TranslateMessage` made no diff
 
 ### Keys from IOHIDManager: built and measured (2026-12-03)
 
-`tests/latency/fixes/winemac-hid-keys.diff`, on only with `WINEMAC_KEY_SOURCE=hid` and Input Monitoring.
-Measured with it tied to the High-precision mouse; since 2026-12-03 the worker sets it only for Faster key
-response, because Recall tells players High-precision reads the mouse alone (unset or `appkit`: AppKit's path). Real key presses (the player, `run.py --manual`; press times
-are the kernel's IOHID stamps from `tests/latency/hidstamp.m`), Wine stand-in, two rounds each,
-`logs/latency/20261203-115116`:
+In `patches/wine-winemac-activation.patch`, on only with `WINEMAC_KEY_SOURCE=hid` and Input
+Monitoring (unset or `appkit`: AppKit's path). The worker sets it only for Faster key response,
+because Recall tells players High-precision reads the mouse alone. Real key presses (press times are
+the kernel's IOHID stamps), Wine stand-in, two rounds each:
 
 | | key → screen | press → window procedure (median) |
 |---|---|---|
@@ -214,17 +194,16 @@ are the kernel's IOHID stamps from `tests/latency/hidstamp.m`), Wine stand-in, t
 
 −3.0 ± 1.6 ms, beyond the noise; no stalls either way. The 2.37 ms left is mostly the stand-in's
 once-per-frame read. Each key went down once and up once (WM_KEYDOWNs = HID deliveries; AppKit's
-key-down copies dropped, its key-up copies skipped because the key is already released). In the shipped patch (`patches/wine-winemac-activation.patch`, 2026-12-03) and installed in the
-active runtime on the development Mac (by the player, `winemac.sh install`). Confirmed with everything installed
-(`logs/game-mode/session-20261203-115841`: IOHID keys on, `framebufferOnly`, `--activity`): first
-frame 0.24–0.25 s after three returns, 0 of 60 presses stalled, 3 display rebuilds, GPU end →
-shown 1.46 ms.
+key-down copies dropped, its key-up copies skipped because the key is already released). Confirmed
+in the game (IOHID keys on, `framebufferOnly`, the automated session with Command-Tab): first frame
+0.24–0.25 s after three returns, 0 of 60 presses stalled, 3 display rebuilds, GPU end → shown
+1.46 ms.
 
 ### Mouse while aiming (2026-12-03)
 
 With raw input on (the stand-in hides and re-clips the cursor every 100 frames, as a game does; winemac's
-input report shows `"mode":"raw"`) and the High-precision mouse, real strokes and clicks,
-`logs/latency/20261203-122901` (`run.py --manual aim-hid-log+input-stats`, winemac's `WINEMAC_MOUSE_LOG`):
+input report shows `"mode":"raw"`) and the High-precision mouse, real strokes and clicks
+(winemac's `WINEMAC_MOUSE_LOG`):
 
 | step (medians) | click (86) | stroke start (71) |
 |---|---|---|
@@ -235,11 +214,6 @@ input report shows `"mode":"raw"`) and the High-precision mouse, real strokes an
 
 winemac adds ~0.12 ms; the rest is mostly the game's once-per-frame read, as for IOHID keys (2.37 ms).
 Nothing left to fix on this path.
-
-Withdrawn: the earlier `aim` / `aim-hid` runs (`20261203-121859`, clicks 20.6 against 13.2 ms, mouse →
-game ~4.4 ms) were not in raw mode: the stand-in clipped the cursor once before going fullscreen and
-the clip was lost. The default-path presentation cost noted in `tests/latency/native/FINDINGS.md`
-comes from that run too and needs re-measuring in raw mode before anyone relies on it.
 
 ### Design notes for the IOHID keys
 
@@ -268,14 +242,12 @@ Where: `cocoa_app.m`, next to the High-precision mouse's IOHID code (`hid_start`
 - Behind a setting first (`WINEMAC_KEY_SOURCE=hid`), off by default; input report counters for
   HID keys delivered, AppKit copies dropped, and unmatched copies.
 
-Testing needs real presses (injected keys never pass through IOHID): `KeyPaths` and the camera
-(`scripts/video_latency.py`) natively, then the stand-in with real presses (`run.py --manual`),
-then the game.
+Testing needs real presses: injected keys never pass through IOHID.
 
 ### Open: a slow frame after each shot (~7 ms per press on average)
 
-In the confirmation session (`logs/game-mode/session-20261203-000026`, fixes installed, space every
-0.6–2 s in the range), 49 of 63 presses were followed by one slow frame (17–20 ms against a 4.0 ms
+In the confirmation session (fixes installed, space every 0.6–2 s in the range), 49 of 63 presses
+were followed by one slow frame (17–20 ms against a 4.0 ms
 median): extra time median 8.6 ms, worst 16.4 ms, about 7 ms averaged over all presses. The slow
 frame starts 21 ms after the press (15–28 ms), so it is most likely the frame that shows the shot,
 and its extra time adds to that press's latency. Whose cost it is is not measured yet: the game's
@@ -284,12 +256,7 @@ encoding), or Wine's audio path playing the shot's sound on the game thread. Mos
 DXMT; a session with Wine's audio driver off, and one with `DXMT_FRAME_LOG` (encode, drawable and
 pipeline waits per frame), would tell.
 
-~~It is CPU-side, not GPU rendering~~ (withdrawn 2026-12-03): that came from the display log's GPU
-times, which cover only DXMT's presenting command buffer (the small present pass), not the game's
-rendering in its other command buffers. "The GPU idles 8.8 ms" only meant the present pass started
-late.
-
-Tested 2026-12-03 (`logs/queue/20261203-113846-slow-frame-after-a-shot`):
+Tested 2026-12-03:
 - **Not the audio:** with Wine's audio driver off, presses were still followed by a slow frame (62 %,
   against 51–78 % with audio and 18–42 % at random moments).
 - **DXMT waits for a drawable:** `DXMT_FRAME_LOG` on the slow frames after presses: present interval
@@ -297,7 +264,7 @@ Tested 2026-12-03 (`logs/queue/20261203-113846-slow-frame-after-a-shot`):
   `encode` a `next_drawable` wait of ~9.3 ms in half of them. All three drawables are still held by
   Core Animation / the display when the shot frame wants one, so the frame waits for a free buffer.
 - **Not compositing:** the layer probe logged the compositing status every 20 ms through a session of
-  shots (`logs/game-mode/play-on-20261203-114634`): direct the whole time in the range.
+  shots: direct the whole time in the range.
 - **So it is GPU work:** DXMT's frame-latency wait on the slow frames (4.7 ms, 0 normally) is the game
   thread waiting for the previous frame's GPU work (`dxgi.maxFrameLatency = 1`), and a drawable is
   free only once the GPU is done with it. The shot frames take longer on the GPU: the shot's rendering
@@ -353,7 +320,7 @@ thread priorities (`docs/THREAD_SCHEDULING.md`). `dxgi.nativeFullscreen = False`
 The panel draws a refresh top to bottom in 6.25 ms at 160 Hz; a spot halfway down appears ~3 ms
 after the flip. Only a higher refresh rate changes this.
 
-## Frame rate (in scope from 2026-12-03)
+## Frame rate
 
 With the transport legs done (keys and mouse reach the game in ~2 ms), the next lever is the game's
 frame time: a key waits on average half a frame for the game's input read, then a whole frame of
@@ -361,8 +328,8 @@ work, so roughly 1.5 × the frame time sits in key-to-screen.
 
 **The GPU limits the frame rate** at the player's settings (Low preset, 3840 × 1600, render scale
 100 %, cap 320). Practice range, active runtime with the fixes and `dxgi.framebufferOnly`, two runs
-each in A B B A order (`logs/queue/20261203-124048-gpu-bound`; GPU busy from the IO registry's
-`Device Utilization %`, sampled every 0.25 s by `session.py`):
+each in A B B A order (GPU busy from the IO registry's `Device Utilization %`, sampled every
+0.25 s):
 
 | render scale | fps | frame ms | p99 | 1 % low | GPU busy | GPU → screen |
 |---|---|---|---|---|---|---|
@@ -380,41 +347,28 @@ each in A B B A order (`logs/queue/20261203-124048-gpu-bound`; GPU busy from the
   own per-frame cost has to be measured at this rate) or cheaper GPU work in DXMT (needs a GPU
   capture; the same capture would explain the slow frame after a shot).
 - **DXMT's present pass is not a hidden cost.** In the game its command buffer spans 0.75 ms a frame,
-  but that includes waiting for the game's rendering: the stand-in at 3840 × 1600 (`panel-size`,
-  1:1 copy) measures 0.19 ms with no rendering of its own and 0.78 ms (0.53–1.16) under heavy
-  rendering (`logs/latency/20261203-125820`, `-125856`). The copy itself is ~0.19 ms, ~5 % of a frame.
+  but that includes waiting for the game's rendering: the stand-in at 3840 × 1600 (1:1
+  copy) measures 0.19 ms with no rendering of its own and 0.78 ms (0.53–1.16) under heavy
+  rendering. The copy itself is ~0.19 ms, ~5 % of a frame.
 - The ~10 % of GPU idle at 100 % is where CPU and GPU take turns (`dxgi.maxFrameLatency = 1`);
   frame latency 2 would fill it but queues a frame, which costs more latency than it saves.
 
-### Against Windows GPUs, and the game's upscaler (2026-12-03)
+### Detail settings and the game's upscaler (2026-12-03)
 
-`logs/queue/20261203-133309-ultra-and-upscaler`, practice range, cap 600, every preset line set
-(picking a preset in the file alone changes only `GFXPresetLevel`, not the detail lines).
-Comparable chips (Notebookcheck's M5 Max analysis): 40-core M5 Max ≈ RTX 5070 laptop in native
-games, ≈ 5070 Ti / 5080 laptop in 3DMark.
+Practice range, cap 600, every preset line set (picking a preset in the file alone changes only
+`GFXPresetLevel`, not the detail lines).
 
-| settings | pixels | fps | 1 % low | GPU busy | GPU → screen | reference |
-|---|---|---|---|---|---|---|
-| Ultra 82 % | 4.1 MP | 177 | 98 | 83 % | 2.76 | 5070 laptop, 2560 × 1600 Ultra, matches: ~160 |
-| Ultra 100 % | 6.1 MP | 130 | 74 | 92 % | 2.62 | |
-| Ultra 117 % | 8.4 MP | 121 | 75 | 98 % | 2.42 | desktop 4070, 4K Ultra: 84–166 (sources disagree) |
-| Low 100 % | 6.1 MP | 257 | 131 | 91 % | 1.45 | |
-| Low 82 %, HighQualityUpsample 0 | 4.1 MP | 291 | 143 | 81 % | 1.99 | |
-| Low 82 %, HighQualityUpsample 1 | 4.1 MP | 273 | 137 | 85 % | 1.84 | |
+| settings | pixels | fps | 1 % low | GPU busy | GPU → screen |
+|---|---|---|---|---|---|
+| Ultra 82 % | 4.1 MP | 177 | 98 | 83 % | 2.76 |
+| Ultra 100 % | 6.1 MP | 130 | 74 | 92 % | 2.62 |
+| Ultra 117 % | 8.4 MP | 121 | 75 | 98 % | 2.42 |
+| Low 100 % | 6.1 MP | 257 | 131 | 91 % | 1.45 |
+| Low 82 %, HighQualityUpsample 0 | 4.1 MP | 291 | 143 | 81 % | 1.99 |
+| Low 82 %, HighQualityUpsample 1 | 4.1 MP | 273 | 137 | 85 % | 1.84 |
 
-- Level with a 5070 laptop (the range is lighter than their matches), as native games on this
-  chip; below what 3DMark suggests. Public Overwatch data is too rough to put a number on any
-  translation cost. 117 % is suspect (38 % more pixels, 7 % slower).
+- 117 % is suspect (38 % more pixels, 7 % slower).
 - HighQualityUpsample 1 costs ~0.23 ms a frame more than 0. At Low most of the frame is not
   per-pixel work: a third fewer pixels cut it only 12 % (27 % at Ultra).
 - GPU → screen grows with GPU load (1.45 ms at Low, 2.4–2.8 at Ultra), not with frame rate.
   For latency, Low at 100 % is the best setting measured.
-
-## How to measure a change
-
-1. Natively first if the stage exists outside Wine (`tests/latency/native/`), then in the Wine
-   stand-in (`tests/latency/run.py`; `--frames-only` for the output leg, injected presses with
-   `--layer-probe` for the input leg), the game last (`tests/game_mode/session.py`, warm-up then
-   A B A).
-2. Put the steps in a plan and run `tests/latency/queue.py` unattended.
-3. One commit per change on the latency branch, with the result in the message, and a line here.

@@ -137,13 +137,12 @@ enum SurroundKnobs {
         guard task == nil else { return }
         let exe=Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/surround_preview")
         guard FileManager.default.isExecutableFile(atPath:exe.path),
-              let head=Bundle.main.url(forResource:"kemar",withExtension:"head",subdirectory:"Surround"),
-              let clip=Bundle.main.url(forResource:"ball-bounce",withExtension:"wav",subdirectory:"Surround") else {
+              let head=Bundle.main.url(forResource:"kemar",withExtension:"head",subdirectory:"Surround") else {
             phase = .failed(L("This copy of {0} has no live preview.",Brand.name));return
         }
         let process=Process(),out=Pipe(),inPipe=Pipe(),lines=LineSplitter()
         process.executableURL=exe
-        process.arguments=[head.path,clip.path]+SurroundKnobs.fixed.split(separator:" ").map(String.init)+knobArguments()
+        process.arguments=[head.path]+SurroundKnobs.fixed.split(separator:" ").map(String.init)+knobArguments()
         process.standardOutput=out;process.standardInput=inPipe;process.standardError=FileHandle.nullDevice
         out.fileHandleForReading.readabilityHandler={ [weak self] handle in
             let data=handle.availableData
@@ -265,7 +264,7 @@ private final class LineSplitter:@unchecked Sendable {
     }
 }
 
-/// A head with the seven 7.1 speakers around it (top is in front); the bouncing ball shows as a
+/// A head with the seven 7.1 speakers around it (top is in front); the knock shows as a
 /// dot where it is.
 struct SurroundSpeakers:View {
     var angle:Double?

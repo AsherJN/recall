@@ -103,7 +103,7 @@ struct SurroundSettingsSheet:View {
         if s.isPlaying,let p=s.pattern {
             return L("Pattern {0} of 5, {1}.",p.formatted(),SurroundSettings.patternNames[max(0,min(4,p-1))])
         }
-        return L("Use headphones. The ball bounces around you; move a setting and hear it change.")
+        return L("Use headphones. A knock travels around you; move a setting and hear it change.")
     }
 
     private func slider(_ knob:SurroundKnobs.Knob, _ s:SurroundSettings)->some View {

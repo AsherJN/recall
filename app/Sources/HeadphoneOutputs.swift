@@ -7,21 +7,12 @@ import SwiftUI
 /// <root>/headphone-outputs.tsv ("<device UID>\theadphones" or "…\tnot-headphones" per line). The
 /// worker passes that file to Wine as WINE_HEADPHONE_OUTPUTS, and Wine's Core Audio driver applies
 /// surround to a stereo output only when it's headphones, by the same rules as `detected` here
-/// (SvallAudio's list first, when it has one)
 /// (patches/wine-coreaudio-surround-headphones-only.patch). Decided when a sound starts playing.
 enum HeadphoneOutputs {
     struct Output:Identifiable,Equatable {
-        /// detected: what Wine decides without a mark in Recall (SvallAudio's list, else macOS).
-        let uid:String, name:String, detected:Bool, isDefault:Bool, markedInSvallAudio:Bool
+        /// detected: what Wine decides without a mark in Recall (what macOS says).
+        let uid:String, name:String, detected:Bool, isDefault:Bool
         var id:String { uid }
-    }
-
-    /// SvallAudio's list of which outputs are headphones (~/Library/Application Support/SvallAudio/
-    /// outputs.json), which Wine's driver also reads for outputs Recall's list doesn't mark.
-    static func svallAudioMarks()->[String:Bool] {
-        let file=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/SvallAudio/outputs.json")
-        guard let data=try? Data(contentsOf:file),let json=try? JSONSerialization.jsonObject(with:data) as? [String:String] else { return [:] }
-        return json.compactMapValues { $0 == "headphones" ? true : $0 == "not-headphones" ? false : nil }
     }
 
     static func file(root:URL)->URL { root.appendingPathComponent("headphone-outputs.tsv") }
@@ -56,12 +47,9 @@ enum HeadphoneOutputs {
         var defaultDevice=AudioDeviceID(0);size=UInt32(MemoryLayout<AudioDeviceID>.size)
         address.mSelector=kAudioHardwarePropertyDefaultOutputDevice
         AudioObjectGetPropertyData(system,&address,0,nil,&size,&defaultDevice)
-        let shared=svallAudioMarks()
         return devices.compactMap { device in
-            guard streams(device).count > 0,let uid=string(device,kAudioDevicePropertyDeviceUID),let name=string(device,kAudioObjectPropertyName),
-                  uid != "SvallAudio_UID" else { return nil }   // SvallAudio itself: Wine plays past it (svallaudio-bypass)
-            return Output(uid:uid,name:name,detected:shared[uid] ?? detectedHeadphones(device,name:name),isDefault:device == defaultDevice,
-                          markedInSvallAudio:shared[uid] != nil)
+            guard streams(device).count > 0,let uid=string(device,kAudioDevicePropertyDeviceUID),let name=string(device,kAudioObjectPropertyName) else { return nil }
+            return Output(uid:uid,name:name,detected:detectedHeadphones(device,name:name),isDefault:device == defaultDevice)
         }.sorted { $0.isDefault && !$1.isDefault }
     }
 
@@ -143,8 +131,7 @@ struct HeadphoneOutputsSheet:View {
             marks[output.uid]=value
             HeadphoneOutputs.save(marks,outputs:outputs,root:model.root)
         })
-        let detail=marked != nil && marked != output.detected ? L("Set by you")
-            : output.markedInSvallAudio ? L("Marked in SvallAudio") : (output.detected ? L("Recognized by macOS") : nil)
+        let detail=marked != nil && marked != output.detected ? L("Set by you") : (output.detected ? L("Recognized by macOS") : nil)
         return SettingSwitch(title:output.isDefault ? L("{0} (current output)",output.name) : output.name,detail:detail,isOn:isOn)
             .accessibilityLabel(L("{0} is headphones",output.name))
     }

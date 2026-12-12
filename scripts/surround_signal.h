@@ -2,7 +2,7 @@
  * scripts/surround_render.py (written to files, rendered by the Wine patch's own model), so both
  * play exactly the same thing. Plain C, no Windows or Mac headers.
  *
- * One ball bounce (scripts/surround/ball-bounce.wav, cut from a recording: README.md there)
+ * One short knock (surround_preview.c, test_sound)
  * repeated at different spots around the listener, in five patterns with a short pause between
  * them. Each hit is panned to its direction between the two nearest 7.1 speakers with equal power,
  * as a game's audio engine pans a sound.
@@ -34,7 +34,7 @@ struct sig_hit { double t; float az; int pass; };
 struct sig
 {
     unsigned int rate;
-    const float *clip;            /* the bounce, mono, at rate */
+    const float *clip;            /* the knock, mono, at rate */
     unsigned long long clip_frames, total;
     int hits, next;               /* next: first hit that may still sound (frames go forward) */
     struct sig_hit hit[SIG_MAX_HITS];

@@ -416,33 +416,7 @@ passes that file as `WINE_HEADPHONE_OUTPUTS` (`<device UID>\theadphones` or `\tn
 line). An output the file doesn't list is headphones when macOS says so: a stream whose terminal is
 headphones, the built-in jack's headphone source, or a Bluetooth device named like headphones. It is
 decided when a stream starts and when a program asks for the mix format. From SteamDriver's
-`wine-coreaudio-surround-headphones-only.patch`, reading Recall's file instead of SvallAudio's.
-
-`wine-coreaudio-svallaudio-bypass.patch` (applies after `wine-coreaudio-surround-headphones-only.patch`)
-skips SvallAudio, a Mac app with its own 7.1 output device that renders everything the Mac plays for
-headphones about 12 ms later than Wine's headphone surround. With headphone surround on, a render stream
-opened on SvallAudio (`SvallAudio_UID`) plays on the headphones SvallAudio plays on
-(`~/Library/Application Support/SvallAudio/svallaudio/output.json`) instead, with headphone surround here;
-everything else on the Mac still goes through SvallAudio. While one plays, `games/bypass/<pid>` there
-holds the program's name, which SvallAudio shows. An output neither Recall's list nor the player has
-marked is headphones when SvallAudio's `outputs.json` says so, before macOS's detection. The folder is
-found through the user's real home: Wine's `HOME` is Recall's own. From SteamDriver's patch of the same
-name, without its follow-the-default output (Recall's `wine-audio-devices.patch` tells the game about
-output changes instead). `tests/audio/bypass_check.c` plays like a game to check it.
-
-`wine-macos-avx-signal-context.patch` (contributed by @Seglats, from SteamDriver) keeps the AVX
-registers' upper halves (YMM0–15) through exceptions and thread suspension. macOS signal contexts,
-Rosetta's included, carry the AVX state, but not in the XSAVE layout Wine reads on Linux, so Wine
-never read it: exception contexts and `GetThreadContext` of a suspended thread had stale upper
-halves, and continuing from an exception didn't restore them. Recall advertises AVX to the game
-(`ROSETTA_ADVERTISE_AVX=1`), so any exception handled in AVX code could corrupt those registers. The
-upper halves are now copied from the signal context into the exception context's XSAVE area and
-written back when execution continues.
-
-`wine-socket-recvtos-cmsg.patch` (contributed by @Seglats, from SteamDriver) passes the received
-TOS byte of a UDP packet on to Windows programs that ask for it (`IP_RECVTOS`). macOS and the BSDs
-deliver it under `IP_RECVTOS`, Linux under `IP_TOS`, and Wine only knew Linux's name, so the control
-message was dropped. On SteamDriver this ended an assert in Steam's networking.
+`wine-coreaudio-surround-headphones-only.patch`, reading Recall's file.
 
 Apply each patch once, in this order, first using `git apply --check`.
 Do not combine them with historical candidate patch variants.
