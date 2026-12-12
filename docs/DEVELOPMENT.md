@@ -8,8 +8,48 @@ uses locally learned recipes; it cannot prepare effects never encountered before
 Current launch policy uses three drawables, eight normal-priority compiler
 workers, DXGI maximum frame latency one, normal Wine presentation, frame pacing
 mode 3 with a 1 ms margin, and shader variants prepared when the game creates
-its shaders. It preserves the saved game FPS limit. Diagnostic overlay presentation has
-a known focus-return failure and is not a supported player option.
+its shaders. It preserves the saved game FPS limit.
+
+Overlay presentation (`DXMT_CANVAS_OVERLAY`, which hosts the game's Metal view in a borderless
+window above Wine's) stays off and is not a player option. It was tested end to end on 2026-11-30
+and not pursued, because:
+
+- **No latency gain where it was measured.** Space bar to screen on a 160 Hz LG 38GN950, filmed at
+  240 fps and averaged over 70-90 presses each (a camera script, not in the repository): 52.5 ± 1.9 ms off,
+  52.7 ± 1.3 ms on. DXMT's display log agreed: the same GPU-to-screen and submit-to-screen times
+  (about 2 minutes of practice range per run).
+- **The presentation step is a small part of the total.** Of about 52 ms from key to screen, the few
+  milliseconds the overlay can save sit in the compositor; the rest is the keyboard, the game and
+  Wine's input path, which it does not touch.
+- **macOS composites it anyway on that monitor.** It presents no app directly there (also found by
+  SteamDriver), so the overlay takes the same path as Wine's own window.
+- **It made frame times rougher.** About twice the frame-time spikes, and lower 1 % and 0.1 % lows, in
+  both measured pairs, with no change in held frames on screen.
+- **The built-in screen's gain is uncertain.** `tests/presentation/display_path_probe.m`
+  (PROBE_SCREEN picks the screen) shows the overlay reaching the direct path more often there, but
+  the probe's imitation of Wine's window reached it too in many passes (about 57 % against 44 % of
+  frames on average, both swinging widely), and it was not measured in the game.
+- **It needed driver work to behave**, now in `wine-v1-canvas.patch` so the option works when someone
+  measures it again. Before, it capped the game at 120 fps: moved into a window ordered in at the
+  same moment, the layer got no presentation times and 120 drawables a second (the throwaway warm-up
+  window did not help). The empty overlay is now ordered in first and the view moved in about 0.1 s
+  later (16 ms was enough in the probe); the view goes back to the Wine window when focus leaves and
+  is attached again on return; and the overlay joins only the fullscreen Space, not all Spaces, so
+  it no longer hangs over the Space the player swipes to. Tested in game on the LG: full frame rate,
+  clean returns after Cmd-Tab and a minute away.
+
+Removing the overlay code entirely was considered and not done: it runs through
+`wine-v1-canvas.patch` and `wine-winemac-activation.patch` around the fullscreen canvas every player
+uses, so taking it out risks that canvas for code that is off.
+
+The map of both latency legs, stage by stage with code locations and every measured cost, is
+`docs/LATENCY.md`. Where key-to-screen time goes, measured stage by stage with native test apps before changing Wine
+or DXMT, is in `docs/LATENCY.md`: the one large saving found is reading keys from
+IOHIDManager instead of AppKit's main thread (about 6–9 ms). On the presentation side, Wine runs
+under Rosetta, where a Metal layer that is not framebuffer-only costs ~1.75 ms between the GPU
+finishing a frame and the frame being on screen (`dxgi.framebufferOnly = True` removes it; measured
+in the game, no frame-rate cost). Why thread priorities are not a lever under Wine (threads
+lose their QoS class to wineserver's Mach policies): `docs/THREAD_SCHEDULING.md`.
 
 Layout:
 

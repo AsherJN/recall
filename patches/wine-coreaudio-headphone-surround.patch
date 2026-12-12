@@ -1,0 +1,480 @@
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index 7acd8f2..c2a1733 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -40,6 +40,7 @@
+ #include <sys/stat.h>
+ #include <sys/ioctl.h>
+ #include <fcntl.h>
++#include <math.h>
+ #include <fenv.h>
+ #include <unistd.h>
+ #include <dlfcn.h>
+@@ -107,8 +108,116 @@ struct coreaudio_stream
+     INT32 getbuf_last;
+     WAVEFORMATEX *fmt;
+     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
++    struct binaural *binaural;
+ };
+ 
++/* Headphone surround (WINE_HEADPHONE_SURROUND=1): a stereo output device is offered to
++ * Windows programs as 7.1, and each speaker channel of a multichannel stream is rendered for
++ * the two ears through measured head responses: MIT's KEMAR (Bill Gardner and Keith Martin,
++ * MIT Media Lab, 1994), reshaped with settings fitted to a reference headphone renderer
++ * (SteamDriver's scripts/surround_fit). The filters come from a file,
++ * WINE_HEADPHONE_SURROUND_FILTERS (below): Recall passes the fitted ones its app ships, or the
++ * player's own. Each speaker position's filter per ear at 48 kHz is resampled to the stream's
++ * rate; a short, quiet reverb tail (a four-line feedback delay network) follows. The audio unit
++ * then gets plain stereo float, so macOS does no downmix of its own. Off unless set, and off
++ * when the filters can't be read. */
++#define SURROUND_IR_RATE 48000
++#define SURROUND_IR_TAPS 304
++enum surround_pos { SURROUND_C, SURROUND_FLC, SURROUND_FRC, SURROUND_FL, SURROUND_FR, SURROUND_SL, SURROUND_SR,
++                    SURROUND_S5L, SURROUND_S5R, SURROUND_BL, SURROUND_BR, SURROUND_BC, SURROUND_POSITIONS };
++
++#define BIN_MAX_CHANNELS 18
++#define BIN_MAX_TAPS (SURROUND_IR_TAPS * 4 + 8)  /* the filters at up to 192 kHz */
++#define BIN_HIST 2048           /* input history per channel (power of two): a filter and the tail's start */
++#define BIN_FDN 4
++
++struct binaural_chan
++{
++    BOOL lfe;
++    enum surround_pos pos;
++    float gain;
++};
++
++struct binaural
++{
++    UINT channels, bytes;
++    BOOL is_float;
++    UINT pos;
++    int taps, tail_delay;
++    struct binaural_chan ch[BIN_MAX_CHANNELS];
++    float *ir[SURROUND_POSITIONS][2];       /* reversed, at the stream's rate; NULL when unused */
++    float hist[BIN_MAX_CHANNELS][2 * BIN_HIST]; /* each sample written twice, so reads never wrap */
++    float *fdn[BIN_FDN];
++    int fdn_len[BIN_FDN], fdn_pos[BIN_FDN];
++    float fdn_damp[BIN_FDN], fdn_g, fdn_k;
++    float tail_level;
++};
++
++/* The filters: WINE_HEADPHONE_SURROUND_FILTERS names a file baked by the live preview
++ * (scripts/surround_preview.c, which Recall's app also uses to bake the fitted defaults it ships):
++ * "SDSURR1\0", rate, taps, positions, a gain per position, the LFE gain, the tail (level, time,
++ * damping, start), then each position's filters per ear. Anything unexpected (size, rate, taps, a
++ * value that isn't finite) and headphone surround stays off. */
++struct surround_baked
++{
++    float gain[SURROUND_POSITIONS], lfe, tail, tail_rt, tail_lp, tail_ms;
++    float ir[SURROUND_POSITIONS][2][SURROUND_IR_TAPS];
++};
++
++static struct surround_baked *surround_baked_load(void)
++{
++    const char *path = getenv("WINE_HEADPHONE_SURROUND_FILTERS");
++    struct surround_baked *s;
++    char magic[8];
++    unsigned int head[3], i, n;
++    FILE *f;
++    long size;
++    const float *v;
++
++    if(!path || !*path || !(f = fopen(path, "rb"))) return NULL;
++    fseek(f, 0, SEEK_END);
++    size = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    if(size != (long)(sizeof(magic) + sizeof(head) + sizeof(struct surround_baked)) ||
++       fread(magic, 1, sizeof(magic), f) != sizeof(magic) || memcmp(magic, "SDSURR1", 8) ||
++       fread(head, sizeof(head[0]), 3, f) != 3 ||
++       head[0] != SURROUND_IR_RATE || head[1] != SURROUND_IR_TAPS || head[2] != SURROUND_POSITIONS ||
++       !(s = malloc(sizeof(*s)))){
++        WARN("headphone surround: %s isn't a filter file for this driver; surround stays off\n", path);
++        fclose(f);
++        return NULL;
++    }
++    n = fread(s, sizeof(*s), 1, f);
++    fclose(f);
++    for(i = 0, v = (const float *)s; n == 1 && i < sizeof(*s) / sizeof(float); i++)
++        if(!isfinite(v[i])) n = 0;
++    if(n != 1 || s->tail_rt <= 0 || s->tail_ms < 0){
++        WARN("headphone surround: %s couldn't be read; surround stays off\n", path);
++        free(s);
++        return NULL;
++    }
++    TRACE("headphone surround: filters from %s\n", path);
++    return s;
++}
++
++static BOOL headphone_surround(void)
++{
++    static int on = -1;
++    if(on < 0){
++        const char *env = getenv("WINE_HEADPHONE_SURROUND");
++        struct surround_baked *filters = NULL;
++        on = env && *env && *env != '0';
++        /* Without filters nothing could render the 7.1 a stereo device would be offered as. */
++        if(on && !(filters = surround_baked_load())){
++            WARN("headphone surround: no filters (WINE_HEADPHONE_SURROUND_FILTERS); stereo as usual\n");
++            on = 0;
++        }
++        free(filters);
++        TRACE("headphone surround %s\n", on ? "on" : "off");
++    }
++    return on;
++}
++
+ static const REFERENCE_TIME def_period = 100000;
+ static const REFERENCE_TIME min_period = 50000;
+ 
+@@ -403,6 +512,239 @@ static AudioDeviceID voice_microphone(AudioDeviceID default_id, const AudioDevic
+     return default_id;
+ }
+ 
++static UINT device_channel_count(AudioDeviceID device, EDataFlow flow)
++{
++    AudioObjectPropertyAddress addr;
++    AudioBufferList *buffers;
++    UInt32 size;
++    UINT ret = 0;
++    int i;
++
++    addr.mSelector = kAudioDevicePropertyStreamConfiguration;
++    addr.mScope = get_scope(flow);
++    addr.mElement = 0;
++
++    if(AudioObjectGetPropertyDataSize(device, &addr, 0, NULL, &size) != noErr) return 0;
++    if(!(buffers = malloc(size))) return 0;
++    if(AudioObjectGetPropertyData(device, &addr, 0, NULL, &size, buffers) == noErr)
++        for(i = 0; i < buffers->mNumberBuffers; i++)
++            ret += buffers->mBuffers[i].mNumberChannels;
++    free(buffers);
++    return ret;
++}
++
++static DWORD get_channel_mask(unsigned int channels);
++
++/* Sample size in bytes for the formats headphone surround reads, 0 for others. */
++static UINT binaural_bytes(const WAVEFORMATEX *fmt, BOOL *is_float)
++{
++    const WAVEFORMATEXTENSIBLE *fmtex = (const WAVEFORMATEXTENSIBLE *)fmt;
++    BOOL ext = fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE;
++
++    *is_float = fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
++                (ext && IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
++    if(*is_float) return fmt->wBitsPerSample == 32 ? 4 : 0;
++    if(fmt->wFormatTag != WAVE_FORMAT_PCM && !(ext && IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM)))
++        return 0;
++    switch(fmt->wBitsPerSample){
++    case 16: return 2;
++    case 24: return 3;
++    case 32: return 4;
++    }
++    return 0;
++}
++
++/* Whether a render stream in this format on this device is played as headphone surround. */
++static BOOL binaural_wanted(EDataFlow flow, AudioDeviceID device, const WAVEFORMATEX *fmt)
++{
++    BOOL is_float;
++    UINT dev_channels;
++
++    if(flow != eRender || !headphone_surround()) return FALSE;
++    if(fmt->nChannels <= 2 || fmt->nChannels > BIN_MAX_CHANNELS) return FALSE;
++    if(!binaural_bytes(fmt, &is_float) || fmt->nBlockAlign != fmt->nChannels * binaural_bytes(fmt, &is_float))
++        return FALSE;
++    dev_channels = device_channel_count(device, flow);
++    return dev_channels > 0 && dev_channels <= 2;
++}
++
++static enum surround_pos binaural_position(DWORD bit, DWORD mask)
++{
++    BOOL sides = (mask & (SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT)) != 0;
++    BOOL backs = (mask & (SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT)) != 0;
++
++    /* with only one pair of surrounds (5.1), they sit at 110 degrees */
++    switch(bit){
++    case SPEAKER_FRONT_LEFT: case SPEAKER_TOP_FRONT_LEFT: return SURROUND_FL;
++    case SPEAKER_FRONT_RIGHT: case SPEAKER_TOP_FRONT_RIGHT: return SURROUND_FR;
++    case SPEAKER_FRONT_LEFT_OF_CENTER: return SURROUND_FLC;
++    case SPEAKER_FRONT_RIGHT_OF_CENTER: return SURROUND_FRC;
++    case SPEAKER_BACK_LEFT: case SPEAKER_TOP_BACK_LEFT: return sides ? SURROUND_BL : SURROUND_S5L;
++    case SPEAKER_BACK_RIGHT: case SPEAKER_TOP_BACK_RIGHT: return sides ? SURROUND_BR : SURROUND_S5R;
++    case SPEAKER_BACK_CENTER: case SPEAKER_TOP_BACK_CENTER: return SURROUND_BC;
++    case SPEAKER_SIDE_LEFT: return backs ? SURROUND_SL : SURROUND_S5L;
++    case SPEAKER_SIDE_RIGHT: return backs ? SURROUND_SR : SURROUND_S5R;
++    }
++    return SURROUND_C;   /* front center, top center, top front center, unlisted channels */
++}
++
++/* A 48 kHz filter at the stream's rate (windowed sinc, band-limited below 48 kHz), reversed. */
++static void binaural_resample(const float *h, float *out, int taps, float rate)
++{
++    float ratio = SURROUND_IR_RATE / rate, fc = rate < SURROUND_IR_RATE ? rate / SURROUND_IR_RATE : 1.0f;
++    int n, k;
++
++    for(n = 0; n < taps; n++){
++        float t = n * ratio, sum = 0;
++        if(ratio == 1.0f) sum = n < SURROUND_IR_TAPS ? h[n] : 0;
++        else for(k = 0; k < SURROUND_IR_TAPS; k++){
++            float x = fc * (t - k);
++            if(fabsf(x) >= 16) continue;
++            sum += h[k] * (x == 0 ? 1.0f : sinf((float)M_PI * x) / ((float)M_PI * x)) * (0.5f + 0.5f * cosf((float)M_PI * x / 16))
++                   * ratio * fc;
++        }
++        out[taps - 1 - n] = sum;
++    }
++}
++
++static void binaural_free(struct binaural *b)
++{
++    int i, e;
++
++    if(!b) return;
++    for(i = 0; i < SURROUND_POSITIONS; i++)
++        for(e = 0; e < 2; e++) free(b->ir[i][e]);
++    for(i = 0; i < BIN_FDN; i++) free(b->fdn[i]);
++    free(b);
++}
++
++static struct binaural *binaural_create(const WAVEFORMATEX *fmt)
++{
++    static const float fdn_ms[BIN_FDN] = {29.1f, 37.4f, 41.7f, 48.0f};
++    struct surround_baked *baked = surround_baked_load();
++    struct binaural *b;
++    DWORD mask, bit = 1;
++    float rate = fmt->nSamplesPerSec;
++    UINT c, e, i;
++
++    if(!baked) return NULL;   /* the file went away since the stream's format was chosen */
++    if(!(b = calloc(1, sizeof(*b)))){ free(baked); return NULL; }
++    b->channels = fmt->nChannels;
++    b->bytes = binaural_bytes(fmt, &b->is_float);
++    b->taps = (int)ceilf(SURROUND_IR_TAPS * rate / SURROUND_IR_RATE);
++    if(b->taps > BIN_MAX_TAPS) b->taps = BIN_MAX_TAPS;
++    mask = fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE ? ((const WAVEFORMATEXTENSIBLE *)fmt)->dwChannelMask
++                                                       : get_channel_mask(fmt->nChannels);
++
++    for(c = 0; c < b->channels; c++){
++        struct binaural_chan *ch = &b->ch[c];
++        DWORD this_bit = 0;
++
++        /* Windows orders a stream's channels by ascending speaker bit. */
++        while(bit && !(mask & bit)) bit <<= 1;
++        if(bit){ this_bit = bit; bit <<= 1; }
++
++        if(this_bit == SPEAKER_LOW_FREQUENCY){
++            ch->lfe = TRUE;
++            ch->gain = baked->lfe;
++            continue;
++        }
++        ch->pos = binaural_position(this_bit, mask);
++        ch->gain = baked->gain[ch->pos];
++        for(e = 0; e < 2; e++){
++            if(b->ir[ch->pos][e]) continue;
++            if(!(b->ir[ch->pos][e] = malloc(b->taps * sizeof(float)))) goto fail;
++            binaural_resample(baked->ir[ch->pos][e], b->ir[ch->pos][e], b->taps, rate);
++        }
++        TRACE("channel %u: speaker 0x%x at position %u, %d taps\n", c, (unsigned int)this_bit, ch->pos, b->taps);
++    }
++
++    b->tail_level = baked->tail;
++    b->tail_delay = (int)(baked->tail_ms / 1000 * rate);
++    if(b->tail_delay > BIN_HIST - 1) b->tail_delay = BIN_HIST - 1;
++    for(i = 0; i < BIN_FDN; i++){
++        b->fdn_len[i] = (int)(fdn_ms[i] * rate / 1000);
++        if(!(b->fdn[i] = calloc(b->fdn_len[i], sizeof(float)))) goto fail;
++    }
++    /* lines and reverb time scale together, so the gain per pass stays the same */
++    b->fdn_g = powf(10, -3.0f * 0.040f / baked->tail_rt);
++    b->fdn_k = 1 - expf(-2 * (float)M_PI * baked->tail_lp / rate);
++    free(baked);
++    return b;
++
++fail:
++    free(baked);
++    binaural_free(b);
++    return NULL;
++}
++
++static float binaural_sample(const struct binaural *b, const BYTE *frame, UINT c)
++{
++    switch(b->bytes){
++    case 2: return ((const INT16 *)frame)[c] / 32768.0f;
++    case 3:
++    {
++        const BYTE *s = frame + 3 * c;
++        return (INT32)(((UINT32)s[0] << 8) | ((UINT32)s[1] << 16) | ((UINT32)s[2] << 24)) / 2147483648.0f;
++    }
++    case 4: return b->is_float ? ((const float *)frame)[c] : ((const INT32 *)frame)[c] / 2147483648.0f;
++    }
++    return 0;
++}
++
++/* One frame of the stream (NULL: silence) to one stereo float frame. */
++static void binaural_frame(struct binaural *b, const BYTE *frame, float *out)
++{
++    float mono = 0, y[BIN_FDN], sum = 0;
++    UINT c, i;
++    int k;
++
++    out[0] = out[1] = 0;
++    b->pos = (b->pos + 1) & (BIN_HIST - 1);
++    for(c = 0; c < b->channels; c++){
++        struct binaural_chan *ch = &b->ch[c];
++        float v = frame ? binaural_sample(b, frame, c) * ch->gain : 0;
++        float l0 = 0, l1 = 0, l2 = 0, l3 = 0, r0 = 0, r1 = 0, r2 = 0, r3 = 0;
++        const float *x, *h0, *h1;
++
++        if(ch->lfe){
++            out[0] += v;
++            out[1] += v;
++            continue;
++        }
++        b->hist[c][b->pos] = b->hist[c][b->pos + BIN_HIST] = v;
++        /* the filters are stored reversed: both run forward over the last taps samples */
++        x = b->hist[c] + b->pos + BIN_HIST - (b->taps - 1);
++        h0 = b->ir[ch->pos][0];
++        h1 = b->ir[ch->pos][1];
++        for(k = 0; k + 3 < b->taps; k += 4){
++            l0 += h0[k] * x[k]; l1 += h0[k + 1] * x[k + 1]; l2 += h0[k + 2] * x[k + 2]; l3 += h0[k + 3] * x[k + 3];
++            r0 += h1[k] * x[k]; r1 += h1[k + 1] * x[k + 1]; r2 += h1[k + 2] * x[k + 2]; r3 += h1[k + 3] * x[k + 3];
++        }
++        for(; k < b->taps; k++){
++            l0 += h0[k] * x[k];
++            r0 += h1[k] * x[k];
++        }
++        out[0] += (l0 + l1) + (l2 + l3);
++        out[1] += (r0 + r1) + (r2 + r3);
++        mono += b->hist[c][b->pos + BIN_HIST - b->tail_delay];
++    }
++
++    /* tail: Householder feedback matrix, damped, decorrelated left and right outputs */
++    for(i = 0; i < BIN_FDN; i++){
++        y[i] = b->fdn[i][b->fdn_pos[i]];
++        b->fdn_damp[i] += b->fdn_k * (y[i] - b->fdn_damp[i]);
++        if(fabsf(b->fdn_damp[i]) < 1e-20f) b->fdn_damp[i] = 0;   /* no denormals once quiet */
++        sum += b->fdn_damp[i];
++    }
++    for(i = 0; i < BIN_FDN; i++){
++        b->fdn[i][b->fdn_pos[i]] = b->fdn_g * (b->fdn_damp[i] - 0.5f * sum) + 0.12f * mono;
++        if(++b->fdn_pos[i] == b->fdn_len[i]) b->fdn_pos[i] = 0;
++    }
++    out[0] += 0.10f * b->tail_level * (y[0] - y[2] + 0.5f * y[1]);
++    out[1] += 0.10f * b->tail_level * (y[1] - y[3] + 0.5f * y[2]);
++}
++
+ static NTSTATUS unix_process_attach(void *args)
+ {
+ #ifdef _WIN64
+@@ -604,6 +946,22 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
++    if(stream->binaural){
++        float *out = data->mBuffers[0].mData;
++        UINT32 i, frames = stream->playing ? min(nframes, stream->held_frames) : 0;
++
++        for(i = 0; i < nframes; i++){
++            const BYTE *frame = NULL;
++            if(i < frames)
++                frame = stream->local_buffer + ((stream->lcl_offs_frames + i) % stream->bufsize_frames) * stream->fmt->nBlockAlign;
++            binaural_frame(stream->binaural, frame, out + 2 * i);
++        }
++        stream->lcl_offs_frames = (stream->lcl_offs_frames + frames) % stream->bufsize_frames;
++        stream->held_frames -= frames;
++        os_unfair_lock_unlock(&stream->lock);
++        return noErr;
++    }
++
+     if(stream->playing){
+         lcl_offs_bytes = stream->lcl_offs_frames * stream->fmt->nBlockAlign;
+         to_copy_frames = min(nframes, stream->held_frames);
+@@ -812,7 +1170,7 @@ static HRESULT ca_get_audiodesc(AudioStreamBasicDescription *desc,
+ 
+ static HRESULT ca_setup_audiounit(EDataFlow dataflow, AudioComponentInstance unit,
+                                   const WAVEFORMATEX *fmt, AudioStreamBasicDescription *dev_desc,
+-                                  AudioConverterRef *converter)
++                                  AudioConverterRef *converter, BOOL binaural)
+ {
+     OSStatus sc;
+     HRESULT hr;
+@@ -869,6 +1227,23 @@ static HRESULT ca_setup_audiounit(EDataFlow dataflow, AudioComponentInstance uni
+         }
+     }else{
+         AudioChannelLayout layout;
++        WAVEFORMATEXTENSIBLE stereo;
++
++        if(binaural){
++            /* headphone surround hands the unit stereo float (binaural_frame) */
++            memset(&stereo, 0, sizeof(stereo));
++            stereo.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
++            stereo.Format.nChannels = 2;
++            stereo.Format.nSamplesPerSec = fmt->nSamplesPerSec;
++            stereo.Format.wBitsPerSample = 32;
++            stereo.Format.nBlockAlign = 8;
++            stereo.Format.nAvgBytesPerSec = 8 * fmt->nSamplesPerSec;
++            stereo.Format.cbSize = sizeof(stereo) - sizeof(WAVEFORMATEX);
++            stereo.Samples.wValidBitsPerSample = 32;
++            stereo.dwChannelMask = KSAUDIO_SPEAKER_STEREO;
++            stereo.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
++            fmt = &stereo.Format;
++        }
+ 
+         hr = ca_get_audiodesc(dev_desc, fmt);
+         if(FAILED(hr))
+@@ -963,7 +1338,13 @@ static NTSTATUS unix_create_stream(void *args)
+         goto end;
+     }
+ 
+-    params->result = ca_setup_audiounit(stream->flow, stream->unit, stream->fmt, &stream->dev_desc, &stream->converter);
++    if(binaural_wanted(stream->flow, stream->dev_id, stream->fmt)){
++        stream->binaural = binaural_create(stream->fmt);
++        TRACE("headphone surround for this %u-channel stream\n", stream->fmt->nChannels);
++    }
++
++    params->result = ca_setup_audiounit(stream->flow, stream->unit, stream->fmt, &stream->dev_desc,
++                                        &stream->converter, stream->binaural != NULL);
+     if(FAILED(params->result)) goto end;
+ 
+     input.inputProcRefCon = stream;
+@@ -1032,6 +1413,7 @@ end:
+     if(FAILED(params->result)){
+         if(stream->converter) AudioConverterDispose(stream->converter);
+         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
++        binaural_free(stream->binaural);
+         free(stream->fmt);
+         free(stream);
+     } else {
+@@ -1073,6 +1455,7 @@ static NTSTATUS unix_release_stream( void *args )
+         NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer,
+                             &size, MEM_RELEASE);
+     }
++    binaural_free(stream->binaural);
+     free(stream->fmt);
+     free(stream);
+     params->result = S_OK;
+@@ -1312,6 +1695,13 @@ static NTSTATUS unix_get_mix_format(void *args)
+     }
+     params->fmt->Format.nSamplesPerSec = rate;
+ 
++    /* headphone surround: a stereo device is offered as 7.1 */
++    if(params->flow == eRender && headphone_surround() && params->fmt->Format.nChannels <= 2 &&
++       device_channel_count(dev_id, params->flow) - 1 < 2){
++        params->fmt->Format.nChannels = 8;
++        params->fmt->dwChannelMask = KSAUDIO_SPEAKER_7POINT1_SURROUND;
++    }
++
+     params->fmt->Format.wBitsPerSample = 32;
+     params->fmt->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+ 
+@@ -1337,7 +1727,8 @@ static NTSTATUS unix_is_format_supported(void *args)
+     unit = get_audiounit(params->flow, dev_id);
+ 
+     converter = NULL;
+-    params->result = ca_setup_audiounit(params->flow, unit, params->fmt_in, &dev_desc, &converter);
++    params->result = ca_setup_audiounit(params->flow, unit, params->fmt_in, &dev_desc, &converter,
++                                        binaural_wanted(params->flow, dev_id, params->fmt_in));
+     AudioComponentInstanceDispose(unit);
+     if(converter) AudioConverterDispose(converter);
+ 

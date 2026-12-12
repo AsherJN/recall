@@ -52,6 +52,7 @@ int main(int argc, char **argv)
 {
     XINPUT_STATE last[XUSER_MAX_COUNT] = {0};
     DWORD seconds = argc > 1 ? atoi(argv[1]) : 0, start, slot;
+    LARGE_INTEGER frequency, now;
 
     list_hid();
     for (slot = 0; slot < XUSER_MAX_COUNT; slot++)
@@ -63,18 +64,24 @@ int main(int argc, char **argv)
         XInputGetState(slot, &last[slot]);
     }
     fflush(stdout);
-    for (start = GetTickCount(); GetTickCount() - start < seconds * 1000; Sleep(10))
+    /* Polled without pause (a game polls once a frame; this sees every update), each change with
+     * QueryPerformanceCounter in microseconds and the packet number, so the runner can tell the
+     * update rate a game gets and the gaps between updates. */
+    QueryPerformanceFrequency(&frequency);
+    for (start = GetTickCount(); GetTickCount() - start < seconds * 1000; Sleep(0))
     {
         for (slot = 0; slot < XUSER_MAX_COUNT; slot++)
         {
             XINPUT_STATE state;
             if (XInputGetState(slot, &state) != ERROR_SUCCESS || state.dwPacketNumber == last[slot].dwPacketNumber) continue;
-            printf("xinput %lu: buttons %04x lt %3u rt %3u lx %6d ly %6d rx %6d ry %6d\n", slot,
+            QueryPerformanceCounter(&now);
+            printf("xinput %lu: t %lld packet %lu buttons %04x lt %3u rt %3u lx %6d ly %6d rx %6d ry %6d\n", slot,
+                   now.QuadPart * 1000000 / frequency.QuadPart, state.dwPacketNumber,
                    state.Gamepad.wButtons, state.Gamepad.bLeftTrigger, state.Gamepad.bRightTrigger,
                    state.Gamepad.sThumbLX, state.Gamepad.sThumbLY, state.Gamepad.sThumbRX, state.Gamepad.sThumbRY);
-            fflush(stdout);
             last[slot] = state;
         }
     }
+    fflush(stdout);
     return 0;
 }

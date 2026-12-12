@@ -8,8 +8,10 @@ import IOKit.hid
 /// macOS the game runs as part of this app, so the permission is the app's: it is asked for when the
 /// player chooses High-precision and continues past its explanation (HighPrecisionMouseSheet), never
 /// from inside the game, and only the player can change it afterwards, in System Settings. macOS's
-/// prompt speaks of keystrokes; the window driver opens only mice and reads only their movement and
-/// buttons (cocoa_app.m hid_start). Without the permission the mouse works as Standard does.
+/// prompt speaks of keystrokes; for High-precision the window driver opens only mice and reads only
+/// their movement and buttons (cocoa_app.m hid_start). Keyboards are opened only with Faster key
+/// response on (worker: WINEMAC_KEY_SOURCE=hid; cocoa_window.m macdrv_hid_keys_start), which the
+/// player turns on separately. Without the permission the mouse works as Standard does.
 enum InputMonitoring {
     enum Access:String { case allowed, denied, undecided }
     static var access:Access {

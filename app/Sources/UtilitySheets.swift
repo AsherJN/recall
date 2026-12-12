@@ -53,6 +53,11 @@ struct SettingsSheet:View {
     @State private var aboutMouse=false
     /// Advanced › Custom renderer settings' editor (RendererSettingsSheet, REC-85).
     @State private var editRenderer=false
+    /// General › Key combos' editor (KeyOverridesSheet).
+    @State private var editKeyCombos=false
+    @State private var checkController=false
+    @State private var editHeadphoneOutputs=false
+    @State private var editSurround=false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body:some View {
         VStack(spacing:16) {
@@ -99,6 +104,10 @@ struct SettingsSheet:View {
             } message: { Text(L("Overwatch and Battle.net must be closed. This reinstalls the files this app adds and refreshes the Windows environment. Overwatch, its settings and your Battle.net sign-in are kept.")) }
             .sheet(isPresented:$confirmKorean) { KoreanSupportSheet { model.chooseRegion(.korea) } }
             .sheet(isPresented:$editRenderer) { RendererSettingsSheet(model:model) }
+            .sheet(isPresented:$editKeyCombos) { KeyOverridesSheet(model:model) }
+            .sheet(isPresented:$checkController) { ControllerCheckSheet(model:model) }
+            .sheet(isPresented:$editHeadphoneOutputs) { HeadphoneOutputsSheet(model:model) }
+            .sheet(isPresented:$editSurround) { SurroundSettingsSheet(model:model) }
             .sheet(isPresented:$explainHighPrecision) {
                 HighPrecisionMouseSheet(access:model.inputMonitoring,confirm:model.turnOnHighPrecision)
             }
@@ -126,6 +135,8 @@ struct SettingsSheet:View {
             updates
             battleNet
             mouse
+            keyCombos
+            controller
             highlightMark
             if model.showsDiscord { discord }
             if !model.canChangeLocation || model.otherInstallation != nil { installLocation }
@@ -141,6 +152,7 @@ struct SettingsSheet:View {
         case .audio:
             microphone
             sound
+            surround
         case .advanced:
             troubleshooting
             logs
@@ -178,6 +190,23 @@ struct SettingsSheet:View {
         case .downloading, .installing: return L("Updating…")
         case .failed: return L("Couldn’t reach GitHub; check your connection")
         default: return L("Version {0}",UpdateCheck.installed)
+        }
+    }
+    /// Key combos (AppModel.keyOverrides, KeyOverridesSheet): macOS shortcuts that go to Overwatch
+    /// instead. Battle.net carries them from when it opens, so they change only while it is closed.
+    private var keyCombos:some View {
+        let count=model.keyOverrides.count
+        return LauncherPanel(inset:16) {
+            action(L("Key combos"),
+                   detail:count==0 ? L("Send macOS shortcuts such as ⌃ Space to Overwatch instead.") : L("{0} set up. They go to Overwatch instead of macOS.",count.formatted()),
+                   button:L("Edit…")) { editKeyCombos=true }
+        }
+    }
+    /// Controller check (ControllerCheckSheet): what Overwatch gets from each button, with the
+    /// active runtime's Wine in a prefix of its own; it waits for Battle.net to be closed.
+    private var controller:some View {
+        LauncherPanel(inset:16) {
+            action(L("Controller"),detail:L("Check that every button reaches Overwatch as itself."),button:L("Check…")) { checkController=true }
         }
     }
     /// REC-97: the Recall mark in saved MP4 highlights, asked once (HighlightMarkSheet).
@@ -276,7 +305,18 @@ struct SettingsSheet:View {
                          : L("Overwatch reads your mouse directly, skipping macOS’s mouse layer."))
                         .font(LauncherStyle.font(12)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 }
-                if let running=model.running { closeFirst(running,several:false) }
+                // Faster key response (AppModel.fasterKeys, PR #73): experimental, off by default; its line
+                // says the cost plainly (owner, November 12). Changes while Battle.net is closed.
+                Divider().padding(.vertical,6)
+                // The only setting that reads the keyboard (worker: WINEMAC_KEY_SOURCE=hid): with Input
+                // Monitoring keys come from IOHID, otherwise only AppKit's display-synchronized loop is off
+                // (docs/LATENCY.md). High-precision reads the mouse alone.
+                SettingSwitch(title:L("Faster key response"),
+                              detail:allowed
+                                ? L("Overwatch reads your keyboard directly, so keys arrive about 3 ms sooner. With a very fast mouse, menus may hitch slightly.")
+                                : L("Keys reach Overwatch 1 to 3 ms sooner. With a very fast mouse, menus may hitch slightly."),
+                              isOn:$model.fasterKeys,disabled:model.running != nil) { ExperimentalLabel() }
+                if let running=model.running { closeFirst(running,several:true) }
             }.animation(reduceMotion ? nil : .easeOut(duration:0.3),value:input)
                 .animation(reduceMotion ? nil : .easeOut(duration:0.3),value:waiting)
         }.onAppear { model.inputMonitoring=InputMonitoring.access }
@@ -610,6 +650,26 @@ struct SettingsSheet:View {
             note(L("Speakers and headphones"),L("Overwatch plays through the sound output selected on your Mac. You can connect headphones or switch outputs at any time, even during a match."))
         }
     }
+    /// Headphone surround (AppModel.headphoneSurround, from SteamDriver), experimental and off by default.
+    /// While on, Outputs… (HeadphoneOutputsSheet) chooses which outputs are headphones, the only ones it
+    /// plays on, and Settings… (SurroundSettingsSheet) tunes the sound with a live preview. Like the
+    /// HUD, the switch changes while Battle.net is closed.
+    private var surround:some View {
+        LauncherPanel(inset:16) {
+            VStack(alignment:.leading,spacing:6) {
+                SettingSwitch(title:L("Headphone surround"),
+                              detail:L("Overwatch plays 7.1 sound, mixed for your headphones, so you can hear where sounds come from."),
+                              isOn:$model.headphoneSurround,disabled:model.running != nil) { ExperimentalLabel() }
+                if model.headphoneSurround {
+                    Divider().padding(.vertical,6)
+                    action(L("Headphone outputs"),detail:L("Surround plays only on outputs marked as headphones."),button:L("Outputs…")) { editHeadphoneOutputs=true }
+                    Divider().padding(.vertical,6)
+                    action(L("Sound"),detail:L("Speaker positions, room and tone, heard live while you change them."),button:L("Settings…")) { editSurround=true }
+                }
+                if let running=model.running { closeFirst(running,several:false) }
+            }
+        }
+    }
     private func note(_ title:String,_ text:String) -> some View {
         VStack(alignment:.leading,spacing:2) {
             Text(title).font(LauncherStyle.font(14,.semibold))
@@ -727,18 +787,12 @@ struct SettingsSheet:View {
     /// directly, issue #15). Battle.net and Overwatch carry it from when they start. Korean
     /// accounts linked to Nexon (#16) are the Korea region, in General, from 1.4.1. The player's own
     /// renderer lines (REC-85) are edited in their own sheet and apply at the next Play.
-    /// Faster key response (AppModel.fasterKeys, PR #73) is experimental and off by default; its
-    /// line says the cost plainly (owner, November 12). Like the HUD, it changes while Battle.net is closed.
     private var advanced:some View {
         let locked=model.running != nil || !model.canChangeAdvanced
         return LauncherPanel(inset:16) {
             VStack(alignment:.leading,spacing:6) {
                 SettingSwitch(title:L("Detect network proxy automatically"),detail:L("Only needed on some work or school networks."),
                               isOn:Binding(get:{ model.proxyAutoDetect },set:{ model.setAdvanced(.proxyAutoDetect,$0) }),disabled:locked)
-                Divider().padding(.vertical,6)
-                SettingSwitch(title:L("Faster key response"),
-                              detail:L("Keys reach Overwatch 1 to 3 ms sooner. With a very fast mouse, menus may hitch slightly."),
-                              isOn:$model.fasterKeys,disabled:model.running != nil) { ExperimentalLabel() }
                 if let running=model.running { closeFirst(running,several:true) }
                 Divider().padding(.vertical,6)
                 action(L("Custom renderer settings"),detail:model.rendererCustomOn ? L("On. Your dxmt.conf lines are added at each launch.") : L("Your own dxmt.conf lines, added at each launch."),
@@ -833,7 +887,7 @@ struct HighPrecisionMouseSheet:View {
             LauncherPanel(inset:20) {
                 VStack(alignment:.leading,spacing:14) {
                     point("scope",L("Straight from your mouse"),L("High-precision skips macOS’s mouse layer and reads your mouse directly, for the most precise input {0} offers.",Brand.name))
-                    point("lock.shield",L("Only your mouse"),L("macOS will ask to let {0} “receive keystrokes”, because one permission covers both mice and keyboards. {0} reads only your mouse, never your keyboard, and its code is public on GitHub.",Brand.name))
+                    point("lock.shield",L("Only your mouse"),L("macOS will ask to let {0} “receive keystrokes”, because one permission covers both mice and keyboards. High-precision reads only your mouse, never your keyboard. Only Faster key response, if you turn it on, reads your keyboard. {0}’s code is public on GitHub.",Brand.name))
                     point("arrow.uturn.backward",L("Easy to undo"),L("Switch back to Standard any time in Settings › General."))
                 }
             }

@@ -75,6 +75,6 @@
     "high": "0.8"
   },
   "renderer_profile": "config/dxmt-source60-1200.conf",
-  "renderer_profile_sha256": "908714b7136bd21711681713fbab945ad195a6bacb8775b6c45de63d570fa9f7",
+  "renderer_profile_sha256": "17025c6532c55db7a8899ebdae81018c99c10b1ab5dc11d8a4d32cb3e1926de2",
   "reference_identity": "docs/candidate-v6.json"
 }

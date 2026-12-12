@@ -35,6 +35,9 @@ STATE = re.compile(r'^[a-z][a-z0-9_-]*$')
 UNITS = {'ms', 'Hz', 'GB', 'MB', 'FPS'}
 # Literals that read like sentences but never reach the screen.
 NOT_SCREEN_TEXT = {
+    'qc ultra',  # HeadphoneOutputs: a headphone name pattern matched against device names
+    # SurroundKnobs.fixed: the surround preview's fixed model arguments, never on screen
+    'ild_lo=0.834084 ild_hi=1.0258 contrast=0.434911 smooth=0.9529 xover=18.1179 eq=0.663981 lo_f=171.974 hi_f=5578.91 d_side=0 d_back=0 early=0 room_lp=1033.36 tail_lp=6271.11 tail_ms=5.04038',
     'Overwatch 2 Mac',  # the app's old name, replaced when Recall moves into Applications
     'Light appearance', 'Dark appearance',  # preview builds' developer menu
     # The pipeline helper's log lines, which ShaderRecord turns into support report codes.

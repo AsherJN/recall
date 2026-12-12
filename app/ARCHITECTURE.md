@@ -305,7 +305,7 @@ tests stand one in with `OW2_SETUP_TEST_CHIP`) and reports `display_sync`. The s
 `not_launched`. A player's own line in Custom renderer settings still wins, and the editor lists
 Recall's line among Recall's settings.
 
-Settings › Advanced › Faster key response (`AppModel.fasterKeys`; PR #73 by Seglats, 1.6.4) is
+Settings › General › Mouse › Faster key response (`AppModel.fasterKeys`; PR #73 by Seglats, 1.6.4) is
 experimental and off by default. On, the app passes `launch --faster-keys 1` and the worker adds
 `WINEMAC_APPKIT_UPDATE_CYCLE=0` to Battle.net's environment, so the Mac driver turns off AppKit's
 display-synchronized event loop: keys stop waiting for the next display refresh (1 to 3 ms sooner at
