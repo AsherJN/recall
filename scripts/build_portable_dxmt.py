@@ -65,7 +65,7 @@ def prepare_source(work):
     # of read whole, have no total size limit, and can be prepared in batches that each add one
     # (DXMT_PIPELINE_CACHE_APPEND); learning goes on until the disk is nearly full.
     shader_pack=ROOT/'patches/dxmt-shader-pack.patch'
-    if hashlib.sha256(shader_pack.read_bytes()).hexdigest()!='26b64c19f499e4e7fbccfa9402ab0bdd5a0e383af2d5098aa00c9abcd7182773':raise ValueError('Accepted shader pack patch changed')
+    if hashlib.sha256(shader_pack.read_bytes()).hexdigest()!='45a9baa8cfc1c1b666e72a3754e7ac5ca870f71f9ecfbfd316306881ab1578d3':raise ValueError('Accepted shader pack patch changed')
     check=subprocess.run(['git','apply','--check',str(shader_pack)],cwd=source,capture_output=True)
     if check.returncode==0:run('git','apply',shader_pack,cwd=source)
     else:run('git','apply','--reverse','--check',shader_pack,cwd=source)

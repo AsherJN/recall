@@ -141,6 +141,20 @@ gameplay gains, resource behavior with thousands of pipelines, Wine bridge
 integration, or mesh/tessellation support. The startup budget limits when new
 work starts; an already executing Metal call cannot be forcibly canceled.
 
+## Archive lookup under contention
+
+From the Recall root, prepare the DXMT source in a fresh workspace and run the probe.
+
+```sh
+python3 scripts/build_portable_dxmt.py --workspace runtime/dxmt --source-only
+python3 tests/pipeline_cache/run_archive_contention.py --source runtime/dxmt/dxmt-source
+```
+
+The probe holds the cache lock while a second thread looks up a pipeline.
+The lookup must return without waiting. It must attach the archive only after
+startup publishes it. The probe also checks startup with no archives.
+It needs a Metal device and uses an empty archive created in memory.
+
 ## Native archive-extension regression
 
 ```sh
