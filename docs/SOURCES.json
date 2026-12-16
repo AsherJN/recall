@@ -27,7 +27,7 @@
     },
     {
      "patch": "patches/dxmt-shader-pack.patch",
-     "sha256": "26b64c19f499e4e7fbccfa9402ab0bdd5a0e383af2d5098aa00c9abcd7182773",
+     "sha256": "45a9baa8cfc1c1b666e72a3754e7ac5ca870f71f9ecfbfd316306881ab1578d3",
      "applies_after": "patches/dxmt-metalfx-upscaling.patch"
     },
     {
@@ -191,7 +191,7 @@
   },
   {
    "path": "patches/dxmt-shader-pack.patch",
-   "sha256": "26b64c19f499e4e7fbccfa9402ab0bdd5a0e383af2d5098aa00c9abcd7182773"
+   "sha256": "45a9baa8cfc1c1b666e72a3754e7ac5ca870f71f9ecfbfd316306881ab1578d3"
   },
   {
    "path": "patches/wine-portable-directory-boolean.patch",

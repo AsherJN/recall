@@ -78,7 +78,7 @@ def build(output,workspace,runtime_archive,icon=None,identity=None,preview=False
     native=workspace/'dxmt-source/src/winemetal/unix'
     # Compile only the exact accepted pipeline source, not an arbitrary checkout. Checked before
     # anything is written, so a refused build leaves no partial bundle behind.
-    accepted={'pipeline_cache.c': '2aa5d8252ab7aef24aa37b8104e2c40b00cdd5e43e6807bfb6c5607b6781f0ce', 'pipeline_cache.h': '5e4558226c4e4144af5f199ffd435f6c94b04ff3c9f17714605eabc0abaea16f', 'pipeline_recipe.c': '47c3c7bbb4f9286c38de1316a7bc47300faad79dc0ae40be86292da93e889dc6', 'pipeline_recipe.h': '40f4193da8270d9f3f60b8306fa6f0680f3cf226e7e307625c7a795020f18af2'}
+    accepted={'pipeline_cache.c': 'bfcc6e0772d6574a9d2ca73d63aeab478c41b1c18f6df02997bdbbdf55de06de', 'pipeline_cache.h': '5e4558226c4e4144af5f199ffd435f6c94b04ff3c9f17714605eabc0abaea16f', 'pipeline_recipe.c': '47c3c7bbb4f9286c38de1316a7bc47300faad79dc0ae40be86292da93e889dc6', 'pipeline_recipe.h': '40f4193da8270d9f3f60b8306fa6f0680f3cf226e7e307625c7a795020f18af2'}
     sources=('pipeline_cache.c','pipeline_cache.h','pipeline_recipe.c','pipeline_recipe.h')
     for name in sources:
         if not (native/name).is_file() or sha(native/name)!=accepted[name]:
