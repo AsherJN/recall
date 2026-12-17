@@ -99,6 +99,51 @@ reflection), a draw whose only output is stream output gets a pass without
 attachments, and point draws append instance after instance and draw after draw,
 as D3D does.
 
+### Render pass optimizations
+
+`dxmt-render-passes.patch` is the eighth DXMT patch. It changes the renderer built from
+source. It leaves the published runtime, Wine, the game and the user’s settings alone.
+The new paths target 64-bit Overwatch on Apple M5 Max with Apple GPU family 10 support.
+The offline DXMT replayer can use the same paths in benchmark mode. Native 4K Medium
+was the test configuration. Some passes match at other resolutions as well.
+
+Review the patch in the following order.
+
+1. Start with `src/dxmt/dxmt_context.cpp` for the process and device checks, then
+   `dxmt_context.hpp` for the layout of a physical render pass and the mapping
+   back to the original attachments.
+2. Read `src/dxmt/recall/attachments.hpp` and `tile_plan.hpp` for the checks on resource
+   aliasing, load and store actions, dependencies and queries. `geometry.hpp`,
+   `lighting.hpp` and `stencil_history.hpp` combine compatible work so intermediate
+   colors can stay on the GPU tile. `shadows.hpp` handles depth comparisons separately.
+3. Follow the shader and pipeline selection in `src/d3d11/d3d11_pipeline.cpp` and
+   `d3d11_shader.cpp` into `src/airconv/recall/`. These check recognized shader
+   shapes and bindings, including material, shadow, lighting and anti-aliasing
+   passes. A different shader, an incompatible attachment or an unavailable
+   replacement pipeline must leave the ordinary draw path usable.
+
+To inspect the changes as source files, follow [BUILDING.md](../docs/BUILDING.md)
+and use a separate workspace for each side of the comparison. From Recall’s root,
+run the following in a checkout of this change.
+
+```sh
+python3 -B scripts/build_portable_dxmt.py --source-only --workspace runtime/review
+git -C runtime/review/dxmt-source apply --reverse --check "$PWD/patches/dxmt-render-passes.patch"
+python3 -B scripts/renderer_settings.py --source runtime/review/dxmt-source --check
+python3 -B tests/run_portable.py
+```
+
+For the control, use the parent revision and repeat source preparation in another
+workspace. The two trees use the same pinned DXMT revision. Compare their `src/`
+directories with `git diff --no-index` to see only this layer, including new headers.
+The portable tests exercise the actual process, device, shader pair and attachment checks with
+stand-ins for the host APIs. They do not measure graphics performance.
+
+For a runtime build, follow the full assembly procedure in [BUILDING.md](../docs/BUILDING.md).
+Check `render_passes_patch_sha256` in `dxmt-build-proof.json` against the last DXMT
+entry in [SOURCES.json](../docs/SOURCES.json). Use the matching set of DXMT components.
+Historical partial replacement recipes cannot package this build.
+
 ## Wine
 
 These apply to the `sources/wine` subtree of the

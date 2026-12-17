@@ -789,6 +789,15 @@ class StreamOutput(unittest.TestCase):
         self.proof['stream_output_patch_sha256'] = derive_runtime.sha(derive_runtime.ROOT / 'patches/dxmt-stream-output.patch')
         (self.workspace / 'dxmt-build-proof.json').write_text(json.dumps(self.proof))
 
+    def test_render_pass_build_cannot_replace_a_subset_of_the_runtime(self):
+        self.proof['render_passes_patch_sha256'] = derive_runtime.sha(derive_runtime.ROOT / 'patches/dxmt-render-passes.patch')
+        (self.workspace / 'dxmt-build-proof.json').write_text(json.dumps(self.proof))
+        for derive in (derive_runtime.derive_shader_pack, derive_runtime.derive_gpu_errors,
+                       derive_runtime.derive_stream_output):
+            with self.subTest(recipe=derive.__name__), self.assertRaisesRegex(ValueError, 'assemble_portable_runtime'):
+                derive('base', 'next', '-', self.workspace)
+            self.assertFalse((self.artifacts / 'next').exists())
+
     def test_only_d3d11_and_winemetal_are_replaced(self):
         derive_runtime.derive_stream_output('base', 'next', '-', self.workspace)
         manifest = check_archive(self.artifacts / 'next.tar.gz')

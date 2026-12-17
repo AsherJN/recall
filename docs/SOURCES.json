@@ -39,6 +39,11 @@
      "patch": "patches/dxmt-stream-output.patch",
      "sha256": "4361f2d828b5761ea22fde36d0c02af2562f7f4a19a68e143b7ab53003f518ab",
      "applies_after": "patches/dxmt-gpu-errors.patch"
+    },
+    {
+     "patch": "patches/dxmt-render-passes.patch",
+     "sha256": "a7f70a3cbde8188697793b94bab288cd8ad8ae5d57f8ede870440e5ac92d2f1e",
+     "applies_after": "patches/dxmt-stream-output.patch"
     }
    ],
    "nvapi_headers_commit": "d08488fcc82eef313b0464db37d2955709691e94",
