@@ -429,6 +429,14 @@ def check_paths(path):
             start += len(needle)
 
 
+def historical_dxmt_proof(dxmt_workspace):
+    """The historical recipes replace only their own components and record only their own patches."""
+    proof = json.loads((dxmt_workspace / 'dxmt-build-proof.json').read_text())
+    if 'render_passes_patch_sha256' in proof:
+        raise ValueError('The render pass build requires the full DXMT set. Use scripts/assemble_portable_runtime.py')
+    return proof
+
+
 def derive_components(base_version, version, identity, dxmt_workspace):
     """v1.0: the play-tested Wine components, DXMT build and renderer profile replace the base's."""
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', version):
@@ -450,7 +458,7 @@ def derive_components(base_version, version, identity, dxmt_workspace):
         sources[relative] = built
         replaced[relative] = {'build_sha256': build['sha256'], 'built_by': f'scripts/build_wine_native.py {component}',
                               'patch': build['patch'], 'patch_sha256': build['patch_sha256']}
-    proof = json.loads((dxmt_workspace / 'dxmt-build-proof.json').read_text())
+    proof = historical_dxmt_proof(dxmt_workspace)
     install = dxmt_workspace / 'dxmt-install'
     for relative, built in DXMT_FILES.items():
         if proof['files'][built] != sha(install / built):
@@ -942,7 +950,7 @@ def derive_metalfx(base_version, version, identity, dxmt_workspace):
     manifest = json.loads((base / 'runtime.json').read_text())
     if manifest['version'] != base_version:
         raise ValueError('The base artifact names a different version')
-    proof = json.loads((dxmt_workspace / 'dxmt-build-proof.json').read_text())
+    proof = historical_dxmt_proof(dxmt_workspace)
     install = dxmt_workspace / 'dxmt-install'
     for patch, key in DXMT_PATCHES.items():
         if proof.get(key) != sha(ROOT / patch):
@@ -998,7 +1006,7 @@ def derive_shader_pack(base_version, version, identity, dxmt_workspace):
     manifest = json.loads((base / 'runtime.json').read_text())
     if manifest['version'] != base_version:
         raise ValueError('The base artifact names a different version')
-    proof = json.loads((dxmt_workspace / 'dxmt-build-proof.json').read_text())
+    proof = historical_dxmt_proof(dxmt_workspace)
     install = dxmt_workspace / 'dxmt-install'
     for patch, key in SHADER_PACK_PATCHES.items():
         if proof.get(key) != sha(ROOT / patch):
@@ -1037,7 +1045,7 @@ def derive_gpu_errors(base_version, version, identity, dxmt_workspace):
     for relative in GPU_ERRORS_REPLACED:
         if relative not in manifest['files']:
             raise ValueError(f'{base_version} has no {relative} (derive from a MetalFX runtime, 1.3 or later)')
-    proof = json.loads((dxmt_workspace / 'dxmt-build-proof.json').read_text())
+    proof = historical_dxmt_proof(dxmt_workspace)
     install = dxmt_workspace / 'dxmt-install'
     for patch, key in GPU_ERRORS_PATCHES.items():
         if proof.get(key) != sha(ROOT / patch):
@@ -1081,7 +1089,7 @@ def derive_stream_output(base_version, version, identity, dxmt_workspace):
     manifest = json.loads((base / 'runtime.json').read_text())
     if manifest['version'] != base_version:
         raise ValueError('The base artifact names a different version')
-    proof = json.loads((dxmt_workspace / 'dxmt-build-proof.json').read_text())
+    proof = historical_dxmt_proof(dxmt_workspace)
     install = dxmt_workspace / 'dxmt-install'
     for patch, key in STREAM_OUTPUT_PATCHES.items():
         if proof.get(key) != sha(ROOT / patch):

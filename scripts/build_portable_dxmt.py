@@ -22,13 +22,35 @@ SIGNING=ROOT/'runtime/signing/recall-nvngx'
 def run(*args,**kwargs):return subprocess.run([str(a) for a in args],check=True,**kwargs)
 
 
+def apply_stack(source, patches):
+    # Later patches edit earlier hunks. Check one combined diff in reverse for each
+    # possible prefix, then apply the missing suffix as a single transaction.
+    parts = [path.read_bytes() for path in patches]
+    # The pinned layers include CRLF headers. Keep their exact bytes even when
+    # the developer has configured apply.whitespace=fix.
+    apply = ['git', 'apply', '--whitespace=nowarn']
+    for count in range(len(parts), -1, -1):
+        if count and subprocess.run([*apply, '--check', '--reverse'], cwd=source,
+                                    input=b''.join(parts[:count]), capture_output=True).returncode:
+            continue
+        if count < len(parts):
+            rest = b''.join(parts[count:])
+            check = subprocess.run([*apply, '--check'], cwd=source, input=rest, capture_output=True)
+            if check.returncode:
+                reason = check.stderr.decode(errors='replace').strip()
+                raise ValueError(f'Cannot apply DXMT patches after {count} layers. {reason}')
+            subprocess.run(apply, cwd=source, input=rest, check=True)
+        return
+
+
 def prepare_source(work):
     """DXMT at its pinned commit with the accepted patches, in WORK/dxmt-source. It is all the app
     build needs (build_native_app.py --workspace WORK): its pipeline sources come from here."""
     source=work/'dxmt-source'
-    if not source.exists():run('git','clone','--no-checkout','https://github.com/NerRobDog/dxmt',source)
+    fresh = not source.exists()
+    if fresh:run('git','clone','--no-checkout','https://github.com/NerRobDog/dxmt',source)
     current=subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip()
-    if current!=BASE:run('git','-C',source,'checkout','--detach',BASE)
+    if fresh or current!=BASE:run('git','-C',source,'checkout','--detach',BASE)
     run('git','-C',source,'submodule','update','--init','--recursive')
     current=subprocess.check_output(['git','-C',str(source/'include/native/directx'),'rev-parse','HEAD'],text=True).strip()
     if current!=HEADERS:raise ValueError('DirectX header identity mismatch')
@@ -36,19 +58,11 @@ def prepare_source(work):
     if current!=NVAPI:raise ValueError('NVAPI header identity mismatch')
     patch=ROOT/'patches/dxmt-v1-private.patch'
     if hashlib.sha256(patch.read_bytes()).hexdigest()!='5afcbde9512381c37e975450d08f7fd3cef1e8755739f1f5b4ae8f1563de5199':raise ValueError('Accepted renderer patch changed')
-    check=subprocess.run(['git','apply','--check',str(patch)],cwd=source,capture_output=True)
-    if check.returncode==0:run('git','apply',patch,cwd=source)
-    else:run('git','apply','--reverse','--check',patch,cwd=source)
     # v1.0: the play-tested performance work (DXMT replay branch e873a90) on top.
     performance=ROOT/'patches/dxmt-v1-performance.patch'
     if hashlib.sha256(performance.read_bytes()).hexdigest()!='b119feb670a3e2ffe656159118e99a75abc5b9a8097e77096c512a01b81861f2':raise ValueError('Accepted performance patch changed')
-    check=subprocess.run(['git','apply','--check',str(performance)],cwd=source,capture_output=True)
-    if check.returncode==0:run('git','apply',performance,cwd=source)
-    else:run('git','apply','--reverse','--check',performance,cwd=source)
     portable_patch=ROOT/'patches/dxmt-portable-metal.patch'
-    check=subprocess.run(['git','apply','--check',str(portable_patch)],cwd=source,capture_output=True)
-    if check.returncode==0:run('git','apply',portable_patch,cwd=source)
-    else:run('git','apply','--reverse','--check',portable_patch,cwd=source)
+    if hashlib.sha256(portable_patch.read_bytes()).hexdigest()!='3b9d6a3248c62e8eb3b623fbd3f5c4939d6973dfa366e827b7d25e814428745d':raise ValueError('Accepted portable Metal patch changed')
     # 1.3: DLSS on MetalFX. Direct3D 12 entry points and NVIDIA's failure codes in the DLSS
     # stand-in, and a d3d12.dll whose device only answers NVIDIA Streamline's setup questions.
     # MetalFX writes the DLSS output with shader-write usage (the 1.2 compression keeps it from
@@ -58,17 +72,11 @@ def prepare_source(work):
     # Sharpening setting) is a contrast-adaptive pass, also compiled at run time.
     metalfx=ROOT/'patches/dxmt-metalfx-upscaling.patch'
     if hashlib.sha256(metalfx.read_bytes()).hexdigest()!='87ab3e3a74a1c140653d6d66cda6576049472c8999afab68bccc866e48028b17':raise ValueError('Accepted MetalFX patch changed')
-    check=subprocess.run(['git','apply','--check',str(metalfx)],cwd=source,capture_output=True)
-    if check.returncode==0:run('git','apply',metalfx,cwd=source)
-    else:run('git','apply','--reverse','--check',metalfx,cwd=source)
     # 1.4: the shader pack holds every learned pipeline. Its archives are hashed in pieces instead
     # of read whole, have no total size limit, and can be prepared in batches that each add one
     # (DXMT_PIPELINE_CACHE_APPEND); learning goes on until the disk is nearly full.
     shader_pack=ROOT/'patches/dxmt-shader-pack.patch'
     if hashlib.sha256(shader_pack.read_bytes()).hexdigest()!='45a9baa8cfc1c1b666e72a3754e7ac5ca870f71f9ecfbfd316306881ab1578d3':raise ValueError('Accepted shader pack patch changed')
-    check=subprocess.run(['git','apply','--check',str(shader_pack)],cwd=source,capture_output=True)
-    if check.returncode==0:run('git','apply',shader_pack,cwd=source)
-    else:run('git','apply','--reverse','--check',shader_pack,cwd=source)
     # 1.6.3 (REC-76): GPU errors. Each GPU error is sorted (hang, fault, a bystander discarded), logged
     # with the encoder that was running (DXMT_GPU_ERROR_DETAIL) and recorded beside the session's logs
     # (DXMT_GPU_REPORT); MetalFX starts its history again after one and, after a hang, can move from
@@ -76,18 +84,17 @@ def prepare_source(work):
     # access nothing can be drawn again, so the game ends (DXMT_GPU_LOST_EXIT).
     gpu_errors=ROOT/'patches/dxmt-gpu-errors.patch'
     if hashlib.sha256(gpu_errors.read_bytes()).hexdigest()!='384d8d252ae9bf9baa0b37f9cf9d1617665b4fdbcb9d2f0801cc138694aee207':raise ValueError('Accepted GPU errors patch changed')
-    check=subprocess.run(['git','apply','--check',str(gpu_errors)],cwd=source,capture_output=True)
-    if check.returncode==0:run('git','apply',gpu_errors,cwd=source)
-    else:run('git','apply','--reverse','--check',gpu_errors,cwd=source)
     # Stream output through a point pass-through geometry shader, which Overwatch uses for the buffer
     # behind many particle effects: every such draw was dropped and the effects flickered.
     stream_output=ROOT/'patches/dxmt-stream-output.patch'
     if hashlib.sha256(stream_output.read_bytes()).hexdigest()!='4361f2d828b5761ea22fde36d0c02af2562f7f4a19a68e143b7ab53003f518ab':raise ValueError('Accepted stream output patch changed')
-    check=subprocess.run(['git','apply','--check',str(stream_output)],cwd=source,capture_output=True)
-    if check.returncode==0:run('git','apply',stream_output,cwd=source)
-    else:run('git','apply','--reverse','--check',stream_output,cwd=source)
-    return source,{'patch':patch,'performance':performance,'portable':portable_patch,'metalfx':metalfx,'shader_pack':shader_pack,
-                   'gpu_errors':gpu_errors,'stream_output':stream_output}
+    render_passes=ROOT/'patches/dxmt-render-passes.patch'
+    if hashlib.sha256(render_passes.read_bytes()).hexdigest()!='a7f70a3cbde8188697793b94bab288cd8ad8ae5d57f8ede870440e5ac92d2f1e':raise ValueError('Accepted render pass patch changed')
+    patches = {'patch': patch, 'performance': performance, 'portable': portable_patch, 'metalfx': metalfx,
+               'shader_pack': shader_pack, 'gpu_errors': gpu_errors, 'stream_output': stream_output,
+               'render_passes': render_passes}
+    apply_stack(source, patches.values())
+    return source, patches
 
 
 def build(work,tools,jobs,signing=SIGNING):
@@ -120,6 +127,7 @@ def build(work,tools,jobs,signing=SIGNING):
         'shader_pack_patch_sha256':hashlib.sha256(shader_pack.read_bytes()).hexdigest(),
         'gpu_errors_patch_sha256':hashlib.sha256(gpu_errors.read_bytes()).hexdigest(),
         'stream_output_patch_sha256':hashlib.sha256(stream_output.read_bytes()).hexdigest(),
+        'render_passes_patch_sha256':hashlib.sha256(patches['render_passes'].read_bytes()).hexdigest(),
         'nvngx_certificate_sha256':hashlib.sha256((signing/sign_pe.LEAF).read_bytes()).hexdigest(),
         'portable_metal_patch_sha256':hashlib.sha256(portable_patch.read_bytes()).hexdigest(),
         'portable_metal_wrapper_sha256':hashlib.sha256(wrapper.read_bytes()).hexdigest(),
