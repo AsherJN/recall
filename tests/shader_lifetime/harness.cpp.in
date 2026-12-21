@@ -127,6 +127,7 @@ struct Device {
 struct ThreadpoolWork {};
 static std::atomic_uint64_t g_compiled_shader_variants{0};
 struct Task : ThreadpoolWork {
+  bool cache_only_ = false;
   std::vector<ManagedShader> ir_holders_;
   ManagedShader shader_;
   Device *device_;

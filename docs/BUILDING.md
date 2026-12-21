@@ -19,13 +19,12 @@ reference.
 | Wine | `https://media.codeweavers.com/pub/crossover/source/crossover-sources-26.3.0.tar.gz`, `sources/wine` subtree |
 | Engine recipe reference | Soju commit `3a350b32bf906dd2a509b18c642a5a2676de022a`, `engine-v1.5` |
 | LLVM / Windows compiler | LLVM 15.0.7 x86_64; llvm-mingw 20251216 UCRT macOS universal |
-| Other build tools | Bison 3.8.2, Python 3.10+, Meson/Ninja, Apple Command Line Tools (macOS 26.5 SDK) and Metal compiler |
+| Other build tools | Bison 3.8.2, Python 3.11+, Meson/Ninja, Apple Command Line Tools (macOS 26.5 SDK) and Metal compiler |
 
-Initialize DXMT at its exact commit and initialize the pinned DirectX and NVAPI
-headers submodules. Apply, once each and in this order, `patches/dxmt-v1-private.patch`,
-`patches/dxmt-v1-performance.patch`, `patches/dxmt-portable-metal.patch`,
-`patches/dxmt-metalfx-upscaling.patch`, `patches/dxmt-shader-pack.patch`,
-`patches/dxmt-gpu-errors.patch` and `patches/dxmt-stream-output.patch`.
+Use the pinned commits for DXMT and its DirectX and NVAPI submodules.
+Apply the DXMT patches in the order shown in [SOURCES.json](SOURCES.json).
+The [patch guide](../patches/README.md#dxmt) explains each change.
+
 Extract the Wine source and apply, once each and in this order,
 `patches/wine-v1-canvas.patch`, `patches/wine-mouselook.patch`,
 `patches/wine-portable-directory-boolean.patch`, Soju's
@@ -91,7 +90,7 @@ and a fresh full-engine rebuild remain required before binary publication.
 
 ## Tests
 
-On macOS with Python 3.10+ and Apple Command Line Tools:
+On macOS, the tests require Python 3.11+ and Apple Command Line Tools.
 
 ```sh
 python3 tests/run_portable.py
@@ -127,10 +126,38 @@ AVFoundation, and with FFmpeg when it is installed; it needs an engine with `win
 `app/Resources/release.json` pins) and the pinned LLVM-MinGW. `tests/run_highlights.py` checks the
 app's Highlights window and the Recall mark without Wine.
 
+## Skip unused render targets
+
+Trimming requires a runtime with the [DXMT trimming patch](../patches/README.md#unused-render-targets).
+It remains experimental and off by default until more players try it on other Macs.
+The [depth/stencil and shutdown fixes](../patches/README.md#separate-dxmt-fixes)
+apply with trimming on or off.
+
+1. Open **Settings › Advanced › Custom renderer settings › Edit…**.
+2. Add `d3d11.trimUnusedRenderTargets = True` on a separate line.
+3. Enable **Use these settings**.
+4. Select **Save**.
+
+The change takes effect the next time you select **Play**.
+To disable trimming, remove the line. Select **Save**.
+
+To update a runtime, set `BASE_VERSION` to its directory name under `runtime/phase-2/artifacts/`.
+Set `VERSION` to a new version. Set `IDENTITY` to your Developer ID Application certificate fingerprint.
+The following commands rebuild DXMT and replace `d3d11.dll` and `winemetal.so`.
+
+```sh
+python3 scripts/build_portable_dxmt.py --workspace runtime/phase-2 --jobs 2
+python3 scripts/derive_runtime.py --base-version "$BASE_VERSION" \
+    --version "$VERSION" --identity "$IDENTITY" --attachment-trim runtime/phase-2
+```
+
+See the [offscreen tests](../tests/attachment_trim/README.md) for pixel and performance checks.
+
 ## Release build pipeline
 
-Each script prints its options with `--help`. Run them in order from a clean
-checkout with Apple Command Line Tools, clang, make, pkg-config and Python 3.10+:
+The release build requires Python 3.11+, Apple Command Line Tools, clang, make
+and pkg-config. Each script prints its options with `--help`.
+Run these commands in order from a clean checkout.
 
 ```sh
 python3 scripts/build_portable_runtime.py --workspace runtime/phase-2 --download-only

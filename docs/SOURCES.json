@@ -39,6 +39,21 @@
      "patch": "patches/dxmt-stream-output.patch",
      "sha256": "4361f2d828b5761ea22fde36d0c02af2562f7f4a19a68e143b7ab53003f518ab",
      "applies_after": "patches/dxmt-gpu-errors.patch"
+    },
+    {
+     "patch": "patches/dxmt-default-dsv.patch",
+     "sha256": "c5c880371c882a58716b089e616a4a14b1843ec5cad891eee104db41f67180ca",
+     "applies_after": "patches/dxmt-stream-output.patch"
+    },
+    {
+     "patch": "patches/dxmt-attachment-trim.patch",
+     "sha256": "a340a2d4910318900cbde15761434759375849f19bffebc13fcb5564d918af39",
+     "applies_after": "patches/dxmt-default-dsv.patch"
+    },
+    {
+     "patch": "patches/dxmt-queue-shutdown.patch",
+     "sha256": "a7bc29b14ac6c4b208afa040c886a2e1840e96acf8ad73a6805616a823dec750",
+     "applies_after": "patches/dxmt-attachment-trim.patch"
     }
    ],
    "nvapi_headers_commit": "d08488fcc82eef313b0464db37d2955709691e94",

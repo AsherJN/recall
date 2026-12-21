@@ -815,6 +815,80 @@ class StreamOutput(unittest.TestCase):
             derive_runtime.derive_stream_output('base', 'next', '-', self.workspace)
         self.assertFalse((self.artifacts / 'next').exists())
 
+    def test_attachment_trim_refuses_a_legacy_build(self):
+        with self.assertRaises(ValueError):
+            derive_runtime.derive_attachment_trim('base', 'next', '-', self.workspace)
+        self.assertFalse((self.artifacts / 'next').exists())
+
+
+class AttachmentTrim(unittest.TestCase):
+    def setUp(self):
+        StreamOutput.setUp(self)
+        self.proof['default_dsv_patch_sha256'] = derive_runtime.sha(derive_runtime.ROOT / 'patches/dxmt-default-dsv.patch')
+        self.proof['attachment_trim_patch_sha256'] = derive_runtime.sha(derive_runtime.ROOT / 'patches/dxmt-attachment-trim.patch')
+        self.proof['queue_shutdown_patch_sha256'] = derive_runtime.sha(derive_runtime.ROOT / 'patches/dxmt-queue-shutdown.patch')
+        self.proof_path = self.workspace / 'dxmt-build-proof.json'
+        self.proof_path.write_text(json.dumps(self.proof))
+
+    def test_only_d3d11_and_the_native_bridge_change(self):
+        derive_runtime.derive_attachment_trim('base', 'next', '-', self.workspace)
+        self.check_trim_archive()
+
+    def test_stream_output_records_all_patches_for_a_trim_build(self):
+        derive_runtime.derive_stream_output('base', 'next', '-', self.workspace)
+        self.check_trim_archive()
+
+    def check_trim_archive(self):
+        manifest = check_archive(self.artifacts / 'next.tar.gz')
+        dest = self.artifacts / 'next'
+        modules = ['lib/wine/x86_64-unix/winemetal.so', 'lib/wine/x86_64-windows/d3d11.dll']
+        patches = [*derive_runtime.STREAM_OUTPUT_PATCHES, 'patches/dxmt-default-dsv.patch',
+                   'patches/dxmt-attachment-trim.patch', 'patches/dxmt-queue-shutdown.patch']
+        expected = {patch: derive_runtime.sha(derive_runtime.ROOT / patch) for patch in patches}
+        replaced = manifest['derived_from']['replaced']
+        self.assertEqual(sorted(replaced), modules)
+        self.assertEqual(sorted(json.loads((self.artifacts / 'next.tar.json').read_text())['replaced']), modules)
+        for relative in modules:
+            built = derive_runtime.DXMT_FILES[relative]
+            self.assertEqual(replaced[relative]['build_sha256'], self.proof['files'][built])
+            self.assertEqual(replaced[relative]['patches'], expected)
+        self.assertEqual((dest / modules[1]).read_bytes(), b'built x86_64-windows/d3d11.dll')
+        self.assertNotEqual((dest / modules[0]).read_bytes(), (self.base / modules[0]).read_bytes())
+        self.assertEqual(file_minimum(dest / modules[0])[1], parse_macos('15.0'))
+        self.assertEqual(sorted(manifest['files']), sorted(json.loads((self.base / 'runtime.json').read_text())['files']))
+        for relative in manifest['files'].keys() - set(modules):
+            self.assertEqual((dest / relative).read_bytes(), (self.base / relative).read_bytes(), relative)
+
+    def assert_rejected(self, derive=derive_runtime.derive_attachment_trim):
+        with self.assertRaises(ValueError):
+            derive('base', 'next', '-', self.workspace)
+        self.assertFalse((self.artifacts / 'next').exists())
+        self.assertFalse((self.artifacts / 'next.tar.gz').exists())
+
+    def test_incomplete_trim_proof_cannot_pass_as_a_legacy_build(self):
+        proof = self.proof.copy()
+        del proof['attachment_trim_patch_sha256']
+        self.proof_path.write_text(json.dumps(proof))
+        self.assert_rejected()
+        self.assert_rejected(derive_runtime.derive_stream_output)
+
+    def test_stream_output_rejects_a_stale_queue_patch(self):
+        self.proof_path.write_text(json.dumps({**self.proof, 'queue_shutdown_patch_sha256': '0' * 64}))
+        self.assert_rejected(derive_runtime.derive_stream_output)
+
+    def test_stale_bridge_patch_is_refused(self):
+        self.proof_path.write_text(json.dumps({**self.proof, 'shader_pack_patch_sha256': '0' * 64}))
+        self.assert_rejected()
+
+    def test_module_changed_after_the_build_is_refused(self):
+        for built in ('x86_64-windows/d3d11.dll', 'x86_64-unix/winemetal.so'):
+            with self.subTest(module=built):
+                path = self.workspace / 'dxmt-install' / built
+                original = path.read_bytes()
+                path.write_bytes(original + b'changed')
+                self.assert_rejected()
+                path.write_bytes(original)
+
 
 class GameModeApp(unittest.TestCase):
     def setUp(self):
