@@ -2,8 +2,9 @@
 
 ## DXMT
 
-These apply to commit `c5dc3a0dfe9108e667da43de871324bd298c9c02` of
-[NerRobDog/dxmt](https://github.com/NerRobDog/dxmt), in this order.
+Apply these patches to commit `c5dc3a0dfe9108e667da43de871324bd298c9c02` of
+[NerRobDog/dxmt](https://github.com/NerRobDog/dxmt).
+Use the order in [SOURCES.json](../docs/SOURCES.json).
 
 `dxmt-v1-private.patch` is the complete DXMT integration patch: the fullscreen
 canvas, presentation and shader/pipeline caching tuned for Overwatch.
@@ -98,6 +99,27 @@ now also require each move to copy an input unchanged, kept in the shader's
 reflection), a draw whose only output is stream output gets a pass without
 attachments, and point draws append instance after instance and draw after draw,
 as D3D does.
+
+### Unused render targets
+
+[PR #98](https://github.com/AsherJN/recall/pull/98) inspired the approach in `dxmt-attachment-trim.patch`.
+
+DXMT can skip unused color targets to reduce memory traffic.
+After merging render passes, DXMT checks which targets each draw can write to.
+It keeps targets that need a clear and preserves the original slot numbers.
+DXMT uses the original pass until all draws support the same layout.
+
+We saw no rendering issues on an M4 Max.
+[Trimming](../docs/BUILDING.md#skip-unused-render-targets) remains experimental and off by default
+until more players try it on other Macs.
+
+### Separate DXMT fixes
+
+Both fixes apply with trimming on or off.
+
+- `dxmt-default-dsv.patch` makes the default depth/stencil view writable when the caller omits the descriptor.
+- `dxmt-queue-shutdown.patch` stops the command queue before DXMT releases the pipeline cache.
+  It prevents a worker from waiting for itself during shutdown.
 
 ## Wine
 

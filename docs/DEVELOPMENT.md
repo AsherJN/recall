@@ -116,7 +116,9 @@ own engine in a personal build, build it as [BUILDING.md](BUILDING.md) describes
 then set `runtimeArchive`, `runtimeVersion` and `runtimeSHA256` in
 `app/Resources/release.json` to match it. Don't share a build made that way.
 
-Run the tests that need no game or engine with `python3 tests/run_portable.py`.
+The portable tests require Python 3.11 or later. You do not need the game or
+the engine. Run `python3 tests/run_portable.py`.
+
 Run the Mac app's setting/launch race regression with
 `python3 tests/run_advanced_settings.py`; it uses a temporary app and fixture
 worker without changing an installed Recall environment.

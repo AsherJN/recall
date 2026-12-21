@@ -36,6 +36,7 @@ public:
       shutdown_lock_attempted.store(true);
     mutex_.lock();
   }
+  bool try_lock() { return mutex_.try_lock(); }
   void unlock() { mutex_.unlock(); }
 };
 

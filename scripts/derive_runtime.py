@@ -64,6 +64,9 @@ stay as the base ships them.
 build_portable_dxmt.py build in that workspace (dxmt-stream-output.patch: stream output through a
 point pass-through geometry shader, which Overwatch's particle effects use, is no longer dropped).
 
+--attachment-trim DXMT_WORKSPACE updates d3d11.dll and winemetal.so. Trimming is optional.
+The fixes for default depth/stencil views and queue shutdown apply with trimming on or off.
+
 --audio (1.6) replaces Wine's mmdevapi.dll and Mac sound driver (winecoreaudio.so) with their
 build_wine_native.py builds (wine-audio-devices.patch): audio devices connected or removed while a
 program runs, and changes of the Mac's default devices, reach it as on Windows. Later builds of
@@ -1068,11 +1071,24 @@ STREAM_OUTPUT_PATCHES = {**GPU_ERRORS_PATCHES, 'patches/dxmt-stream-output.patch
 STREAM_OUTPUT_REPLACED = {'lib/wine/x86_64-windows/d3d11.dll': 'x86_64-windows/d3d11.dll',
                           'lib/wine/x86_64-unix/winemetal.so': 'x86_64-unix/winemetal.so'}
 
+# A base runtime from before PR #96 also needs the archive fix in winemetal.so.
+ATTACHMENT_TRIM_PATCHES = {**STREAM_OUTPUT_PATCHES,
+                           'patches/dxmt-default-dsv.patch': 'default_dsv_patch_sha256',
+                           'patches/dxmt-attachment-trim.patch': 'attachment_trim_patch_sha256',
+                           'patches/dxmt-queue-shutdown.patch': 'queue_shutdown_patch_sha256'}
+TRIM_PROOF_KEYS = set(ATTACHMENT_TRIM_PATCHES.values()) - set(STREAM_OUTPUT_PATCHES.values())
+
 
 def derive_stream_output(base_version, version, identity, dxmt_workspace):
-    """1.6.4: stream output. The DXMT build with the stream output patch on top of the GPU errors
-    build's patches gives the base a new d3d11.dll and winemetal.so, packaged as the assembler
-    packages DXMT's and signed; every other file stays byte-identical."""
+    """Package a stream output build with or without the later trimming patches."""
+    derive_dxmt_modules(base_version, version, identity, dxmt_workspace, require_trim=False)
+
+
+def derive_attachment_trim(base_version, version, identity, dxmt_workspace):
+    derive_dxmt_modules(base_version, version, identity, dxmt_workspace, require_trim=True)
+
+
+def derive_dxmt_modules(base_version, version, identity, dxmt_workspace, *, require_trim):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', version):
         raise ValueError('Invalid runtime version')
     base, dest = ARTIFACTS / base_version, ARTIFACTS / version
@@ -1083,14 +1099,21 @@ def derive_stream_output(base_version, version, identity, dxmt_workspace):
         raise ValueError('The base artifact names a different version')
     proof = json.loads((dxmt_workspace / 'dxmt-build-proof.json').read_text())
     install = dxmt_workspace / 'dxmt-install'
-    for patch, key in STREAM_OUTPUT_PATCHES.items():
+    # A partial proof for a current build must never pass as a legacy build.
+    if require_trim or TRIM_PROOF_KEYS.intersection(proof):
+        patches = ATTACHMENT_TRIM_PATCHES
+    else:
+        patches = STREAM_OUTPUT_PATCHES
+    for patch, key in patches.items():
         if proof.get(key) != sha(ROOT / patch):
             raise ValueError(f'Rebuild DXMT: {patch} changed since the build')
     record = {'built_by': 'scripts/build_portable_dxmt.py',
-              'patches': {patch: proof[key] for patch, key in STREAM_OUTPUT_PATCHES.items()}}
+              'patches': {patch: proof[key] for patch, key in patches.items()}}
     sources, replaced = {}, {}
     for relative, built in STREAM_OUTPUT_REPLACED.items():
-        if proof['files'].get(built) != sha(install / built):
+        if relative not in manifest['files']:
+            raise ValueError(f'{base_version} has no {relative}')
+        if not (install / built).is_file() or proof.get('files', {}).get(built) != sha(install / built):
             raise ValueError(f'DXMT build proof does not match {built}')
         sources[relative] = install / built
         replaced[relative] = dict(record, build_sha256=proof['files'][built])
@@ -1234,6 +1257,9 @@ if __name__ == '__main__':
     parser.add_argument('--stream-output', type=Path, metavar='DXMT_WORKSPACE',
                         help="Replace d3d11.dll and winemetal.so with this build_portable_dxmt.py workspace's "
                              'stream output build')
+    parser.add_argument('--attachment-trim', type=Path, metavar='DXMT_WORKSPACE',
+                        help="Replace d3d11.dll and winemetal.so with this build_portable_dxmt.py workspace's "
+                             'attachment trimming build')
     args = parser.parse_args()
     if args.repackage:
         repackage(args.base_version, args.version)
@@ -1259,6 +1285,8 @@ if __name__ == '__main__':
         derive_media(args.base_version, args.version, args.identity)
     elif args.stream_output:
         derive_stream_output(args.base_version, args.version, args.identity, args.stream_output.resolve())
+    elif args.attachment_trim:
+        derive_attachment_trim(args.base_version, args.version, args.identity, args.attachment_trim.resolve())
     elif args.minimum_macos:
         restamp_runtime(args.base_version, args.version, args.identity, args.minimum_macos)
     elif args.native:

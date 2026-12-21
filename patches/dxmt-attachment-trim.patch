@@ -1,0 +1,802 @@
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 3002bb4..0f39be6 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4596,6 +4596,19 @@ public:
+         info.render_target_width = render_target_width;
+         info.render_target_array_length = render_target_array;
+         info.tile_barrier_pso_key.raster_sample_count = sample_count;
++
++        if (effective_render_target && effective_render_target == rtvs.size() &&
++            (effective_render_target > 1 || dsv.Texture.ptr()) && sample_count == 1 &&
++            render_target_array <= 1 && attachmentTrimEnabled()) {
++          auto fullSize = [&](Texture *t) {
++            return t && t->textureType() == WMTTextureType2D && t->sampleCount() == 1 &&
++                   t->arrayLength() == 1 && t->miplevelCount() == 1 &&
++                   t->width() == render_target_width && t->height() == render_target_height;
++          };
++          info.trim.eligible = !dsv.Texture.ptr() || fullSize(dsv.Texture.ptr());
++          for (auto &rtv : rtvs.span())
++            info.trim.eligible &= fullSize(rtv.Texture.ptr());
++        }
+       });
+     }
+ 
+@@ -4913,16 +4926,7 @@ public:
+     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
+ 
+     device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
+-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+-      MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+-      pso->GetPipeline(&GraphicsPipeline); // may block
+-      if (!GraphicsPipeline.PipelineState)
+-        return;
+-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+-      cmd.type = WMTRenderCommandSetPSO;
+-      cmd.pso = GraphicsPipeline.PipelineState;
+-      enc.currentRenderEncoder()->last_pso = GraphicsPipeline.PipelineState;
+-    });
++    EmitST([pipeline](ArgumentEncodingContext &enc) { pipeline->Bind(enc); });
+ 
+     cmdbuf_state = CommandBufferState::RenderPipelineReady;
+ 
+@@ -5753,4 +5757,4 @@ private:
+ 
+ };
+ 
+-} // namespace dxmt
+\ No newline at end of file
++}
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 35bf49e..7121120 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -1,4 +1,5 @@
+ #include "Metal.hpp"
++#include "config/config.hpp"
+ #include "d3d11_private.h"
+ #include "d3d11_pipeline.hpp"
+ #include "d3d11_device.hpp"
+@@ -16,11 +17,64 @@ bench_labels_enabled() {
+   return enabled;
+ }
+ 
++bool
++attachmentTrimEnabled() {
++  static const bool enabled = sizeof(void *) == 8 &&
++      Config::getInstance().getOption<bool>("d3d11.trimUnusedRenderTargets", false);
++  return enabled;
++}
++
++// An optional layout must not trigger a second shader translation.
++class TrimTask final : public ThreadpoolWork, public TrimVariant {
++  std::shared_ptr<TrimQueue> queue_;
++  WMT::Reference<WMT::Device> device_;
++  WMT::Reference<WMT::Function> vs_, ps_;
++  const std::string bench_tag_;
++
++public:
++  TrimTask(WMT::Device device, const WMTRenderPipelineInfo &info, unsigned count, unsigned outputs,
++           const std::string &tag, std::shared_ptr<TrimQueue> queue)
++      : TrimVariant(info, count, outputs), queue_(std::move(queue)), device_(device),
++        vs_(WMT::Function{info.vertex_function}), bench_tag_(tag) {
++    if (info.fragment_function)
++      ps_ = WMT::Function{info.fragment_function};
++  }
++
++  bool schedule() override { return queue_->trySubmit(this); }
++
++  std::unique_ptr<TrimVariant> makeSecond() const override {
++    return std::make_unique<TrimTask>(device_, info, count, outputs, bench_tag_, queue_);
++  }
++
++  ThreadpoolWork *RunThreadpoolWork() override {
++    const unsigned omit = requested.load(std::memory_order_acquire);
++    if (omit && !(omit & outputs) && !(omit >> count)) {
++      auto desc = info;
++      WMTRenderPipelineInfo defaults{};
++      WMT::InitializeRenderPipelineInfo(defaults);
++      for (unsigned i = 0; i < count; ++i)
++        if (omit & (1u << i))
++          desc.colors[i] = defaults.colors[i];
++      WMT::Error error{}; // The worker can borrow this error until its autorelease pool drains.
++      reduced = device_.newRenderPipelineState(desc, error);
++      if (reduced && !bench_tag_.empty())
++        bench_register_pipeline(reduced.handle, bench_tag_);
++    }
++    return this;
++  }
++
++  bool GetIsDone() override { return done.load(std::memory_order_acquire); }
++  void SetIsDone(bool state) override {
++    if (state)
++      done.store(true, std::memory_order_release);
++  }
++};
++
+ class MTLCompiledGraphicsPipelineImpl
+     : public MTLCompiledGraphicsPipeline {
+ public:
+-  MTLCompiledGraphicsPipelineImpl(MTLD3D11Device *pDevice,
+-                              MTL_GRAPHICS_PIPELINE_DESC *pDesc)
++  MTLCompiledGraphicsPipelineImpl(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                                  const std::shared_ptr<TrimQueue> &queue)
+       : num_rtvs(pDesc->NumColorAttachments),
+         depth_stencil_format(pDesc->DepthStencilFormat),
+         topology_class(pDesc->TopologyClass), device_(pDevice),
+@@ -58,15 +112,35 @@ public:
+       PixelShader = nullptr;
+       ps_valid_render_targets = 0;
+     }
++    if (queue && num_rtvs && num_rtvs <= 8 && !(ps_valid_render_targets >> num_rtvs) &&
++        (num_rtvs > 1 || depth_stencil_format != WMTPixelFormatInvalid) &&
++        RasterizationEnabled && SampleCount == 1 &&
++        !pDesc->GeometryShader && !pDesc->HullShader && !pDesc->DomainShader && !pDesc->SOLayout &&
++        !pDesc->VertexShader->reflection().UAVSlotMask &&
++        (!pDesc->PixelShader || !pDesc->PixelShader->reflection().UAVSlotMask) &&
++        pDesc->BlendState && !pDesc->BlendState->IsDualSourceBlending())
++      trim_queue_ = queue;
+   }
+ 
+-  void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+-    PipelineOperationTrace trace(trace_id_, "graphics", true, !ready_.isReady());
+-    trace.finish(ready_.wait());
+-    *pPipeline = {state_};
++  void Bind(ArgumentEncodingContext &enc) final {
++    // The acquire in isReady() also makes the optional pipeline data visible to this thread.
++    if (!ready_.isReady()) {
++      PipelineOperationTrace trace(trace_id_, "graphics", true);
++      trace.finish(ready_.wait());
++    }
++    auto *pass = enc.currentRenderEncoder();
++    if (!state_) {
++      pass->trim.eligible = false;
++      return;
++    }
++    auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
++    cmd.type = WMTRenderCommandSetPSO;
++    cmd.pso = state_;
++    pass->last_pso = state_;
++    pass->trim.bind(enc, cmd, trim_);
+   }
+ 
+-  ThreadpoolWork *RunThreadpoolWork() {
++  ThreadpoolWork *RunThreadpoolWork() override {
+ 
+     TRACE("Start compiling 1 PSO");
+ 
+@@ -79,7 +153,7 @@ public:
+       return PixelShader;
+     }
+ 
+-    WMTRenderPipelineInfo info;
++    WMTRenderPipelineInfo info{};
+     WMT::InitializeRenderPipelineInfo(info);
+ 
+     info.vertex_function = vs.Function;
+@@ -121,6 +195,14 @@ public:
+       return this;
+     }
+ 
++    if (trim_queue_ && info.vertex_function && (!PixelShader || info.fragment_function) &&
++        !info.alpha_to_coverage_enabled && !info.logic_operation_enabled) {
++      unsigned outputs = writableColorMask(info, num_rtvs, ps_valid_render_targets);
++      if (outputs != ((1u << num_rtvs) - 1) && (outputs || depth_stencil_format != WMTPixelFormatInvalid)) {
++        trim_ = std::make_shared<TrimTask>(device_->GetMTLDevice(), info, num_rtvs, outputs, bench_tag_,
++                                           std::move(trim_queue_));
++      }
++    }
+     TRACE("Compiled 1 PSO");
+     if (!bench_tag_.empty())
+       bench_register_pipeline(state_.handle, bench_tag_);
+@@ -128,9 +210,9 @@ public:
+     return this;
+   }
+ 
+-  bool GetIsDone() { return ready_.isReady(); }
++  bool GetIsDone() override { return ready_.isReady(); }
+ 
+-  void SetIsDone(bool state) {
++  void SetIsDone(bool state) override {
+     // The scheduler only sets true, for success or failure. Completion is
+     // one-way; false is a no-op, not a supported request to reset the task.
+     if (state)
+@@ -139,6 +221,8 @@ public:
+ 
+ private:
+   UINT num_rtvs;
++  std::shared_ptr<TrimQueue> trim_queue_;
++  std::shared_ptr<TrimVariant> trim_;
+   UINT ps_valid_render_targets;
+   WMTPixelFormat rtv_formats[8];
+   WMTPixelFormat depth_stencil_format;
+@@ -155,9 +239,9 @@ private:
+ };
+ 
+ std::unique_ptr<MTLCompiledGraphicsPipeline>
+-CreateGraphicsPipeline(MTLD3D11Device *pDevice,
+-                       MTL_GRAPHICS_PIPELINE_DESC *pDesc) {
+-  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc);
++CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                       const std::shared_ptr<TrimQueue> &queue) {
++  return std::make_unique<MTLCompiledGraphicsPipelineImpl>(pDevice, pDesc, queue);
+ }
+ 
+ class MTLCompiledComputePipelineImpl
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 03d6650..c64b8f3 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "Metal.hpp"
++#include "dxmt_attachment_trim.hpp"
+ #include "d3d11_device.hpp"
+ #include "d3d11_input_layout.hpp"
+ #include "d3d11_pipeline_ready.hpp"
+@@ -142,12 +143,32 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
+ 
+ namespace dxmt {
+ 
++bool attachmentTrimEnabled();
++class ArgumentEncodingContext;
++template <typename Task> class task_scheduler;
++
++// A pass can retain this queue after the pipeline cache releases its workers.
++class TrimQueue {
++  dxmt::mutex mutex_;
++  task_scheduler<ThreadpoolWork *> &primary_;
++  task_scheduler<ThreadpoolWork *> *workers_;
++
++public:
++  TrimQueue(task_scheduler<ThreadpoolWork *> &primary, task_scheduler<ThreadpoolWork *> &workers)
++      : primary_(primary), workers_(&workers) {}
++  bool trySubmit(ThreadpoolWork *task);
++  void close() {
++    std::lock_guard lock(mutex_);
++    workers_ = nullptr;
++  }
++};
++
+ class MTLCompiledGraphicsPipeline : public ThreadpoolWork {
+ public:
+   /**
+   NOTE: the current thread is blocked if it's not ready
+    */
+-  virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
++  virtual void Bind(ArgumentEncodingContext &enc) = 0;
+ };
+ 
+ class MTLCompiledComputePipeline : public ThreadpoolWork {
+@@ -166,7 +187,8 @@ public:
+ };
+ 
+ std::unique_ptr<MTLCompiledGraphicsPipeline>
+-CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc);
++CreateGraphicsPipeline(MTLD3D11Device *pDevice, MTL_GRAPHICS_PIPELINE_DESC *pDesc,
++                       const std::shared_ptr<TrimQueue> &queue);
+ 
+ std::unique_ptr<MTLCompiledComputePipeline> CreateComputePipeline(MTLD3D11Device *pDevice, ManagedShader ComputeShader);
+ 
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+index be3eace..0c69103 100644
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -76,6 +76,11 @@ template <> struct task_trait<ThreadpoolWork *> {
+   void set_done(ThreadpoolWork *task) { task->SetIsDone(true); }
+ };
+ 
++bool TrimQueue::trySubmit(ThreadpoolWork *task) {
++  std::unique_lock lock(mutex_, std::try_to_lock);
++  return lock && workers_ && workers_->try_submit_if_idle(task, primary_);
++}
++
+ static std::atomic<uint64_t> g_ir_released_total{0};
+ static std::atomic<uint64_t> g_dxbc_retained_total{0};
+ 
+@@ -367,6 +372,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   // time-critical compile pool.
+   bool prepare_shaders_ = env::getEnvVar("DXMT_PREPARE_SHADERS") == "1";
+   task_scheduler<ThreadpoolWork *> prepare_scheduler_{2, THREAD_PRIORITY_LOWEST};
++  const std::shared_ptr<TrimQueue> trim_queue_ =
++      attachmentTrimEnabled() ? std::make_shared<TrimQueue>(scheduler_, prepare_scheduler_) : nullptr;
+   // Overwatch creates each input layout from one shader's bytecode and then uses it with
+   // every vertex shader of the same input signature, so layouts and vertex shaders are
+   // matched by a hash of the DXBC input-signature chunk.
+@@ -628,7 +635,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       *ppPipeline = iter->second.get();
+       return;
+     }
+-    auto [iter, inserted] = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
++    auto [iter, inserted] = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc, trim_queue_)});
+     if (!inserted) {
+       D3D11_ASSERT(0 && "duplicated graphics pipeline");
+     } else {
+@@ -691,6 +698,10 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+   }
+ 
+ public:
++  ~PipelineCache() override {
++    if (trim_queue_)
++      trim_queue_->close();
++  }
+   PipelineCache(MTLD3D11Device *pDevice) :
+       scache_(ShaderCache::getInstance(pDevice->GetDXMTDevice().metalVersion())),
+       device(pDevice),
+diff --git a/src/dxmt/dxmt_attachment_trim.hpp b/src/dxmt/dxmt_attachment_trim.hpp
+new file mode 100644
+index 0000000..a5ba68d
+--- /dev/null
++++ b/src/dxmt/dxmt_attachment_trim.hpp
+@@ -0,0 +1,291 @@
++#pragma once
++
++#include "Metal.hpp"
++#include "dxmt_texture.hpp"
++#include <algorithm>
++#include <atomic>
++#include <bit>
++#include <iterator>
++#include <memory>
++#include <utility>
++#include <vector>
++
++namespace dxmt {
++
++// Shaders address slots by number. Removing a slot must never shift a later output.
++inline unsigned
++writableColorMask(const WMTRenderPipelineInfo &info, unsigned count, unsigned declared) {
++  for (unsigned i = 0; i < count; ++i)
++    if (!info.colors[i].write_mask)
++      declared &= ~(1u << i);
++  return declared;
++}
++
++// The encoder can outlive the pipeline cache. Neither variant can borrow data from that cache.
++struct TrimVariant {
++  const WMTRenderPipelineInfo info;
++  const unsigned count;
++  const unsigned outputs;
++  // Each set bit identifies a slot to omit. Zero also means no reservation.
++  std::atomic<unsigned> requested{0};
++  std::atomic<bool> done{false};
++  std::atomic<size_t> last_bind{0};
++  WMT::Reference<WMT::RenderPipelineState> reduced;
++
++  TrimVariant(const WMTRenderPipelineInfo &info, unsigned count, unsigned outputs)
++      : info(info), count(count), outputs(outputs) {}
++  virtual ~TrimVariant() = default;
++  // Only the caller that reserved a slot can cancel it if the scheduler refuses the task.
++  virtual bool schedule() = 0;
++
++  unsigned readyMask(bool *settled = nullptr) const {
++    const bool complete = done.load(std::memory_order_acquire);
++    if (settled)
++      *settled = complete;
++    return complete && reduced ? requested.load(std::memory_order_relaxed) : 0;
++  }
++
++  const TrimVariant *second() const {
++    return state_.load(std::memory_order_acquire) == State::Published ? second_.get() : nullptr;
++  }
++
++  bool request(unsigned mask) {
++    if (!done.load(std::memory_order_acquire))
++      return reserve(mask);
++    if (requested.load(std::memory_order_relaxed) == mask)
++      return bool(reduced);
++    if (!second()) {
++      State expected = State::Empty;
++      if (!state_.compare_exchange_strong(expected, State::Creating, std::memory_order_relaxed))
++        return false;
++      second_ = makeSecond();
++      state_.store(State::Published, std::memory_order_release);
++    }
++    return second_->reserve(mask);
++  }
++
++private:
++  enum class State : unsigned char { Empty, Creating, Published };
++  std::atomic<State> state_{State::Empty};
++  std::unique_ptr<TrimVariant> second_;
++  virtual std::unique_ptr<TrimVariant> makeSecond() const = 0;
++
++  bool reserve(unsigned mask) {
++    unsigned expected = 0;
++    if (!requested.compare_exchange_strong(expected, mask, std::memory_order_release))
++      return expected == mask;
++    if (schedule())
++      return true;
++    requested.store(0, std::memory_order_release);
++    return false;
++  }
++};
++
++struct AttachmentTrim {
++  struct Batch {
++    Batch *previous;
++    size_t base = 0;
++    unsigned count = 0;
++    wmtcmd_render_setpso *commands[32];
++    unsigned indices[32];
++  };
++  struct Bind {
++    wmtcmd_render_setpso *cmd;
++    obj_handle_t original;
++    std::shared_ptr<TrimVariant> variant;
++  };
++  std::vector<Bind> binds;
++  Batch *repeats = nullptr;
++  unsigned pso_count = 0;
++  unsigned outputs = 0;
++  bool eligible = false;
++
++  void bind(auto &arena, wmtcmd_render_setpso &cmd, const std::shared_ptr<TrimVariant> &variant) {
++    if (!eligible)
++      return;
++    if (!variant) {
++      eligible = false;
++      return;
++    }
++    // A pass merge or another encoder can leave a stale index in last_bind.
++    const auto i = variant->last_bind.load(std::memory_order_relaxed);
++    if (i < binds.size()) {
++      auto &b = binds[i];
++      if (b.variant == variant && b.original == cmd.pso) {
++        if (!repeats || repeats->base || repeats->count == std::size(repeats->commands)) {
++          auto *next = arena.template allocate<Batch>();
++          next->previous = repeats;
++          repeats = next;
++        }
++        const auto position = repeats->count++;
++        repeats->commands[position] = &cmd;
++        repeats->indices[position] = static_cast<unsigned>(i);
++        return;
++      }
++    }
++    outputs |= variant->outputs;
++    if (binds.empty() && variant->count > 2)
++      binds.reserve(16);
++    if (i != binds.size())
++      variant->last_bind.store(binds.size(), std::memory_order_relaxed);
++    binds.push_back({&cmd, cmd.pso, variant});
++  }
++
++  void merge(AttachmentTrim &earlier) {
++    eligible = eligible && earlier.eligible;
++    if (!eligible)
++      return;
++    pso_count += earlier.pso_count;
++    outputs |= earlier.outputs;
++    // Each record points to its own command, so the merge can reorder records safely.
++    if (binds.size() < earlier.binds.size()) {
++      binds.swap(earlier.binds);
++      std::swap(repeats, earlier.repeats);
++    }
++    while (auto *batch = earlier.repeats) {
++      earlier.repeats = batch->previous;
++      batch->base += binds.size();
++      batch->previous = repeats;
++      repeats = batch;
++    }
++    std::move(earlier.binds.begin(), earlier.binds.end(), std::back_inserter(binds));
++  }
++
++  // Metal requires a single layout for the entire pass. Combining two valid masks can erase a write.
++  struct Layouts {
++    unsigned a = 0, b = 0;
++    void intersect(Layouts other) {
++      if (a != other.a && a != other.b) a = 0;
++      if (b != other.a && b != other.b) b = 0;
++    }
++    unsigned best() const { return std::popcount(a) >= std::popcount(b) ? a : b; }
++  };
++
++  unsigned chooseLayout(unsigned wanted) const {
++    Layouts common, possible;
++    bool first = true, bounded = false;
++    for (auto &b : binds) {
++      auto &v = *b.variant;
++      auto *extra = v.second();
++      bool full = false;
++      Layouts ready{v.readyMask(), extra ? extra->readyMask(&full) : 0};
++      if (ready.a & ~wanted) ready.a = 0;
++      if (ready.b & ~wanted) ready.b = 0;
++      if (first)
++        common = ready;
++      else
++        common.intersect(ready);
++      first = false;
++
++      if (full) {
++        if (bounded)
++          possible.intersect(ready);
++        else
++          possible = ready;
++        bounded = true;
++      }
++    }
++    const unsigned usable = common.best();
++    const unsigned target = bounded ? possible.best() : wanted;
++    if (std::popcount(target) > std::popcount(usable)) {
++      for (auto &b : binds)
++        if (!b.variant->request(target))
++          break;
++    }
++    return usable;
++  }
++
++  // A later merge or a folded clear can make an earlier omission unsafe.
++  // Keep the original dependencies and fences even for slots that Metal can omit.
++  unsigned finish(const auto &pass) const {
++    const unsigned n = pass.render_target_count;
++    if (!eligible || binds.empty() || !n || n > pass.colors.size() ||
++        (outputs >> n) || (!outputs && !pass.depth.attachment && !pass.stencil.attachment) ||
++        pass.use_geometry || pass.use_tessellation || pass.use_emulated_so ||
++        pass.tile_barrier_pso_key.raster_sample_count != 1 ||
++        pass.render_target_array_length > 1 || !pass.render_target_width || !pass.render_target_height)
++      return 0;
++
++    unsigned omit = ((1u << n) - 1) & ~outputs;
++    if (!omit)
++      return 0;
++    for (unsigned i = 0; i < pass.colors.size(); ++i) {
++      const auto &c = pass.colors[i];
++      if (c.resolve_attachment)
++        return 0;
++      if (i >= n) {
++        if (c.attachment)
++          return 0;
++        continue;
++      }
++      if (!c.attachment || c.level || c.slice || c.depth_plane ||
++          pass.tile_barrier_pso_key.color_formats[i] == WMTPixelFormatInvalid)
++        return 0;
++      auto *a = c.attachment->allocation;
++      if (!a || (pass.depth.attachment && a == pass.depth.attachment->allocation) ||
++          (pass.stencil.attachment && a == pass.stencil.attachment->allocation))
++        return 0;
++      for (unsigned j = 0; j < i; ++j)
++        if (a == pass.colors[j].attachment->allocation)
++          return 0;
++      if (!(omit & (1u << i)))
++        continue;
++      auto key = c.attachment->key;
++      auto flags = a->flags();
++      if (c.load_action != WMTLoadActionLoad || c.store_action != WMTStoreActionStore ||
++          key.mip_start || key.array_start || key.mip_end != 1 || key.array_end != 1 ||
++          !flags.test(TextureAllocationFlag::GpuPrivate) || flags.test(TextureAllocationFlag::GpuManaged) ||
++          flags.test(TextureAllocationFlag::Shared) || flags.test(TextureAllocationFlag::NoTracking) ||
++          flags.test(TextureAllocationFlag::ShaderReadonly))
++        omit &= ~(1u << i);
++    }
++    if (!omit)
++      return 0;
++
++    bool primary = true;
++    auto valid = [](const wmtcmd_render_setpso *cmd, obj_handle_t pso) {
++      return cmd && cmd->type == WMTRenderCommandSetPSO && cmd->pso == pso;
++    };
++    size_t seen = binds.size();
++    for (auto &b : binds) {
++      auto &v = *b.variant;
++      if (v.count != n || !b.original || !valid(b.cmd, b.original))
++        return 0;
++      for (unsigned i = 0; i < n; ++i)
++        if (v.info.colors[i].pixel_format != pass.tile_barrier_pso_key.color_formats[i])
++          return 0;
++      primary = primary && v.readyMask() == omit;
++    }
++
++    for (auto *batch = repeats; batch; batch = batch->previous) {
++      if (!batch->count || batch->count > std::size(batch->commands) || (seen += batch->count) > pso_count ||
++          batch->base >= binds.size())
++        return 0;
++      for (unsigned i = 0; i < batch->count; ++i) {
++        auto id = batch->indices[i];
++        if (id >= binds.size() - batch->base || !valid(batch->commands[i], binds[batch->base + id].original))
++          return 0;
++      }
++    }
++    if (seen != pso_count)
++      return 0;
++    if (!primary) {
++      omit = chooseLayout(omit);
++      if (!omit)
++        return 0;
++    }
++    // Changing even one command before all checks succeed would corrupt the fallback pass.
++    for (auto &b : binds) {
++      const TrimVariant *slot = b.variant.get();
++      if (!primary && slot->requested.load(std::memory_order_relaxed) != omit)
++        slot = slot->second();
++      b.cmd->pso = slot->reduced.handle;
++    }
++    for (auto *batch = repeats; batch; batch = batch->previous)
++      for (unsigned i = 0; i < batch->count; ++i)
++        batch->commands[i]->pso = binds[batch->base + batch->indices[i]].cmd->pso;
++    return omit;
++  }
++};
++
++}
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index a893f60..fec3827 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -27,6 +27,7 @@
+ #include "dxmt_occlusion_query.hpp"
+ #include "dxmt_presenter.hpp"
+ #include "wsi_platform.hpp"
++#include "util_env.hpp"
+ #include <cstdint>
+ #include <cfloat>
+ #include <cstdio>
+@@ -903,7 +904,7 @@ bench_count(const void *head, Predicate predicate) {
+ 
+ // "F<frame>#<index> R <w>x<h> c<i>:<format>:<load><store>@<id> d:... s:... n<draws>" and so on.
+ std::string
+-bench_render_label(uint64_t frame, unsigned index, RenderEncoderData *data) {
++bench_render_label(uint64_t frame, unsigned index, RenderEncoderData *data, unsigned omit) {
+   char buf[96];
+   std::snprintf(buf, sizeof buf, "F%llu#%u R %ux%u", (unsigned long long)frame, index, data->render_target_width,
+                 data->render_target_height);
+@@ -916,6 +917,8 @@ bench_render_label(uint64_t frame, unsigned index, RenderEncoderData *data) {
+     label += buf;
+   };
+   for (unsigned i = 0; i < data->colors.size(); i++) {
++    if (omit & (1u << i))
++      continue;
+     char name[4] = {'c', char('0' + i), 0};
+     attachment(name, data->colors[i].attachment, data->colors[i].load_action, data->colors[i].store_action);
+   }
+@@ -1012,10 +1015,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       auto data = static_cast<RenderEncoderData *>(current);
+       WMTRenderPassInfo render_pass_info;
+       WMT::InitializeRenderPassInfo(render_pass_info);
++      const unsigned omit = data->trim.finish(*data);
++      if (omit) {
++        static const bool trace = env::getEnvVar("DXMT_TRIM_TRACE") == "1";
++        if (trace)
++          std::fprintf(stderr, "DXMT trim %ux%u targets=%u omit=0x%02x binds=%u visibility=%u\n",
++                       data->render_target_width, data->render_target_height, unsigned(data->render_target_count),
++                       omit, data->trim.pso_count, unsigned(data->use_visibility_result));
++      }
+       {
+         for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
+           auto &color_data = data->colors[i];
+-          if (!color_data.attachment)
++          if (!color_data.attachment || (omit & (1u << i)))
+             continue;
+           auto &color_info = render_pass_info.colors[i];
+           color_info.texture = color_data.attachment.texture();
+@@ -1064,7 +1075,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+       auto gpu_buffer_ = data->allocated_argbuf;
+       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+       if (bench_labels)
+-        bench_label(encoder, bench_render_label(bench_label_frame, bench_label_index++, data));
++        bench_label(encoder, bench_render_label(bench_label_frame, bench_label_index++, data, omit));
+       else if (pass_labels)
+         encoder.setLabel(passLabel(pass_label_render_, "RenderPass"));
+       data->fence_wait.forEach(
+@@ -1546,6 +1557,7 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
+       r1->use_geometry = r0->use_geometry || r1->use_geometry;
+       r1->use_emulated_so = r0->use_emulated_so || r1->use_emulated_so;
++      r1->trim.merge(r0->trim);
+       std::move(
+         r1->gs_arg_marshal_tasks.begin(),
+         r1->gs_arg_marshal_tasks.end(),
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index e363eeb..99eb151 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -19,6 +19,7 @@
+ #pragma once
+ 
+ #include "Metal.hpp"
++#include "dxmt_attachment_trim.hpp"
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_command.hpp"
+ #include "dxmt_command_clear.hpp"
+@@ -35,6 +36,8 @@
+ #include "rc/util_rc_ptr.hpp"
+ #include "airconv_public.h"
+ #include <cassert>
++#include <new>
++#include <type_traits>
+ 
+ #define DXMT_IMPLEMENT_ME __builtin_unreachable();
+ #define DXMT_UNREACHABLE __builtin_unreachable();
+@@ -216,6 +219,7 @@ struct RenderEncoderData : EncoderData {
+   bool use_emulated_so = 0;
+   TileBarrierPSOKey tile_barrier_pso_key = {};
+   WMT::RenderPipelineState last_pso = {};
++  AttachmentTrim trim;
+ };
+ 
+ struct ComputeEncoderData : EncoderData {
+@@ -603,6 +607,20 @@ public:
+     DXMT_RESOURCE_RESIDENCY requested = GetResidencyMask<kind>(stage, read, write);
+     auto &view = texture->view(viewId, allocation);
+     if (CheckResourceResidency(view.residency, encoder_id, requested)) {
++      if constexpr (stage != PipelineStage::Compute) {
++        auto *pass = currentRenderEncoder();
++        if (pass->trim.eligible) {
++          // Different texture views can share the storage of a color target.
++          pass->trim.eligible = !write;
++          for (unsigned i = 0; i < pass->render_target_count; ++i) {
++            auto &color = pass->colors[i];
++            if (color.attachment && color.attachment->allocation == allocation) {
++              pass->trim.eligible = false;
++              break;
++            }
++          }
++        }
++      }
+       makeResident<stage, kind>(view.texture, requested);
+     };
+   }
+@@ -612,7 +630,13 @@ public:
+   encodeRenderCommand() {
+     assert(encoder_current->type == EncoderType::Render);
+     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
+-    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
++    // The command arena frees many objects at once without a destructor call for each object.
++    static_assert(std::is_trivially_default_constructible_v<cmd_struct> &&
++                  std::is_trivially_destructible_v<cmd_struct>);
++    auto storage = ::new (allocate_cpu_heap(sizeof(cmd_struct), 16)) cmd_struct;
++    // Tile barriers and internal pipelines can issue commands without a matching bind.
++    if constexpr (std::is_same_v<cmd_struct, wmtcmd_render_setpso>)
++      ++encoder->trim.pso_count;
+     encoder->cmd_tail->next.set(storage);
+     encoder->cmd_tail = (wmtcmd_base *)storage;
+     storage->next.set(nullptr);
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+index a5c8c9d..6ac9b79 100644
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -19,6 +19,19 @@ template <typename Task> class task_scheduler {
+ public:
+   void submit(Task task);
+ 
++  // An optional compile must never make the encoder wait for a scheduler lock.
++  bool try_submit_if_idle(Task task, task_scheduler &primary) {
++    std::unique_lock lock(worker_mutex_, std::try_to_lock);
++    if (!lock || !idle_locked())
++      return false;
++    std::unique_lock other(primary.worker_mutex_, std::try_to_lock);
++    if (!other || !primary.idle_locked())
++      return false;
++    task_queue_.push(task);
++    worker_cond_.notify_one();
++    return true;
++  }
++
+   task_scheduler(uint64_t requested_max_threads = 0,
+                  int worker_priority = THREAD_PRIORITY_TIME_CRITICAL);
+   ~task_scheduler();
+@@ -31,6 +44,11 @@ public:
+ private:
+   void worker_func();
+ 
++  bool idle_locked() const {
++    return running.load(std::memory_order_relaxed) == 0 &&
++           task_queue_.empty() && task_continuation_queue_.empty();
++  }
++
+   dxmt::mutex worker_mutex_;
+   dxmt::condition_variable worker_cond_;
+   std::queue<Task> task_queue_;
+@@ -112,8 +130,9 @@ task_scheduler<Task>::worker_func() {
+       } else {
+         break;
+       }
++      // Without the lock, an idle check could miss a task between removal and this increment.
++      running.fetch_add(1, std::memory_order_relaxed);
+     }
+-    running.fetch_add(1, std::memory_order_relaxed);
+     while (true) {
+       Task continuation = task_trait.run_task(task);
+       if (continuation == task) {

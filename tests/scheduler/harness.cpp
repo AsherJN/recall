@@ -127,12 +127,32 @@ void run_case(uint64_t requested, uint32_t hardware, uint64_t expected_cap, int 
             << " completed=" << completed.load() << std::endl;
 }
 
-void test_shutdown_handoff() {
+void test_contended_submission(dxmt::task_scheduler<scheduler_test::Task *> &locked) {
+  using namespace scheduler_test;
+  Task first{}, second{};
+  dxmt::task_scheduler<Task *> other(1, THREAD_PRIORITY_NORMAL);
+  std::atomic_bool finished{false};
+  bool accepted = false;
+  std::thread submitter([&] {
+    accepted = locked.try_submit_if_idle(&first, other) || other.try_submit_if_idle(&second, locked);
+    finished = true;
+  });
+  wait_for([&] { return finished.load(); }, "optional submission waited for a scheduler lock");
+  submitter.join();
+  if (accepted) {
+    std::cerr << "FAIL: a busy scheduler accepted optional work" << std::endl;
+    std::_Exit(1);
+  }
+}
+
+void test_shutdown_handoff(bool check_contention = false) {
   using namespace scheduler_test;
   require(alive_threads.load() == 0, "shutdown test must start without workers");
   handoff_enabled = true;
   auto scheduler = std::make_unique<dxmt::task_scheduler<Task *>>(1, THREAD_PRIORITY_NORMAL);
   wait_for([] { return handoff_ready.load(); }, "worker must reach predicate-to-wait handoff");
+  // The worker still holds the queue lock here. A busy task alone cannot expose a lock wait.
+  if (check_contention) test_contended_submission(*scheduler);
   std::thread destroyer([&] { scheduler.reset(); });
   // With the fix, shutdown first tries to lock the worker mutex and blocks.
   // Without it, notify_all runs before the worker can start waiting. Both
@@ -184,6 +204,54 @@ void test_cold_burst() {
   std::cout << "PASS: four-job cold burst reaches configured concurrency without a later submit.\n";
 }
 
+void test_idle_submission() {
+  using namespace scheduler_test;
+  require(alive_threads.load() == 0, "idle test must start without workers");
+  hold_worker_entry = true;
+  release_worker_entry = false;
+  gate_open = false;
+  active = peak = completed = failures = 0;
+  expected_priority = THREAD_PRIORITY_NORMAL;
+  Task required{}, optional{}, next{};
+  required.gated = optional.gated = true;
+  auto release = [] {
+    {
+      std::lock_guard lock(gate_mutex);
+      gate_open = true;
+    }
+    gate_condition.notify_all();
+  };
+  {
+    dxmt::task_scheduler<Task *> primary(1, THREAD_PRIORITY_NORMAL);
+    dxmt::task_scheduler<Task *> background(2, THREAD_PRIORITY_NORMAL);
+    primary.submit(&required);
+    bool queued = background.try_submit_if_idle(&optional, primary);
+    release_worker_entry = true;
+    release_worker_entry.notify_all();
+    wait_for([] { return active.load() != 0; }, "primary worker never started");
+    bool running = background.try_submit_if_idle(&optional, primary);
+    release();
+    wait_for([&] { return required.done.load(); }, "primary worker never completed");
+    require(!queued && !running && !optional.done.load(), "optional work competed with required work");
+    {
+      std::lock_guard lock(gate_mutex);
+      gate_open = false;
+    }
+    wait_for([&] { return background.try_submit_if_idle(&optional, primary); }, "idle submission failed");
+    bool second = background.try_submit_if_idle(&next, primary);
+    wait_for([] { return active.load() == 1; }, "optional worker never started");
+    bool concurrent = background.try_submit_if_idle(&next, primary);
+    release();
+    require(!second && !concurrent, "background pool accepted a backlog");
+    wait_for([&] { return background.try_submit_if_idle(&next, primary); }, "retry failed after completion");
+    wait_for([&] { return next.done.load(); }, "retried task did not finish");
+  }
+  hold_worker_entry = false;
+  require(peak == 1 && completed == 3 && failures == 0, "idle submissions overlapped or ran twice");
+  require(alive_threads == 0, "idle test workers must join");
+  std::cout << "PASS: optional work defers to both worker pools and retries after completion.\n";
+}
+
 int main(int argc, char **argv) try {
   if (argc == 2 && std::string(argv[1]) == "--burst-only") {
     test_cold_burst();
@@ -200,7 +268,8 @@ int main(int argc, char **argv) try {
   run_case(0, 3, 6, THREAD_PRIORITY_TIME_CRITICAL);
   run_case(std::numeric_limits<uint64_t>::max(), 10, 64, THREAD_PRIORITY_NORMAL);
   test_cold_burst();
-  test_shutdown_handoff();
+  test_idle_submission();
+  test_shutdown_handoff(true);
   std::cout << "PASS: scheduler bounds, dependency progress, priority selection, automatic fallback, "
                "override clamp, and shutdown (ASan/UBSan).\n";
 } catch (const std::exception &error) {
