@@ -64,6 +64,12 @@ stay as the base ships them.
 build_portable_dxmt.py build in that workspace (dxmt-stream-output.patch: stream output through a
 point pass-through geometry shader, which Overwatch's particle effects use, is no longer dropped).
 
+--native winebus and the ten XInput DLLs (1.7, PR #89): winebus from
+wine-winebus-xinput-any-pad.patch follows the SDL2 build of unmodified sources that --controllers
+put in and keeps the SDL2 library the runtime ships; the XInput DLLs (xinput1_1, xinput1_2,
+xinput1_3, xinput1_4, xinputuap and each with -32), all from one build of
+wine-xinput-hotplug-check.patch, replace the base's own files and must be named together.
+
 --audio (1.6) replaces Wine's mmdevapi.dll and Mac sound driver (winecoreaudio.so) with their
 build_wine_native.py builds (wine-audio-devices.patch): audio devices connected or removed while a
 program runs, and changes of the Mac's default devices, reach it as on Windows. Later builds of
@@ -369,6 +375,11 @@ AUDIO_FILES = {'mmdevapi': 'lib/wine/x86_64-windows/mmdevapi.dll', 'winecoreaudi
 # 1.6 (REC-39): the service manager and both architectures of its client, one experiment.
 SERVICE_FILES = {'services': 'lib/wine/x86_64-windows/services.exe', 'sechost': 'lib/wine/x86_64-windows/sechost.dll',
                  'sechost32': 'lib/wine/i386-windows/sechost.dll'}
+# 1.7 (PR #89): the five XInput DLLs that compile dlls/xinput1_3/main.c, in both architectures;
+# one patch, so they go in together.
+XINPUT_FILES = {module + suffix: f'lib/wine/{arch}-windows/{module}.dll'
+                for module in ('xinput1_1', 'xinput1_2', 'xinput1_3', 'xinput1_4', 'xinputuap')
+                for arch, suffix in (('x86_64', ''), ('i386', '-32'))}
 EXPERIMENT_FILES = {**AUDIO_FILES, **SERVICE_FILES}
 DXMT_FILES = {'lib/wine/x86_64-windows/d3d11.dll': 'x86_64-windows/d3d11.dll',
               'lib/wine/x86_64-windows/dxgi.dll': 'x86_64-windows/dxgi.dll',
@@ -643,29 +654,68 @@ def relicense(base_version, version):
 
 
 def chain(version):
-    """The manifest of VERSION and of each runtime it was derived from, newest first."""
+    """The manifest of VERSION and of each runtime it was derived from, newest first. A runtime
+    whose folder was removed is read from the record beside its archive (<version>.tar.json):
+    that says what it was derived from and which files the derivation touched, not how, so it
+    can be looked through for any other file (record_only)."""
     while version:
-        manifest = json.loads((ARTIFACTS / version / 'runtime.json').read_text())
+        path = ARTIFACTS / version / 'runtime.json'
+        if path.exists():
+            manifest = json.loads(path.read_text())
+        else:
+            record = json.loads((ARTIFACTS / (version + '.tar.json')).read_text())
+            if record.get('version') != version:
+                raise ValueError(f'The archive record of {version} names a different version')
+            manifest = {'version': version, 'files': {},
+                        'record_only': sorted({name for kind in ('replaced', 'added') for name in record.get(kind) or []})}
+            if record.get('derived_from'):
+                manifest['derived_from'] = {'version': record['derived_from']}
+                if record.get('restamped'):
+                    manifest['derived_from']['restamped'] = {name: {} for name in record['restamped']}
         yield manifest
         version = manifest.get('derived_from', {}).get('version')
 
 
-def chain_original(version, relative, patch):
+def needs_folder(manifest, relative):
+    """Stop where an answer about RELATIVE needs a runtime of which only the archive record is left."""
+    record = manifest.get('record_only')
+    if record is not None and (relative in record or not manifest.get('derived_from')):
+        raise ValueError(f"{manifest['version']} holds the answer for {relative} and only its archive record is left: "
+                         'unpack its archive into the artifacts folder')
+
+
+def chain_original(version, relative, patch, unpatched_builds=False):
     """SHA-256 of the file that builds of this patch start from: RELATIVE in the newest runtime
     of the derivation chain that did not get it from its base unchanged (derivations that left
-    it alone, and re-stamps, which change no code, are looked through) or from a build of PATCH."""
+    it alone, and re-stamps, which change no code, are looked through) or from a build of PATCH.
+    UNPATCHED_BUILDS also looks through builds made without any patch (winebus with SDL2,
+    1.2 to 1.6), which started from the same shipped file as the patched builds do."""
     for manifest in chain(version):
+        needs_folder(manifest, relative)
         derived = manifest.get('derived_from', {})
         replacement = derived.get('replaced', {}).get(relative)
         if 'restamped' in derived or (derived and replacement is None) or (replacement or {}).get('patch') == patch:
+            continue
+        if unpatched_builds and replacement is not None and 'patch' not in replacement:
             continue
         return manifest['files'][relative]['sha256']
     raise ValueError(f'No original of {relative} in the chain of {version}')
 
 
+def chain_added(version, relative):
+    """How the derivation in the chain that added RELATIVE recorded it ({} if none did)."""
+    for manifest in chain(version):
+        needs_folder(manifest, relative)
+        addition = manifest.get('derived_from', {}).get('added', {}).get(relative)
+        if addition is not None:
+            return addition
+    return {}
+
+
 def chain_replacement(version, relative):
     """How the newest derivation in the chain that replaced RELATIVE did it ({} if none did)."""
     for manifest in chain(version):
+        needs_folder(manifest, relative)
         replacement = manifest.get('derived_from', {}).get('replaced', {}).get(relative)
         if replacement is not None:
             return replacement
@@ -753,22 +803,42 @@ def derive_native(base_version, version, identity, components, game_mode=False):
     if manifest['version'] != base_version:
         raise ValueError('The base artifact names a different version')
     sources, replaced = {}, {}
+    files = {**NATIVE_FILES, **EXPERIMENT_FILES, **XINPUT_FILES, 'winebus': WINEBUS}
+    xinput = [component for component in components if component in XINPUT_FILES]
+    if xinput and sorted(xinput) != sorted(XINPUT_FILES):
+        raise ValueError('The XInput DLLs are one patch: name all of ' + ','.join(XINPUT_FILES))
     for component in components:
-        if component not in {**NATIVE_FILES, **EXPERIMENT_FILES}:
+        if component not in files:
             raise ValueError('Unknown native component: ' + component)
-        relative = {**NATIVE_FILES, **EXPERIMENT_FILES}[component]
+        relative = files[component]
         build = json.loads((NATIVE / component / 'current/manifest.json').read_text())
         built = NATIVE / component / 'current' / Path(relative).name
         if build['sha256'] != sha(built) or build['patch_sha256'] != sha(ROOT / build['patch']):
             raise ValueError(f'Rebuild {component}: its build manifest does not match the file or the patch')
         earlier = chain_replacement(base_version, relative)
-        if earlier.get('patch') != build['patch']:
-            raise ValueError(f'{base_version} does not ship an earlier build of the {component} experiment')
-        if build['base_sha256'] != chain_original(base_version, relative, build['patch']):
-            raise ValueError(f'{component} was built against a different base runtime')
+        record = {'build_sha256': build['sha256'], 'built_by': f'scripts/build_wine_native.py {component}',
+                  'patch': build['patch'], 'patch_sha256': build['patch_sha256']}
+        if component == 'winebus':
+            # 1.7: the first patched builds follow the SDL2 builds of unmodified sources that
+            # --controllers put in (1.2); the runtime keeps the SDL2 library that derivation added.
+            if 'sdl2' not in earlier or earlier.get('patch', build['patch']) != build['patch']:
+                raise ValueError(f'{base_version} does not ship winebus built with SDL2 (--controllers)')
+            if 'sdl2' not in build or build['sdl2']['library_sha256'] != chain_added(base_version, SDL2_LIBRARY).get('build_sha256'):
+                raise ValueError('winebus was built against another SDL2 build than the runtime ships')
+            if build['base_sha256'] != chain_original(base_version, relative, build['patch'], unpatched_builds=True):
+                raise ValueError('winebus was built against a different base runtime')
+            record['sdl2'] = build['sdl2']
+        else:
+            # The XInput DLLs have no derivation of their own: their first builds replace the
+            # base's files here, all ten from one build of the patch.
+            if earlier.get('patch') != build['patch'] and (earlier or component not in XINPUT_FILES):
+                raise ValueError(f'{base_version} does not ship an earlier build of the {component} experiment')
+            if build['base_sha256'] != chain_original(base_version, relative, build['patch']):
+                raise ValueError(f'{component} was built against a different base runtime')
         sources[relative] = built
-        replaced[relative] = {'build_sha256': build['sha256'], 'built_by': f'scripts/build_wine_native.py {component}',
-                              'patch': build['patch'], 'patch_sha256': build['patch_sha256']}
+        replaced[relative] = record
+    if len({replaced[XINPUT_FILES[component]]['patch_sha256'] for component in xinput}) > 1:
+        raise ValueError('The XInput DLLs were built from different patches: rebuild them all')
     replace_files(base, dest, base_version, version, identity, manifest, sources, replaced, game_mode)
 
 
@@ -1097,6 +1167,41 @@ def derive_stream_output(base_version, version, identity, dxmt_workspace):
     replace_files(base, dest, base_version, version, identity, manifest, sources, replaced)
 
 
+# Session numbers (Recall 2.0 Preview, REC-154): winemetal's Mac side counts the frames handed to the
+# display and keeps one small file for the run. The patch adds one file to winemetal.so's Mac side and
+# two calls in it; DXMT's Windows files are untouched.
+SESSION_NUMBERS_PATCHES = {**STREAM_OUTPUT_PATCHES, 'patches/dxmt-session-numbers.patch': 'session_numbers_patch_sha256'}
+SESSION_NUMBERS_REPLACED = {'lib/wine/x86_64-unix/winemetal.so': 'x86_64-unix/winemetal.so'}
+
+
+def derive_session_numbers(base_version, version, identity, dxmt_workspace):
+    """Recall 2.0 Preview: session numbers. The DXMT build with the session numbers patch on top of the
+    stream output build's patches gives the base a new winemetal.so, packaged as the assembler
+    packages DXMT's and signed; every other file stays byte-identical."""
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', version):
+        raise ValueError('Invalid runtime version')
+    base, dest = ARTIFACTS / base_version, ARTIFACTS / version
+    if dest.exists() or Path(str(dest) + '.tar.gz').exists():
+        raise ValueError('Use a new version; existing artifact is never overwritten')
+    manifest = json.loads((base / 'runtime.json').read_text())
+    if manifest['version'] != base_version:
+        raise ValueError('The base artifact names a different version')
+    proof = json.loads((dxmt_workspace / 'dxmt-build-proof.json').read_text())
+    install = dxmt_workspace / 'dxmt-install'
+    for patch, key in SESSION_NUMBERS_PATCHES.items():
+        if proof.get(key) != sha(ROOT / patch):
+            raise ValueError(f'Rebuild DXMT: {patch} changed since the build')
+    record = {'built_by': 'scripts/build_portable_dxmt.py',
+              'patches': {patch: proof[key] for patch, key in SESSION_NUMBERS_PATCHES.items()}}
+    sources, replaced = {}, {}
+    for relative, built in SESSION_NUMBERS_REPLACED.items():
+        if proof['files'].get(built) != sha(install / built):
+            raise ValueError(f'DXMT build proof does not match {built}')
+        sources[relative] = install / built
+        replaced[relative] = dict(record, build_sha256=proof['files'][built])
+    replace_files(base, dest, base_version, version, identity, manifest, sources, replaced)
+
+
 def unsigned_identical(original, resigned):
     """True when the two files are the same once their signatures are removed."""
     with tempfile.TemporaryDirectory() as folder:
@@ -1201,7 +1306,9 @@ if __name__ == '__main__':
     parser.add_argument('--repackage', action='store_true', help='Copy the base under the new version, replacing nothing')
     parser.add_argument('--native', metavar='COMPONENT[,COMPONENT]',
                         help='Replace only these build_wine_native.py components (wineserver, ntdll, win32u, '
-                             'winemac) in a runtime that already ships earlier builds of them')
+                             'winemac, mmdevapi, winecoreaudio, services, sechost, sechost32, winebus) in a '
+                             'runtime that already ships earlier builds of them; the ten XInput DLLs '
+                             '(xinput1_1 ... xinputuap-32) also for the first time, all together')
     parser.add_argument('--game-mode', action='store_true',
                         help='With --native ntdll: add the game app that lets macOS turn Game Mode on for Overwatch')
     parser.add_argument('--components', type=Path, metavar='DXMT_WORKSPACE',
@@ -1231,6 +1338,8 @@ if __name__ == '__main__':
     parser.add_argument('--media', action='store_true',
                         help="Add winemacmf and replace mfreadwrite.dll, mfh264enc.dll and wine.inf with "
                              "build_wine_native.py media's builds (MP4 saving)")
+    parser.add_argument('--session-numbers', type=Path, metavar='DXMT_WORKSPACE',
+                        help="Recall 2.0 Preview: replace winemetal.so with that workspace's DXMT build (dxmt-session-numbers.patch)")
     parser.add_argument('--stream-output', type=Path, metavar='DXMT_WORKSPACE',
                         help="Replace d3d11.dll and winemetal.so with this build_portable_dxmt.py workspace's "
                              'stream output build')
@@ -1257,6 +1366,8 @@ if __name__ == '__main__':
         derive_gpu_errors(args.base_version, args.version, args.identity, args.gpu_errors.resolve())
     elif args.media:
         derive_media(args.base_version, args.version, args.identity)
+    elif args.session_numbers:
+        derive_session_numbers(args.base_version, args.version, args.identity, args.session_numbers.resolve())
     elif args.stream_output:
         derive_stream_output(args.base_version, args.version, args.identity, args.stream_output.resolve())
     elif args.minimum_macos:

@@ -1,0 +1,98 @@
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index c80cbd5c4..4879b55d1 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -12,7 +12,7 @@
+       },
+       "MaxInst": {
+         "Type": "int32",
+-        "Default": "5000",
++        "Default": "500",
+         "AffectsCodeGen": "true",
+         "Desc": [
+           "Maximum number of instruction to store in a block"
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 4518a2a9e..71ef36948 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -76,8 +76,11 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+ }
+ 
+ LookupCache::~LookupCache() {
+-  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(CacheBase), TotalCacheSize);
++  // Unmark before freeing. Once freed, the range can go to a thread being created at the same time, which marks it for
++  // its own cache: the ARM64EC frontend destroys a thread's state outside of ThreadCreationMutex. An unmark after that
++  // would drop the new thread's marking, and its first lookup would then fault on an uncommitted page for good.
+   ctx->SyscallHandler->UnmarkOvercommitRange(CacheBase, TotalCacheSize);
++  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(CacheBase), TotalCacheSize);
+ 
+   // No need to free BlockLinks map.
+   // These will get freed when their memory allocators are deallocated.
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 5377ab60b..b822ffff1 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -495,6 +495,14 @@ void InstallHardwareTSOHooks(HMODULE NtDll) {
+     return;
+   }
+ 
++  // Recall experiment: every hooked call costs two Mach traps (off before native code, on again at the next JIT
++  // entry), about 400 ns on an M1 Pro, far more than a short syscall saves by running without TSO.
++  // FEX_HARDWARE_TSO_STAY_ON=1 leaves threads on across syscalls and unix calls.
++  if (const char* StayOn = getenv("FEX_HARDWARE_TSO_STAY_ON"); StayOn && StayOn[0] == '1') {
++    LogMan::Msg::IFmt("FEX: Hardware TSO stays on across syscalls");
++    return;
++  }
++
+   // Both are writable ntdll data that the ARM64EC syscall and unix call thunks load on every call. Modules that copy
+   // them before this point bypass the hooks, which only keeps their threads on longer.
+   if (const auto Ptr = reinterpret_cast<void**>(GetProcAddress(NtDll, "__wine_syscall_dispatcher"))) {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 239120691..ef9ee39a5 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -853,6 +853,11 @@ __attribute__((naked)) extern "C" uint64_t SEHFrameTrampoline2Args(void* Arg0, v
+       ".seh_endproc;");
+ }
+ 
++// Recall experiment, as on ARM64EC: FEX_HARDWARE_TSO_STAY_ON=1 keeps a thread's hardware TSO on across guest syscalls
++// and unix calls. Switching off and on again costs two Mach traps per call, about 400 ns on an M1 Pro, far more than
++// a short syscall saves by running without TSO. Set once at process start.
++static bool HardwareTSOStayOn {};
++
+ class WowSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::Allocator::FEXAllocOperators {
+ public:
+   WowSyscallHandler() = default;
+@@ -877,7 +882,9 @@ public:
+ 
+       Context::FlushThreadStateContext();
+       Context::UnlockJITContext();
+-      FEX::Windows::HardwareTSO::EnsureOff(Frame);
++      if (!HardwareTSOStayOn) {
++        FEX::Windows::HardwareTSO::EnsureOff(Frame);
++      }
+       ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+@@ -896,7 +903,9 @@ public:
+       // while another thread terminates the process, as in PreCompile.
+       ProcessCrossProcessWork();
+       Context::UnlockJITContext();
+-      FEX::Windows::HardwareTSO::EnsureOff(Frame);
++      if (!HardwareTSOStayOn) {
++        FEX::Windows::HardwareTSO::EnsureOff(Frame);
++      }
+       ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
+       Context::LockJITContext();
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+@@ -981,6 +990,10 @@ void BTCpuProcessInit() {
+     auto HostFeatures =
+       FEX::Windows::CPUFeatures::FetchHostFeatures(IsWine, FEXCore::HostFeatures::HostTypeEnum::Wow64, FEX::Windows::UnixLib::GetPID());
+     HostFeatures.SupportsHardwareTSO = FEX::Windows::HardwareTSO::Init();
++    if (const char* StayOn = getenv("FEX_HARDWARE_TSO_STAY_ON"); StayOn && StayOn[0] == '1' && FEX::Windows::HardwareTSO::PerThread()) {
++      HardwareTSOStayOn = true;
++      LogMan::Msg::IFmt("FEX: Hardware TSO stays on across syscalls");
++    }
+     CTX = FEXCore::Context::Context::CreateNewContext(HostFeatures);
+     CTX->SetCPUIDHostFeatures(FEX::Windows::FetchCPUIDFeatureRegisters());
+   }

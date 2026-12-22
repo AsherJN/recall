@@ -236,6 +236,7 @@ static void moveInstallation(NSString *requested) {
         closeClient(@"close_game_before_move");
         stopInstallerWatch();
         stopMonitor();stopAfterSession();
+        endControllerCheck();removeControllerCheck();
         int monitor=open(join(root,@"launch-monitor.lock").fileSystemRepresentation,O_CREAT|O_RDWR|O_NOFOLLOW,0600);
         if(monitor>=0) {
             BOOL ended=flock(monitor,LOCK_EX|LOCK_NB)==0;

@@ -29,6 +29,8 @@ REVIEWED_ASSETS = {
                                       'f8aeb51a72f48b9f3156c51a875f519b9cede050749ed78e9e1ae555364daf94'},
     'app/Resources/MosaicLogo.png': {'7d596a74bfaefce23a7cad874d7b14a016b2ae00b2c551260596623b32791aba'},
     'app/Resources/LinkedInMark.png': {'3c0149f26168b5fe0f43e68664abe40341a6443b3cd435d18a73e12f64f8b600'},
+    # The Recall icon's arrows alone, cut from AppIcon.png for the toolbar's Home pill (owner, December 11).
+    'app/Resources/HomeArrows.png': {'85fb61ee09dd4cd76abca92d8ea6c4d6912299bc55e9a63285ca6b6b37b2a501'},
     # README-only art (2026-10-02): the CrossOver comparison chart, the round
     # author photo and the support buttons, rendered from HTML with no metadata.
     'app/Resources/ReadmeBenchmark.png': {'31a24738bb1a0ffadbace07c1f376e6bb2a35ee739cd7d8ca6ef782b0d854bab', 'b58c75717c5b505f4b84efd13fe78ca4751e77a26bccc8c5219d6de9a46cb60e'},
@@ -42,6 +44,11 @@ REVIEWED_ASSETS = {
     'app/Resources/MetalFXResults.png': {'6134cbfa9676bc38e5e6bfe2c2f5fc3228e75370c2caf1ee4acb1bc7431a34c3'},
     'app/Resources/MetalFXPixels.png': {'9d82b2c18c24b2a7e5f517ae4321c740e854a6576725289316bd56b36dcaaa94'},
     'app/Resources/MetalFXChain.png': {'6f41debaf566b679dd1f9d0a4b1834d6e410a94cb446bb783a9593c429983528'},
+    # The new look's window pattern (REC-100), rebuilt from the owner's Figma shader settings.
+    'app/Resources/WindowMaterial.jpg': {'4fdaa72748ecfcb64d11cda4d85a737cac5a188967e6b97bdad7a4daea23c805'},
+    # Headphone surround's head table (PR #89): levels and onset times derived from the MIT KEMAR
+    # measurements (app/Resources/Surround/README.md, licenses/MIT-KEMAR-HRTF.txt). Data, not artwork.
+    'app/Resources/Surround/kemar.head': {'5ec16ad52405189ad9b803bb26bf96be3bdd2384c39ff9052598d245dcf9cd75'},
 }
 
 MAX_BYTES = 2 * 1024 * 1024

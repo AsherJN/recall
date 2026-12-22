@@ -109,7 +109,20 @@ class CandidateParity(unittest.TestCase):
         self.assertEqual(report['render_preferences'],launch_preferences()|load()['baseline_preferences'])
         for key,value in load()['environment'].items():self.assertEqual(report['launch_environment'][key],value)
         self.assertNotIn('DXMT_CONFIG',report['launch_environment'])
+        self.assertNotIn('FEX_DISKCACHE',report['launch_environment'])
         self.assertNotIn('must-not-appear',json.dumps(report))
+
+    def test_the_fex_engine_keeps_what_it_translates(self):
+        # FEX's own disk cache: from the second start, Overwatch's early code comes from disk instead
+        # of being translated again (15.8-18.4 s down to 5.3-7.1 s, December 15, 2026).
+        engine=self.fixture('[Render.13]\n')
+        (engine/'runtime.json').write_text(json.dumps({'engine':'fex'}))
+        for name in ('bin/wine','bin/wineserver','lib/wine/aarch64-windows/d3d11.dll','lib/wine/aarch64-windows/dxgi.dll',
+                     'lib/wine/aarch64-windows/winemetal.dll','lib/wine/aarch64-unix/winemetal.so','lib/wine/aarch64-unix/winemac.so',
+                     'lib/wine/aarch64-unix/ntdll.so','lib/wine/aarch64-unix/win32u.so','config/dxmt.conf'):
+            path=engine/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('fixture')
+        environment=self.call('parity-report')[-1]['launch_environment']
+        self.assertEqual((environment['FEX_DISKCACHE'],environment['FEX_HARDWARE_TSO_STAY_ON'],environment['USER']),('1','1','crossover'))
 
 
 if __name__=='__main__':unittest.main()

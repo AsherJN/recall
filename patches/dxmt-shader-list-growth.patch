@@ -1,0 +1,20 @@
+diff --git a/src/airconv/packed_variant_list.hpp b/src/airconv/packed_variant_list.hpp
+index 4b2a17c..687721e 100644
+--- a/src/airconv/packed_variant_list.hpp
++++ b/src/airconv/packed_variant_list.hpp
+@@ -69,9 +69,14 @@ template <typename... Types> class PackedVariantList {
+     if (required <= capacity)
+       return;
+ 
++    // Grow by half (1 KB at least). A fixed 1 KB step copied the whole list again for
++    // every kilobyte appended: for a shader whose largest block holds a few hundred KB
++    // of instructions that was tens of megabytes of copying, and a fresh allocation
++    // each time, on the thread that calls CreateShader (Overwatch creates its shaders
++    // on its render thread for about two minutes after it starts).
+     size_t new_capacity = capacity ? capacity : 1024;
+     while (new_capacity < required) {
+-      new_capacity = new_capacity + 1024;
++      new_capacity += new_capacity / 2 > 1024 ? new_capacity / 2 : 1024;
+     }
+ 
+     std::byte *new_data = static_cast<std::byte *>(std::malloc(new_capacity));

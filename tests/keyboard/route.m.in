@@ -1,0 +1,688 @@
+// The runner inserts unmodified methods into this Foundation-only fixture.
+// No NSApplication, physical keyboard access or event injection.
+#import <Foundation/Foundation.h>
+#import <AppKit/NSEvent.h>
+#import <Carbon/Carbon.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
+#import <IOKit/hid/IOHIDUsageTables.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <assert.h>
+#include <os/lock.h>
+
+typedef unsigned long long macdrv_event_mask;
+@class WineWindow;
+enum { KEY_PRESS, KEY_RELEASE, MOUSE_MOVED_RELATIVE, MOUSE_MOVED_ABSOLUTE, MOUSE_BUTTON, MOUSE_SCROLL };
+enum { INPUT_KEYBOARD = 1, KEYEVENTF_KEYUP = 2, KEYEVENTF_EXTENDEDKEY = 1 };
+typedef struct {
+    int type, deliver, refs;
+    id window;
+    struct { int x,y,drag,time_ms; uint64_t first_ns; } mouse_moved;
+    struct { unsigned keycode, modifiers, time_ms; } key;
+} macdrv_event;
+#define macdrv_v1_canvas_active(win) YES
+#define macdrv_v1_canvas_event(e) ((void)0)
+#define event_mask_for_type(t) (1ull << (t))
+#define ERR(...) abort()
+#define InterlockedDecrementNoFence(x) (--*(x))
+#define OSAtomicDecrement32Barrier(x) (--*(x))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof(x[0]))
+#define TRACE_(x) ignore_trace
+#define ignore_trace(...)
+typedef void *HWND;
+typedef unsigned short WORD;
+typedef unsigned DWORD;
+typedef struct {
+    int type;
+    struct { WORD wVk,wScan; DWORD dwFlags,time,dwExtraInfo; } ki;
+} INPUT;
+struct macdrv_thread_data { unsigned last_modifiers; WORD keyc2vkey[128], keyc2scan[128]; };
+static struct macdrv_thread_data mapping;
+static struct macdrv_thread_data *macdrv_thread_data(void) { return &mapping; }
+static unsigned downs, ups, repeats, held, failures;
+static BOOL pressed[128];
+
+// The integrated drivers count keys at each step (how many, never which). The
+// fixture keeps the same counters, so its own tally of what reached the
+// Windows stand-in can be held against them. Both queues add to them.
+static struct {
+    unsigned long long key_downs, key_ups, key_repeats, key_flags, key_hid_downs, key_hid_ups;
+    unsigned long long key_queued_downs, key_queued_ups, key_queued_flags, key_recovery_ups;
+    unsigned long long key_taken_downs, key_taken_ups, key_unmapped;
+    unsigned long long key_sent_downs, key_sent_ups, key_send_failures;
+    unsigned long long key_ups_unheld, key_ups_unrouted, key_ups_front, key_ups_aim, key_repeats_orphaned;
+} macdrv_input_stats;
+#define MACDRV_STAT_ADD(field, value) \
+    do { __atomic_fetch_add(&macdrv_input_stats.field, (value), __ATOMIC_RELAXED); } while (0)
+#define COUNTED(field) __atomic_load_n(&macdrv_input_stats.field, __ATOMIC_RELAXED)
+static BOOL refuse_input;
+
+// For the offline Wine probe, pipe only the directions from a single
+// synthetic test at a time. No Mac events or key identifiers are read.
+static char directions[16];
+static unsigned count;
+static const char *scenario;
+static void begin_case(const char *name) { scenario = name; count = 0; }
+static void end_case(void)
+{
+    assert(count && scenario);
+    directions[count] = 0;
+    if (getenv("RECALL_SYNTHETIC_REPLAY")) printf("case %s %s\n", scenario, directions);
+    scenario = NULL;
+}
+
+// Returns win32u's status as the real call does: 0 when Windows took the input.
+static int NtUserSendHardwareInput(HWND hwnd, int flags, const INPUT *in, int extra)
+{
+    assert(in->type == INPUT_KEYBOARD && in->ki.wVk == in->ki.wScan && in->ki.wVk <= 128);
+    unsigned k = in->ki.wVk - 1;
+    if (refuse_input) return 0xC0000022;
+    if (scenario) {
+        assert(count+1 < sizeof(directions));
+        directions[count++] = in->ki.dwFlags & KEYEVENTF_KEYUP ? '-' : '+';
+    }
+    if (in->ki.dwFlags & KEYEVENTF_KEYUP)
+    {
+        if (!pressed[k]) failures++;
+        else held--;
+        pressed[k] = NO;
+        ups++;
+    }
+    else if (pressed[k]) repeats++;
+    else { pressed[k] = YES; downs++; held++; }
+    return 0;
+}
+/* INPUT */
+
+static dispatch_semaphore_t paused, attempting, finished;
+
+static macdrv_event *macdrv_create_event(int type, id window)
+{
+    if (paused && type == KEY_PRESS && [NSThread isMainThread]) {
+        dispatch_semaphore_signal(paused);
+        assert(!dispatch_semaphore_wait(attempting, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
+        // Let the independent queue run while this press is being built.
+        // With serialization it cannot finish until we resume.
+        dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 100*NSEC_PER_MSEC));
+    }
+    macdrv_event *e = calloc(1, sizeof(*e));
+    e->type = type;
+    e->deliver = INT_MAX;
+    return e;
+}
+static void macdrv_release_event(macdrv_event *e) { free(e); }
+
+@interface MacDrvEvent : NSObject { @public macdrv_event *event; }
+@end
+@implementation MacDrvEvent
+- (id)initWithEvent:(macdrv_event *)e
+{
+    self = [super init];
+    event = malloc(sizeof(*e));
+    *event = *e;
+    return self;
+}
+- (void)dealloc { free(event); [super dealloc]; }
+@end
+
+@interface WineEventQueue : NSObject {
+    NSLock *eventsLock;
+    NSMutableArray *events;
+    int fds[2];
+}
+@end
+@implementation WineEventQueue
+- (id)init {
+    self = [super init];
+    eventsLock = [NSLock new];
+    events = [NSMutableArray new];
+    assert(!pipe(fds));
+    for (int i=0; i<2; i++) assert(!fcntl(fds[i], F_SETFL, O_NONBLOCK));
+    return self;
+}
+- (void)dealloc {
+    close(fds[0]); close(fds[1]);
+    [events release]; [eventsLock release]; [super dealloc];
+}
+/* QUEUE */
+- (void)drain {
+    MacDrvEvent *obj;
+    while ((obj = [self getEventMatchingMask:~0ull])) macdrv_key_event(NULL, obj->event);
+}
+@end
+
+#define NSEvent SyntheticEvent
+@interface SyntheticEvent : NSObject
+@property NSEventType type;
+@property NSUInteger modifierFlags;
+@property uint16_t keyCode;
+@property BOOL isARepeat;
+@property double timestamp, deltaX, deltaY;
+@property (assign) id window;
+@end
+@implementation SyntheticEvent
+- (CGEventRef)CGEvent { return NULL; }
++ (NSUInteger)modifierFlags { return 0; }
+@end
+
+static BOOL left_option_is_alt, right_option_is_alt, left_command_is_ctrl, right_command_is_ctrl;
+static BOOL macdrv_input_stats_on = YES;
+static struct { unsigned events; double each_ms[16], sum_ms, max_ms; } key_delay;
+static struct { unsigned mac_moves, mac_move_ns; double mac_dx, mac_dy; } cocoa_stats;
+static unsigned long long macos_mouse_last;
+static unsigned long long raw_clock(void) { return 0; }
+#define macdrv_stat_clock raw_clock
+static void hid_hand_over(void) {}
+#define update_key_repeat() ((void)0)
+
+@interface WineWindow : NSObject { NSUInteger lastModifierFlags; BOOL allowKeyRepeats; WineEventQueue *queue; }
+@property (retain) WineEventQueue *queue;
+- (void)sendEvent:(NSEvent*)event;
+- (BOOL)isVisible;
+- (BOOL)isMiniaturized;
+- (void)postKeyEvent:(NSEvent*)event;
+- (void)flagsChanged:(NSEvent*)event;
+@end
+static WineWindow *front, *focusedWindow, *mouselookWindow;
+static BOOL listed = YES, active = YES;
+static BOOL mouselook_allowed = YES, clientWantsCursorHidden = YES, cursorTransparent, mouselookHiddenWarp;
+static id clipCursorHandler;
+#define WineConfinementClipCursorHandler NSObject
+#define NSApp [WineApplicationController sharedController]
+@interface WineApplicationController : NSObject {
+    uint32_t pressedKeyCodes[4];
+    id mouseCaptureWindow;
+    NSArray *windowsBeingDragged;
+}
+@property (assign) NSEvent *lastFlagsChanged;
+@property NSUInteger keyboardType;
+@end
+@implementation WineApplicationController
++ (instancetype)sharedController {
+    static WineApplicationController *controller;
+    if (!controller) controller = [WineApplicationController new];
+    return controller;
+}
+- (BOOL)isActive { return active; }
+- (WineWindow*)keyWindow { return focusedWindow; }
+- (BOOL)clippingCursor { return YES; }
+- (unsigned)ticksForEventTime:(double)t { return (unsigned)(t*1000); }
+- (WineWindow*)frontWineWindow { return listed ? front : nil; }
+- (BOOL)handleMouselookSwitch:(NSEvent*)e { return NO; }
+- (void)handleMouseMove:(NSEvent*)e {}
+- (void)handleScrollWheel:(NSEvent*)e {}
+- (void)handleMouseButton:(NSEvent*)e {}
+/* APPLICATION */
+@end
+
+#if DIRECT
+static void *hid_key_manager;
+static os_unfair_lock hid_key_lock = OS_UNFAIR_LOCK_INIT;
+static unsigned long long hid_key_hid_ns[128][2], hid_key_appkit_ns[128][2], hid_key_posted_ns[128][2];
+static const unsigned long long hid_key_match_ns = 50000000ULL;
+static unsigned long long hid_key_appkit_dropped, hid_key_hid_dropped, hid_key_stale_dropped;
+static unsigned long long hid_key_refused;
+/* MATCHING */
+#endif
+
+@implementation WineWindow
+@synthesize queue;
+- (void)sendEvent:(NSEvent*)event { abort(); }
+- (BOOL)isVisible { return YES; }
+- (BOOL)isMiniaturized { return NO; }
+/* WINDOW */
+@end
+
+#if DIRECT
+// The only IOHID values are the synthetic pair below. No HID manager is opened.
+// Run the focus block inline except in the explicit late main-queue test.
+typedef struct { uint64_t ticks; BOOL down; } SyntheticValue;
+#define IOHIDElementRef SyntheticValue *
+#define IOHIDValueRef SyntheticValue *
+#define IOHIDValueGetElement(v) (v)
+#define IOHIDElementGetUsage(e) ((e) ? 4 : 0)
+#define IOHIDElementGetUsagePage(e) kHIDPage_KeyboardOrKeypad
+#define IOHIDValueGetIntegerValue(v) ((v)->down)
+#define IOHIDValueGetTimeStamp(v) ((v)->ticks)
+static CGEventFlags synthetic_flags;
+#define CGEventSourceFlagsState(source) synthetic_flags
+static BOOL secure_input;
+#define IsSecureEventInputEnabled() secure_input
+#define HID_KEY_MODS 0
+#define hid_key_log 0
+#define CACurrentMediaTime() 0.0
+static BOOL delay_note;
+static void (^saved_note)(void);
+#define dispatch_async(q,block) do { if (delay_note) saved_note = Block_copy(block); else (block)(); } while (0)
+#define hid_key_tick_rate 24000000
+static uint64_t callback_time;
+static uint64_t hid_key_now(void) { return callback_time; }
+static const uint8_t hid_key_to_mac[5] = {[4] = 1};
+static int hid_key_shortcut_count, hid_key_delivered;
+static struct { int keycode, mods; } hid_key_shortcuts[1];
+static WineWindow *hid_key_window;
+/* CALLBACK */
+#endif
+
+static double clock_s = 100;
+static void route(NSEventType type, unsigned code, BOOL repeat, unsigned mods, BOOL missing_window)
+{
+    NSEvent *event = [NSEvent new];
+    event.keyCode = code;
+    event.type = type;
+    event.timestamp = clock_s += 0.01;
+    event.modifierFlags = mods;
+    event.window = missing_window ? nil : front;
+    event.isARepeat = repeat;
+    if (![[WineApplicationController sharedController] handleEvent:event])
+    {
+        if (type == NSEventTypeKeyDown) [front keyDown:event];
+        if (type == NSEventTypeFlagsChanged) [front flagsChanged:event];
+    }
+    [event release];
+}
+
+static void burst(unsigned taps, unsigned repeated, unsigned flags)
+{
+    for (unsigned i=0; i<taps; i++)
+    {
+        route(NSEventTypeKeyDown, i%4, NO, 0, NO);
+        if (i < repeated) route(NSEventTypeKeyDown, i%4, YES, 0, NO);
+        route(NSEventTypeKeyUp, i%4, NO, 0, NO);
+        if (i < flags/2)
+        {
+            route(NSEventTypeFlagsChanged, kVK_Shift, NO, NX_SHIFTMASK, NO);
+            route(NSEventTypeFlagsChanged, kVK_Shift, NO, 0, NO);
+        }
+        if (!(i%10)) [front.queue drain];
+    }
+    [front.queue drain];
+}
+
+int main(void) {
+    @autoreleasepool {
+        for (int i=0; i<128; i++) mapping.keyc2vkey[i] = mapping.keyc2scan[i] = i+1;
+        focusedWindow = mouselookWindow = front = [WineWindow new];
+        front.queue = [[WineEventQueue new] autorelease];
+        WineApplicationController *app = [WineApplicationController sharedController];
+        if (CORRECTED) {
+            [app noteKey:128 pressed:YES];
+            [app noteKey:UINT16_MAX pressed:YES];
+            assert(![app isKeyPressed:128] && ![app isKeyPressed:UINT16_MAX]);
+            // AppKit and direct callbacks can update different bits in one word.
+            dispatch_apply(32, DISPATCH_APPLY_AUTO, ^(size_t index){
+                for (int n=0; n<5000; n++) {
+                    [app noteKey:index pressed:YES];
+                    assert([app isKeyPressed:index]);
+                    [app noteKey:index pressed:NO];
+                    assert(![app isKeyPressed:index]);
+                }
+            });
+            for (int i=0; i<32; i++) assert(![app isKeyPressed:i]);
+            puts("PASS concurrent held-key updates");
+        }
+        burst(82,25,14);
+        assert(key_delay.events == 178 && downs == 89 && ups == 89 && !held);
+        clock_s += 14.46;
+        burst(109,46,18);
+        assert(key_delay.events == 414 && downs == 207 && ups == 207 && !held);
+        assert(repeats == (FEX ? 0 : 71));
+        printf("AppKit=%u presses=%u releases=%u repeats=%u held=%u\n",key_delay.events,downs,ups,repeats,held);
+#if INTEGRATED
+        // What macOS handed over, by kind; what went into Wine's queue; what
+        // Wine took out and passed to Windows. Nothing lost on the way.
+        assert(COUNTED(key_downs) == 191 && COUNTED(key_ups) == 191 && COUNTED(key_flags) == 32);
+        assert(COUNTED(key_repeats) == 71 && COUNTED(key_downs) + COUNTED(key_ups) + COUNTED(key_flags) == key_delay.events);
+        assert(COUNTED(key_queued_downs) == downs + repeats && COUNTED(key_queued_ups) == ups && COUNTED(key_queued_flags) == 32);
+        assert(COUNTED(key_taken_downs) == COUNTED(key_queued_downs) && COUNTED(key_taken_ups) == COUNTED(key_queued_ups));
+        assert(COUNTED(key_sent_downs) == downs + repeats && COUNTED(key_sent_ups) == ups);
+        assert(!COUNTED(key_unmapped) && !COUNTED(key_send_failures) && !COUNTED(key_recovery_ups));
+        assert(!COUNTED(key_ups_unheld) && !COUNTED(key_ups_unrouted) && !COUNTED(key_ups_front) && !COUNTED(key_ups_aim));
+        assert(!COUNTED(key_repeats_orphaned) && !COUNTED(key_hid_downs) && !COUNTED(key_hid_ups));
+        puts("PASS key counts at each step match the fixture's tally");
+#endif
+        route(NSEventTypeKeyDown, 1, NO, 0, NO);
+        [front.queue drain];
+        clock_s += 14.46;
+        assert(held == 1 && [app isKeyPressed:1]);
+        route(NSEventTypeKeyUp, 1, NO, 0, YES);
+        [front.queue drain];
+        assert(!held && ![app isKeyPressed:1]);
+        route(NSEventTypeKeyDown, 1, NO, 0, NO);
+        route(NSEventTypeKeyDown, 2, NO, 0, NO);
+        [front.queue drain];
+        assert(held == 2);
+        [app releasePressedKeys];
+        [front.queue drain];
+        assert(!held && !failures && ups == downs);
+#if INTEGRATED
+        // The release without a window went through the front window; the two
+        // keys held at focus loss were released by the driver itself.
+        assert(COUNTED(key_ups_front) == 1 && COUNTED(key_recovery_ups) == 2 && !COUNTED(key_ups_unrouted));
+        assert(COUNTED(key_queued_ups) == ups && COUNTED(key_sent_ups) == ups);
+#endif
+        puts("PASS long hold, window fallback, release on focus loss");
+
+        // A repeat still pending when focus or layout recovery released
+        // the key must not resume movement. Legitimate repeats were tested above.
+        begin_case("focus");
+        route(NSEventTypeKeyDown, 3, NO, 0, NO);
+        [front.queue drain];
+        assert(held);
+        [app releasePressedKeys];
+        [front.queue drain];
+        assert(!held);
+        route(NSEventTypeKeyDown, 3, YES, 0, NO);
+        [front.queue drain];
+        end_case();
+        printf("%s repeat after recovery held=%u\n", CORRECTED ? "corrected" : "original", held);
+        assert(held == (!FEX && !CORRECTED));
+#if INTEGRATED
+        assert(COUNTED(key_repeats_orphaned) == 1);
+#endif
+        if (held) {
+            [app releasePressedKeys];
+            [front.queue drain];
+        }
+        assert(!held && !failures);
+
+        // An AppKit release with no attached window while enumeration misses the
+        // game. Only use the retained aim target when it still has keyboard focus.
+        begin_case("window");
+        route(NSEventTypeKeyDown, 1, NO, 0, NO);
+        listed = NO;
+        route(NSEventTypeKeyUp, 1, NO, 0, YES);
+        [front.queue drain];
+        printf("%s missing window held=%u\n", CORRECTED ? "corrected" : "original", held);
+        end_case();
+        assert(held == !CORRECTED);
+#if INTEGRATED
+        // No window on the event and none in the list: the aim window took it.
+        assert(COUNTED(key_ups_aim) == 1 && COUNTED(key_ups_front) == 1 && !COUNTED(key_ups_unrouted));
+#endif
+        listed = YES;
+        if (held) {
+            route(NSEventTypeKeyDown, 1, NO, 0, NO);
+            route(NSEventTypeKeyUp, 1, NO, 0, NO);
+            [front.queue drain];
+        }
+        assert(!held && !failures);
+        if (CORRECTED) {
+            for (int i=0; i<2; i++) {
+                route(NSEventTypeKeyDown, 1, NO, 0, NO);
+                listed = NO;
+                if (i) active = NO; else focusedWindow = nil;
+                route(NSEventTypeKeyUp, 1, NO, 0, YES);
+                [front.queue drain];
+                assert(held && [app isKeyPressed:1]);
+#if INTEGRATED
+                // A release that found no safe window is counted, and the key stays held.
+                assert(COUNTED(key_ups_unrouted) == (unsigned)i + 1 && COUNTED(key_ups_aim) == 1);
+#endif
+                active = listed = YES;
+                focusedWindow = front;
+                [app releasePressedKeys];
+                [front.queue drain];
+                assert(!held && !failures);
+            }
+        }
+#if INTEGRATED
+        {
+            // A release of a key the driver does not hold goes no further, and is counted.
+            unsigned long long unheld = COUNTED(key_ups_unheld), queued = COUNTED(key_queued_ups);
+            route(NSEventTypeKeyUp, 5, NO, 0, NO);
+            [front.queue drain];
+            assert(COUNTED(key_ups_unheld) == unheld + 1 && COUNTED(key_queued_ups) == queued && !held && !failures);
+            // Windows refusing a key is counted apart from the keys it took; so is a
+            // code with no Windows key. Each key's release meets the same end here,
+            // so nothing unmatched reaches the Windows stand-in.
+            unsigned long long sent = COUNTED(key_sent_downs) + COUNTED(key_sent_ups);
+            unsigned long long taken = COUNTED(key_taken_downs) + COUNTED(key_taken_ups);
+            refuse_input = YES;
+            route(NSEventTypeKeyDown, 6, NO, 0, NO);
+            [front.queue drain];
+            [app releasePressedKeys];
+            [front.queue drain];
+            refuse_input = NO;
+            assert(COUNTED(key_send_failures) == 2 && COUNTED(key_taken_downs) + COUNTED(key_taken_ups) == taken + 2);
+            mapping.keyc2vkey[7] = 0;
+            route(NSEventTypeKeyDown, 7, NO, 0, NO);
+            [front.queue drain];
+            [app releasePressedKeys];
+            [front.queue drain];
+            mapping.keyc2vkey[7] = 8;
+            assert(COUNTED(key_unmapped) == 2 && COUNTED(key_taken_downs) + COUNTED(key_taken_ups) == taken + 4);
+            assert(COUNTED(key_sent_downs) + COUNTED(key_sent_ups) == sent && !held && !failures);
+            puts("PASS releases with no way on, refused input and unmapped keys are counted");
+        }
+#endif
+#if DIRECT
+        hid_key_window = front;
+        hid_key_manager = (void*)1;
+        // The main queue may run after an AppKit-only release. The key
+        // should already be recorded when that release reaches handleEvent:.
+        begin_case("main");
+        delay_note = YES;
+        SyntheticValue early = {500000ull * 24000, YES};
+        callback_time = 500000050000ull;
+        hid_key_value(NULL, 0, NULL, &early);
+        clock_s = 500 - .01;
+        route(NSEventTypeKeyDown, 0, NO, 0, NO);
+        clock_s = 500.04 - .01;
+        route(NSEventTypeKeyUp, 0, NO, 0, NO);
+        [front.queue drain];
+        assert(saved_note && held == !CORRECTED);
+        saved_note();
+        Block_release(saved_note);
+        delay_note = NO;
+        printf("%s deferred main queue held=%u\n", CORRECTED ? "corrected" : "original", held);
+        end_case();
+        assert(held == !CORRECTED && [app isKeyPressed:0] == !CORRECTED);
+        [app releasePressedKeys];
+        [front.queue drain];
+        assert(!held && !failures);
+
+        unsigned before_down = downs, before_up = ups;
+        begin_case("tap");
+        clock_s = 1000 - .01;
+        route(NSEventTypeKeyDown, 0, NO, 0, NO);
+        clock_s = 1000.04 - .01;
+        route(NSEventTypeKeyUp, 0, NO, 0, NO);
+        [front.queue drain];
+        assert(!held && ![app isKeyPressed:0]);
+        SyntheticValue down = {1000000ull * 24000, YES}, up = {1000040ull * 24000, NO};
+        callback_time = 1000055000000ull;
+        hid_key_value(NULL, 0, NULL, &down);
+        callback_time += 100000;
+        hid_key_value(NULL, 0, NULL, &up);
+        [front.queue drain];
+        printf("%s delayed tap presses=%u releases=%u held=%u\n", CORRECTED ? "corrected" : "original",
+               downs - before_down, ups - before_up, held);
+        assert(downs - before_down == (CORRECTED ? 1 : 2) && ups - before_up == 1 && !failures);
+        end_case();
+        assert(held == !CORRECTED && [app isKeyPressed:0] == !CORRECTED);
+        [app releasePressedKeys];
+        [front.queue drain];
+        assert(!held && !failures);
+
+        // Even if the direct press has no timestamp, a late callback
+        // cannot be substituted for the keyboard's earlier press time.
+        begin_case("clock");
+        clock_s = 1200 - .01;
+        route(NSEventTypeKeyDown, 0, NO, 0, NO);
+        clock_s = 1200.04 - .01;
+        route(NSEventTypeKeyUp, 0, NO, 0, NO);
+        SyntheticValue unstamped = {0, YES}, timed = {1200040ull * 24000, NO};
+        callback_time = 1200055000000ull;
+        hid_key_value(NULL, 0, NULL, &unstamped);
+        callback_time += 100000;
+        hid_key_value(NULL, 0, NULL, &timed);
+        [front.queue drain];
+        end_case();
+        printf("%s missing timestamp held=%u\n", CORRECTED ? "corrected" : "original", held);
+        assert(held == !CORRECTED);
+        [app releasePressedKeys];
+        [front.queue drain];
+        assert(!held && !failures);
+
+        // Rosetta forwards AppKit repeats while held. A late one must not
+        // restart a hold after HID already delivered the release.
+        begin_case("repeat");
+        unsigned earlier = repeats;
+        SyntheticValue start = {1500000ull * 24000, YES}, end = {1500700ull * 24000, NO};
+        callback_time = 1500000050000ull;
+        hid_key_value(NULL, 0, NULL, &start);
+        clock_s = 1500 - .01;
+        route(NSEventTypeKeyDown, 0, NO, 0, NO);
+        clock_s = 1500.5 - .01;
+        route(NSEventTypeKeyDown, 0, YES, 0, NO);
+        [front.queue drain];
+        assert(held && repeats == earlier + !FEX);
+        callback_time = 1500700050000ull;
+        hid_key_value(NULL, 0, NULL, &end);
+        clock_s = 1500.62 - .01;
+        route(NSEventTypeKeyDown, 0, YES, 0, NO);
+        clock_s = 1500.70 - .01;
+        route(NSEventTypeKeyUp, 0, NO, 0, NO);
+        [front.queue drain];
+        printf("%s late repeat held=%u\n", CORRECTED ? "corrected" : "original", held);
+        end_case();
+        assert(held == (!FEX && !CORRECTED));
+        if (held) {
+            clock_s += 1;
+            route(NSEventTypeKeyDown, 0, NO, 0, NO);
+            route(NSEventTypeKeyUp, 0, NO, 0, NO);
+            [front.queue drain];
+        }
+        assert(!held && !failures);
+
+        // Direct input has already posted a tap and a second hold. AppKit's
+        // stale release must not erase that hold before the real AppKit-only up.
+        begin_case("stale");
+        for (int j=0; j<3; j++) {
+            uint64_t t = 2000000 + (j == 0 ? 0 : j == 1 ? 40 : 90);
+            SyntheticValue step = {t*24000, j != 1};
+            callback_time = t*1000000 + 50000;
+            hid_key_value(NULL, 0, NULL, &step);
+        }
+        [front.queue drain];
+        assert(held && [app isKeyPressed:0]);
+        clock_s = 2000 - .01;
+        route(NSEventTypeKeyDown, 0, NO, 0, NO);
+        clock_s = 2000.04 - .01;
+        route(NSEventTypeKeyUp, 0, NO, 0, NO);
+        clock_s = 2000.09 - .01;
+        route(NSEventTypeKeyDown, 0, NO, 0, NO);
+        [front.queue drain];
+        assert(held && [app isKeyPressed:0] == CORRECTED);
+        clock_s = 2000.25 - .01;
+        route(NSEventTypeKeyUp, 0, NO, 0, NO);
+        [front.queue drain];
+        printf("%s stale copy then AppKit release held=%u\n", CORRECTED ? "corrected" : "original", held);
+        end_case();
+        assert(held == !CORRECTED && !failures);
+        if (held) {
+            clock_s += 1;
+            route(NSEventTypeKeyDown, 0, NO, 0, NO);
+            route(NSEventTypeKeyUp, 0, NO, 0, NO);
+            [front.queue drain];
+        }
+        assert(!held && !failures);
+
+        // The direct queue leaves a tap to AppKit while Command is held.
+        // Its next press must not overtake the regular copy of that tap.
+        begin_case("handoff");
+        unsigned delivered = hid_key_delivered;
+        for (int j=0; j<3; j++) {
+            uint64_t t = 2500000 + 30*j;
+            SyntheticValue step = {t*24000, j != 1};
+            synthetic_flags = j < 2 ? kCGEventFlagMaskCommand : 0;
+            callback_time = t*1000000 + 50000;
+            hid_key_value(NULL, 0, NULL, &step);
+        }
+        assert(hid_key_delivered == delivered + !CORRECTED);
+        for (int j=0; j<3; j++) {
+            clock_s = 2500 + .03*j - .01;
+            route(j == 1 ? NSEventTypeKeyUp : NSEventTypeKeyDown, 0, NO, 0, NO);
+        }
+        [front.queue drain];
+        end_case();
+        printf("%s hold after handoff held=%u\n", CORRECTED ? "corrected" : "original", held);
+        assert(held == CORRECTED && [app isKeyPressed:0] == CORRECTED && !failures);
+        // Once AppKit catches up, a direct release goes through immediately.
+        SyntheticValue release = {2500120ull*24000, NO};
+        callback_time = 2500120050000ull;
+        if (CORRECTED) {
+            hid_key_value(NULL, 0, NULL, &release);
+            [front.queue drain];
+            assert(hid_key_delivered == delivered + 1 && !held && !failures);
+        }
+        clock_s = 2500.12 - .01;
+        route(NSEventTypeKeyUp, 0, NO, 0, NO);
+        [front.queue drain];
+        assert(!held && !failures);
+
+        // The direct queue must not override input protections, shortcuts
+        // or the absence of an active game window.
+        unsigned long long refused = hid_key_refused;
+        delivered = hid_key_delivered;
+        for (int j=0; j<5; j++) {
+            uint64_t t = 2700000 + j*10;
+            SyntheticValue blocked = {t*24000, YES};
+            callback_time = t*1000000 + 50000;
+            hid_key_window = j == 0 ? nil : front;
+            secure_input = j == 1;
+            synthetic_flags = j == 2 ? kCGEventFlagMaskCommand : j == 3 ? kCGEventFlagMaskSecondaryFn : 0;
+            hid_key_shortcut_count = j == 4;
+            hid_key_value(NULL, 0, NULL, &blocked);
+        }
+        hid_key_shortcut_count = 0;
+        [front.queue drain];
+        assert(hid_key_refused == refused + 5 && hid_key_delivered == delivered && !held && !failures);
+#if INTEGRATED
+        // Every edge the direct reader saw is counted, refused or not; what it
+        // delivered went into the queue and on to Windows like AppKit's.
+        assert(COUNTED(key_hid_downs) >= 5 && COUNTED(key_hid_ups) > 0);
+        assert(COUNTED(key_taken_downs) == COUNTED(key_queued_downs) && COUNTED(key_taken_ups) == COUNTED(key_queued_ups));
+#endif
+        puts("PASS protected input and system shortcuts");
+
+        // Pause AppKit between accepting the press and inserting it in the
+        // event queue. A direct release must never overtake that press.
+        begin_case("race");
+        paused = dispatch_semaphore_create(0);
+        attempting = dispatch_semaphore_create(0);
+        finished = dispatch_semaphore_create(0);
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                assert(!dispatch_semaphore_wait(paused, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
+                SyntheticValue first = {3000000ull*24000, YES}, last = {3000040ull*24000, NO};
+                callback_time = 3000008000000ull;
+                dispatch_semaphore_signal(attempting);
+                hid_key_value(NULL, 0, NULL, &first);
+                callback_time = 3000040050000ull;
+                hid_key_value(NULL, 0, NULL, &last);
+                dispatch_semaphore_signal(finished);
+            }
+        });
+        clock_s = 3000 - .01;
+        route(NSEventTypeKeyDown, 0, NO, 0, NO);
+        assert(!dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
+        clock_s = 3000.04 - .01;
+        route(NSEventTypeKeyUp, 0, NO, 0, NO);
+        [front.queue drain];
+        printf("%s release raced press held=%u out_of_order=%u\n", CORRECTED ? "corrected" : "original", held, failures);
+        end_case();
+        assert(held == !CORRECTED && failures == !CORRECTED);
+        dispatch_release(group);
+        dispatch_release(paused);
+        dispatch_release(attempting);
+        dispatch_release(finished);
+#endif
+        (void)macdrv_input_stats;
+        (void)refuse_input;
+        front.queue = nil;
+        [front release];
+    }
+}

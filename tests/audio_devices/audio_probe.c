@@ -6,8 +6,18 @@
  *   audio-probe.exe stubborn SECONDS  ignores default changes (only logs them) and reopens
  *                                     only on AUDCLNT_E_DEVICE_INVALIDATED
  *
+ *   audio-probe.exe follow SECONDS NAME     plays on the output with that name, not the default
+ *   audio-probe.exe tone SECONDS NAME [CHANNEL]  plays a quiet 440 Hz tone on the output with that
+ *                                     name: on CHANNEL only (from 0) at 0.02, or without CHANNEL
+ *                                     on every channel, channel N at 0.01 x (N + 1), so what
+ *                                     arrives where tells the channels apart. For outputs nobody
+ *                                     hears (the test's loopback devices): never the default
+ *                                     output, and nothing plays when no output has that name
+ *
  * Every half second it prints the device it plays to and how many frames that device took
- * since the last line (a device that is gone takes none). Silence only: nothing is heard.
+ * since the last line (a device that is gone takes none). "playing" carries the format Wine
+ * offered for the device (channels, speaker mask, rate), which is the format it plays in.
+ * follow and stubborn play silence only: nothing is heard.
  * Capture devices are only named, never opened, so no microphone permission is involved. */
 #define COBJMACROS
 #define INITGUID
@@ -16,15 +26,19 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <propsys.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
+DEFINE_GUID(PROBE_SUBTYPE_IEEE_FLOAT, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 DEFINE_PROPERTYKEY(PROBE_PKEY_Device_FriendlyName, 0xa45c254e, 0xdf1c, 0x4efd, 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0, 14);
 
 static CRITICAL_SECTION print_lock;
 static IMMDeviceEnumerator *enumerator;
 static volatile LONG default_changed;
-static BOOL follow;
+static BOOL follow, tone;
+static int tone_channel = -1;
+static WCHAR wanted_name[256];
 
 static void json_string(const WCHAR *text)
 {
@@ -161,6 +175,10 @@ struct player
     IAudioRenderClient *render;
     UINT32 frames;
     WCHAR id[128], name[256];
+    UINT channels, rate;
+    DWORD mask;
+    BOOL is_float;
+    double phase;
 };
 
 static void close_player(struct player *p)
@@ -179,7 +197,31 @@ static HRESULT open_player(struct player *p)
     HRESULT hr;
 
     close_player(p);
-    if (FAILED(hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &p->device)))
+    if (wanted_name[0])
+    {
+        IMMDeviceCollection *outputs;
+        UINT count = 0, i;
+
+        if (FAILED(hr = IMMDeviceEnumerator_EnumAudioEndpoints(enumerator, eRender, DEVICE_STATE_ACTIVE, &outputs)))
+            return hr;
+        IMMDeviceCollection_GetCount(outputs, &count);
+        for (i = 0; i < count && !p->device; i++)
+        {
+            IMMDevice *device;
+            WCHAR name[256];
+
+            if (FAILED(IMMDeviceCollection_Item(outputs, i, &device))) continue;
+            if (!lstrcmpW(device_name(device, name, ARRAYSIZE(name)), wanted_name)) p->device = device;
+            else IMMDevice_Release(device);
+        }
+        IMMDeviceCollection_Release(outputs);
+        if (!p->device)
+        {
+            log_text("open_failed", "no output with that name", E_FAIL);
+            return E_FAIL;
+        }
+    }
+    else if (FAILED(hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &p->device)))
         return hr;
     IMMDevice_GetId(p->device, &id);
     lstrcpynW(p->id, id ? id : L"", ARRAYSIZE(p->id));
@@ -197,13 +239,21 @@ static HRESULT open_player(struct player *p)
         close_player(p);
         return hr;
     }
+    p->channels = format->nChannels;
+    p->rate = format->nSamplesPerSec;
+    p->mask = format->wFormatTag == WAVE_FORMAT_EXTENSIBLE ? ((WAVEFORMATEXTENSIBLE *)format)->dwChannelMask : 0;
+    p->is_float = format->wBitsPerSample == 32 &&
+                  (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+                   (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+                    IsEqualGUID(&((WAVEFORMATEXTENSIBLE *)format)->SubFormat, &PROBE_SUBTYPE_IEEE_FLOAT)));
     CoTaskMemFree(format);
     EnterCriticalSection(&print_lock);
     printf("{\"t\":%llu,\"event\":\"playing\",\"id\":", GetTickCount64());
     json_string(p->id);
     printf(",\"name\":");
     json_string(p->name);
-    printf("}\n");
+    printf(",\"channels\":%u,\"mask\":%lu,\"rate\":%u,\"float\":%s}\n", p->channels, p->mask, p->rate,
+           p->is_float ? "true" : "false");
     fflush(stdout);
     LeaveCriticalSection(&print_lock);
     return S_OK;
@@ -220,6 +270,24 @@ static HRESULT feed(struct player *p, UINT32 *written)
     if (FAILED(hr = IAudioClient_GetCurrentPadding(p->audio, &padding))) return hr;
     if (padding >= p->frames) return S_OK;
     if (FAILED(hr = IAudioRenderClient_GetBuffer(p->render, p->frames - padding, &data))) return hr;
+    if (tone && p->is_float)
+    {
+        float *samples = (float *)data;
+        UINT32 i;
+        UINT c;
+
+        for (i = 0; i < p->frames - padding; i++)
+        {
+            float value = (float)sin(p->phase);
+            p->phase += 2 * 3.14159265358979323846 * 440 / p->rate;
+            for (c = 0; c < p->channels; c++)
+                samples[i * p->channels + c] = tone_channel < 0 ? value * 0.01f * (c + 1)
+                                               : (int)c == tone_channel ? value * 0.02f : 0;
+        }
+        if (FAILED(hr = IAudioRenderClient_ReleaseBuffer(p->render, p->frames - padding, 0))) return hr;
+        *written = p->frames - padding;
+        return S_OK;
+    }
     if (FAILED(hr = IAudioRenderClient_ReleaseBuffer(p->render, p->frames - padding, AUDCLNT_BUFFERFLAGS_SILENT))) return hr;
     *written = p->frames - padding;
     return S_OK;
@@ -234,12 +302,20 @@ int main(int argc, char **argv)
     WCHAR *id;
     HRESULT hr;
 
-    if (argc < 3 || (strcmp(argv[1], "follow") && strcmp(argv[1], "stubborn")))
+    if (argc < 3 || (strcmp(argv[1], "follow") && strcmp(argv[1], "stubborn") && strcmp(argv[1], "tone")))
     {
-        fprintf(stderr, "usage: audio-probe.exe follow|stubborn SECONDS\n");
+        fprintf(stderr, "usage: audio-probe.exe follow|stubborn|tone SECONDS [NAME [CHANNEL]]\n");
         return 2;
     }
-    follow = !strcmp(argv[1], "follow");
+    tone = !strcmp(argv[1], "tone");
+    follow = tone || !strcmp(argv[1], "follow");
+    if (argc > 3) MultiByteToWideChar(CP_UTF8, 0, argv[3], -1, wanted_name, ARRAYSIZE(wanted_name));
+    if (tone && !wanted_name[0])
+    {
+        fprintf(stderr, "tone needs the name of the output to play on\n");
+        return 2;
+    }
+    if (tone && argc > 4) tone_channel = atoi(argv[4]);
     InitializeCriticalSection(&print_lock);
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator,

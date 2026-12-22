@@ -1,11 +1,7 @@
-/* The headphone surround test, shared by scripts/surround_test.c (played through Wine) and
- * scripts/surround_render.py (written to files, rendered by the Wine patch's own model), so both
- * play exactly the same thing. Plain C, no Windows or Mac headers.
- *
- * One short knock (surround_preview.c, test_sound)
- * repeated at different spots around the listener, in five patterns with a short pause between
- * them. Each hit is panned to its direction between the two nearest 7.1 speakers with equal power,
- * as a game's audio engine pans a sound.
+/* The headphone surround test, from SteamDriver by @Seglats (Recall PR #89): one short knock
+ * (surround_preview.c, test_sound) repeated at different spots around the listener, in five
+ * patterns with a short pause between them. Each hit is panned to its direction between the two
+ * nearest 7.1 speakers with equal power, as a game's audio engine pans a sound. Plain C.
  *
  * 7.1 channel order (Windows, mask 0x63F): FL FR FC LFE BL BR SL SR. */
 #ifndef SURROUND_SIGNAL_H

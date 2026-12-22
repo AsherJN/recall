@@ -86,14 +86,22 @@ def prepare_source(work):
     check=subprocess.run(['git','apply','--check',str(stream_output)],cwd=source,capture_output=True)
     if check.returncode==0:run('git','apply',stream_output,cwd=source)
     else:run('git','apply','--reverse','--check',stream_output,cwd=source)
+    # Recall 2.0 Preview (REC-154): session numbers. winemetal's Mac side counts every frame handed to the
+    # display and how long it took to reach the screen, and keeps one small file for the run
+    # (DXMT_SESSION_REPORT), on every session, for the summaries in Save Logs.
+    session_numbers=ROOT/'patches/dxmt-session-numbers.patch'
+    if hashlib.sha256(session_numbers.read_bytes()).hexdigest()!='5d424b93621c0fbabfa12fcf3c21ea418d5b96da261215cc8b5a66a115b8f576':raise ValueError('Accepted session numbers patch changed')
+    check=subprocess.run(['git','apply','--check',str(session_numbers)],cwd=source,capture_output=True)
+    if check.returncode==0:run('git','apply',session_numbers,cwd=source)
+    else:run('git','apply','--reverse','--check',session_numbers,cwd=source)
     return source,{'patch':patch,'performance':performance,'portable':portable_patch,'metalfx':metalfx,'shader_pack':shader_pack,
-                   'gpu_errors':gpu_errors,'stream_output':stream_output}
+                   'gpu_errors':gpu_errors,'stream_output':stream_output,'session_numbers':session_numbers}
 
 
 def build(work,tools,jobs,signing=SIGNING):
     if not (signing/sign_pe.KEY).is_file():raise ValueError(f'No signing certificate in {signing} (scripts/sign_pe.py create-certificate)')
     source,patches=prepare_source(work);builddir=work/'dxmt-build';install=work/'dxmt-install'
-    patch,performance,portable_patch,metalfx,shader_pack,gpu_errors,stream_output=(patches[k] for k in ('patch','performance','portable','metalfx','shader_pack','gpu_errors','stream_output'))
+    patch,performance,portable_patch,metalfx,shader_pack,gpu_errors,stream_output,session_numbers=(patches[k] for k in ('patch','performance','portable','metalfx','shader_pack','gpu_errors','stream_output','session_numbers'))
     wrapper=source/'portable_metal.py'
     shutil.copy2(ROOT/'scripts/portable_metal.py',wrapper);wrapper.chmod(0o755)
     env=os.environ.copy();env.pop('DESTDIR',None)
@@ -120,6 +128,7 @@ def build(work,tools,jobs,signing=SIGNING):
         'shader_pack_patch_sha256':hashlib.sha256(shader_pack.read_bytes()).hexdigest(),
         'gpu_errors_patch_sha256':hashlib.sha256(gpu_errors.read_bytes()).hexdigest(),
         'stream_output_patch_sha256':hashlib.sha256(stream_output.read_bytes()).hexdigest(),
+        'session_numbers_patch_sha256':hashlib.sha256(session_numbers.read_bytes()).hexdigest(),
         'nvngx_certificate_sha256':hashlib.sha256((signing/sign_pe.LEAF).read_bytes()).hexdigest(),
         'portable_metal_patch_sha256':hashlib.sha256(portable_patch.read_bytes()).hexdigest(),
         'portable_metal_wrapper_sha256':hashlib.sha256(wrapper.read_bytes()).hexdigest(),

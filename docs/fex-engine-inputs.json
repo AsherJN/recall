@@ -1,0 +1,139 @@
+{
+ "schema": 1,
+ "engine": "fex",
+ "what": "Inputs of the FEX engine (Recall 2.0 Preview): Wine 12 for Apple silicon, FEX for the game's Intel code, DXMT for Direct3D 11 on Metal. scripts/build_fex_engine.py builds them; scripts/assemble_fex_runtime.py packs and signs the engine.",
+ "minimum_macos": "26.0 (the app requires 26.5)",
+ "native_architecture": "arm64",
+ "windows_architectures": [
+  "arm64ec",
+  "aarch64",
+  "i386"
+ ],
+ "sources": {
+  "wine": {
+   "archive": "wine-12.0-rc1.tar.xz",
+   "url": "https://dl.winehq.org/wine/source/12.0/wine-12.0-rc1.tar.xz",
+   "sha256": "1ed95bd2335f6c8d576132bdb7b8c98db389085cf56d718ca875a8c3b2381508",
+   "license": "LGPL-2.1-or-later",
+   "patches": [
+    {
+     "patch": "patches/wine12-mac-port.patch",
+     "sha256": "faf3e6fed2f4800322f933b2dcd8df3324685c0bdfd1c4f0980d05f244512430",
+     "author": "Alexander Theißen (athei)",
+     "license": "LGPL-2.1-or-later",
+     "from": "https://github.com/athei/wine, branch arm64-patched at commit 3fa2e261af532eb5633ef19cfbb24fbe7624f915: 67 commits on Wine 12.0-rc1",
+     "holds": "The Mac port of Wine 12 for Apple silicon with FEX, by its author; it carries pieces of CodeWeavers' CrossOver Wine (LGPL), among them msync"
+    },
+    {
+     "patch": "patches/wine12-recall.patch",
+     "sha256": "9ba72741527a998bb0b493b963d6751e0a3af25ef096ea8b80cd8205da2a0b47",
+     "applies_after": "patches/wine12-mac-port.patch",
+     "license": "LGPL-2.1-or-later",
+     "holds": "Recall's changes, and three pieces of CodeWeavers' CrossOver 26.3 Wine (LGPL), unchanged: the Xbox 360 controller driver, the Mac Edit menu and the Dock icon shape"
+    }
+   ]
+  },
+  "fex": {
+   "url": "https://github.com/FEX-Emu/FEX",
+   "commit": "76adaa0f69d5534cd4d6978983d3a165ae39242c",
+   "tag": "FEX-2612",
+   "license": "MIT",
+   "submodules": {
+    "External/fmt": "c07e2aa4b130b4fd359a1c6455a5201b17af01fa",
+    "External/range-v3": "ca1388fb9da8e69314dda222dc7b139ca84e092f",
+    "External/rpmalloc": "ed227446afce6ff505b312bae1e10a3daaeeea39",
+    "External/unordered_dense": "3234af2c03549bc85656bfd3a86993bf1cd8aef1",
+    "External/vixl": "6561d40650885ad24fbd0aa0cdb20ccb4808d444",
+    "External/xxhash": "e626a72bc2321cd320e953a0ccf1584cad60f363",
+    "External/zydis": "9bfadd6a55fc92dbd37fa3ba089bf8b36622df4f",
+    "Source/Common/cpp-optparse": "9f94388a339fcbb0bc95c17768eb786c85988f6e"
+   },
+   "patches": [
+    {
+     "patch": "patches/fex-mac-port.patch",
+     "sha256": "9e93ad967fc93b53f5a23396828c1321ed53083cd62dbdbb4eb2cfd0548a09cd",
+     "author": "Alexander Theißen (athei)",
+     "license": "MIT",
+     "from": "https://github.com/athei/FEX, branch macos-patched at commit 7cfbcc683c86a9f239e076437afb44e89a1e3903: 62 commits on FEX-2612. The unit-test data under unittests/ is left out; the build does not read it."
+    },
+    {
+     "patch": "patches/fex-recall.patch",
+     "sha256": "0b165f2307402341cf7f0332f25caaad312e5a4f776609365589f8762a959155",
+     "applies_after": "patches/fex-mac-port.patch",
+     "license": "MIT"
+    },
+    {
+     "patch": "patches/fex-buffer-recheck.patch",
+     "sha256": "c93521e6cbe9684854e18a5c2ec57e9ba7c4acce414a04dbf866677f82785cc0",
+     "applies_after": "patches/fex-recall.patch",
+     "license": "MIT"
+    },
+    {
+     "patch": "patches/fex-cache-full.patch",
+     "sha256": "88b9ee7eca2e6c4f04a43b96a0be1beffdecbe2e050110dbe9995ae82eca5d59",
+     "applies_after": "patches/fex-buffer-recheck.patch",
+     "license": "MIT"
+    }
+   ]
+  },
+  "dxmt": {
+   "url": "https://github.com/NerRobDog/dxmt",
+   "commit": "c5dc3a0dfe9108e667da43de871324bd298c9c02",
+   "license": "LGPL-2.1-or-later",
+   "directx_headers_commit": "9df86f2341616ef1888ae59919feaa6d4fad693d",
+   "nvapi_headers_commit": "d08488fcc82eef313b0464db37d2955709691e94",
+   "patches": "the same DXMT patches as the Rosetta engine, in the same order (docs/public-sources.json), then patches/dxmt-arm64ec-build.patch, patches/dxmt-shader-list-growth.patch, patches/dxmt-fullscreen-query.patch, patches/dxmt-encoder-hold.patch and patches/dxmt-staging-blocks.patch",
+   "arm64ec_build_patch_sha256": "6cecc6287d1f9c472cdfd61be04e93254f2442032cade3239e49d306e1cd9cbb",
+   "shader_list_growth_patch_sha256": "e9bb39eef1a292ff055ea04e096df74c00e9c168461e2c911e47b822626def36",
+   "fullscreen_query_patch_sha256": "c6bd2ae1cff2060ba6042ea073e0a9ea7cc70e07e4cdb9760c2bf64fcc48479e",
+   "encoder_hold_patch_sha256": "4d3756a925fb9203bfb1755337b9de73de30cf50040f617809e2bb4d6017325f",
+   "staging_blocks_patch_sha256": "58798c0a6b7440d21b72e2bc7ca5a6ec5422ae096912c082242b4a875b3fab9d"
+  },
+  "native_libraries": {
+   "gmp-6.3.0.tar.xz": {
+    "url": "https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz",
+    "sha256": "a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898"
+   },
+   "freetype-2.13.3.tar.xz": {
+    "url": "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz",
+    "sha256": "0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289"
+   },
+   "pkgconf-2.5.1.tar.xz": {
+    "url": "https://distfiles.dereferenced.org/pkgconf/pkgconf-2.5.1.tar.xz",
+    "sha256": "cd05c9589b9f86ecf044c10a2269822bc9eb001eced2582cfffd658b0a50c243"
+   },
+   "nettle-3.10.2.tar.gz": {
+    "url": "https://ftp.gnu.org/gnu/nettle/nettle-3.10.2.tar.gz",
+    "sha256": "fe9ff51cb1f2abb5e65a6b8c10a92da0ab5ab6eaf26e7fc2b675c45f1fb519b5"
+   },
+   "gnutls-3.8.13.tar.xz": {
+    "url": "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.13.tar.xz",
+    "sha256": "ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e"
+   },
+   "libinotify-20240724.tar.gz": {
+    "url": "https://github.com/libinotify-kqueue/libinotify-kqueue/releases/download/20240724/libinotify-20240724.tar.gz",
+    "sha256": "5cc3fb7af407b17b7daa871cc98bb882716c4b5c296fadfb66bfe86c37cc599c"
+   },
+   "SDL2-2.32.10.tar.gz": {
+    "url": "https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz",
+    "sha256": "5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165"
+   }
+  }
+ },
+ "toolchains": {
+  "apple": "Command Line Tools clang with the macOS 26.5 SDK, deployment target 26.0",
+  "llvm_mingw": {
+   "archive": "llvm-mingw-20261117-ucrt-macos-universal.tar.xz",
+   "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-macos-universal.tar.xz",
+   "sha256": "98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa"
+  },
+  "llvm15": {
+   "archive": "clang+llvm-15.0.7-arm64-apple-darwin22.0.tar.xz",
+   "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/clang+llvm-15.0.7-arm64-apple-darwin22.0.tar.xz",
+   "sha256": "867c6afd41158c132ef05a8f1ddaecf476a26b91c85def8e124414f9a9ba188d",
+   "use": "DXMT's shader converter links its libraries"
+  },
+  "other": "cmake 4.5.1, ninja 1.13.2, meson 1.10.0, bison 3.8.2"
+ },
+ "signing": "Wine's loader carries com.apple.developer.cross-architecture-support, which Apple grants to a developer team with a provisioning profile, and the hardened runtime's JIT entitlements. Every Mach-O file is signed with a Developer ID; DXMT's DLSS stand-in (nvngx.dll) is signed with Recall's own certificate (scripts/sign_pe.py)."
+}

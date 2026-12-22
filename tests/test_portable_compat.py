@@ -6,8 +6,12 @@ it (escaped key names, long binary values wrapped across lines). No Wine or game
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import select
+import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -26,6 +30,7 @@ ASSURED_ROOT_KEY = r'Software\Microsoft\SystemCertificates\Root\Certificates\056
 DIRECT = bytes.fromhex('460000000100000001000000' + '00' * 24)
 GAME_KEYBOARD = r'Software\Wine\AppDefaults\Overwatch.exe\Mac Driver'
 BATTLENET_DEFAULTS = r'Software\Wine\AppDefaults\Battle.net.exe'
+GAME_BROWSER_LIBRARIES = r'Software\Wine\AppDefaults\BlizzardBrowser.exe\DllOverrides'
 WINE_BROWSER = r'Software\Wine\WineBrowser'
 # What winebrowser.exe runs, the link added, for web (Browsers) and email (Mailers) links.
 BROWSER_COMMAND = '/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/open'
@@ -147,6 +152,15 @@ class AdvancedSettings(unittest.TestCase):
     def calls(self):
         log = self.root/'reg-calls.json'
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def client_started(self, launches):
+        """A launch returns as soon as it has started Battle.net, and the stand-in notes its own start a
+        moment later: a test that ends on a launch waits for that note, so nothing is still writing
+        into the data folder when the folder is removed."""
+        for _ in range(100):
+            if sum(1 for call in self.calls() if call[0].endswith('Battle.net.exe')) >= launches:
+                return
+            time.sleep(0.05)
 
     def value(self, key, name):
         """A binary value as Wine's registry file holds it, continuation lines joined."""
@@ -280,6 +294,68 @@ class AdvancedSettings(unittest.TestCase):
         events = {e['stage']: e for e in self.call('launch')}
         self.assertIs(events['battlenet_memory']['changed'], False)
         self.assertEqual([c for c in self.calls() if 'LargeAddressAware' in c], before)
+        self.client_started(2)
+
+    # REC-136 (GitHub #83): Overwatch's own browser finds no "Now Playing" controls, so a page that
+    # plays sound never asks Wine for the picture stream it doesn't have.
+    GAME_BROWSER_CALL = ['reg.exe', 'add', 'HKCU\\' + GAME_BROWSER_LIBRARIES, '/v', 'windows.media.mediacontrol', '/t', 'REG_SZ', '/d', '', '/f']
+
+    def test_game_browser_has_no_now_playing_and_nothing_else_loses_it(self):
+        self.fixture()
+        before = len(self.calls())
+        self.assertEqual(self.call('game-browser', '--apply', '0')[-1], {'stage': 'game_browser', 'media_controls_off': True, 'changed': True})
+        self.assertEqual(len(self.calls()), before)
+        self.assertEqual(self.call('game-browser')[-1], {'stage': 'game_browser', 'media_controls_off': True, 'changed': True})
+        self.assertEqual(self.calls()[-1], self.GAME_BROWSER_CALL)
+        sections = self.sections()
+        key = '[' + GAME_BROWSER_LIBRARIES.replace('\\', '\\\\') + ']'
+        self.assertIn('"windows.media.mediacontrol"=""', sections[key])
+        # Named for BlizzardBrowser.exe alone: Battle.net, Overwatch and every other program keep them.
+        self.assertEqual([name for name, section in sections.items() if 'windows.media.mediacontrol' in section], [key])
+        # Set already: nothing to write.
+        before = len(self.calls())
+        self.assertEqual(self.call('game-browser')[-1], {'stage': 'game_browser', 'media_controls_off': True, 'changed': False})
+        self.assertIs(self.call('game-browser', '--apply', '0')[-1]['changed'], False)
+        self.assertEqual(len(self.calls()), before)
+
+    def test_game_browser_changed_elsewhere_is_set_again(self):
+        # Any other value (Wine's own library chosen) is set back to off, the section's others kept.
+        key = '[' + GAME_BROWSER_LIBRARIES.replace('\\', '\\\\') + ']'
+        self.fixture('WINE REGISTRY Version 2\n\n' + key + ' 1\n#time=1\n"windows.media.mediacontrol"="builtin"\n"d3d9"="builtin"\n')
+        self.assertIs(self.call('game-browser', '--apply', '0')[-1]['changed'], True)
+        self.call('game-browser')
+        section = self.sections()[key]
+        self.assertIn('"windows.media.mediacontrol"=""', section)
+        self.assertNotIn('"windows.media.mediacontrol"="builtin"', section)
+        self.assertIn('"d3d9"="builtin"', section)
+
+    def test_game_browser_failure_never_stops_the_worker(self):
+        self.fixture()
+        (self.root/'reg-fails').write_text('')
+        self.assertEqual(self.call('game-browser')[-1], {'stage': 'game_browser', 'media_controls_off': True, 'changed': False, 'failed': True})
+        self.assertNotIn('windows.media.mediacontrol', self.registry.read_text())
+
+    def test_launch_sets_the_game_browser_before_battlenet_starts(self):
+        self.launch_fixture()
+        self.addCleanup(subprocess.run, ['pkill', '-f', f'ow2-setup watch --root {self.root}'])
+        events = self.call('launch')
+        stages = [e['stage'] for e in events]
+        self.assertEqual(events[stages.index('game_browser')], {'stage': 'game_browser', 'media_controls_off': True, 'changed': True})
+        self.assertLess(stages.index('game_browser'), stages.index('battlenet_open'))
+        for _ in range(100):
+            if self.calls()[-1][0] != 'reg.exe':
+                break
+            time.sleep(0.05)
+        calls = self.calls()
+        client = next(i for i, call in enumerate(calls) if call[0].endswith('Battle.net.exe'))
+        self.assertLess(calls.index(self.GAME_BROWSER_CALL), client)
+        # The next launch finds it set and leaves it.
+        self.call('close-client')
+        before = calls.count(self.GAME_BROWSER_CALL)
+        events = {e['stage']: e for e in self.call('launch')}
+        self.assertIs(events['game_browser']['changed'], False)
+        self.assertEqual(self.calls().count(self.GAME_BROWSER_CALL), before)
+        self.client_started(2)
 
     # REC-84 (GitHub #69): links start the Mac's browser with an empty environment, so macOS gives
     # it the player's own HOME and USER (and keychain), not Recall's.
@@ -361,6 +437,7 @@ class AdvancedSettings(unittest.TestCase):
         events = {e['stage']: e for e in self.call('launch')}
         self.assertIs(events['browser_links']['changed'], False)
         self.assertEqual(self.browser_link_calls(), before)
+        self.client_started(2)
 
     def test_settings_written_by_windows_are_recognised(self):
         # Another key name case, a counter Windows advanced, the value wrapped: still direct.
@@ -555,17 +632,17 @@ class AdvancedSettings(unittest.TestCase):
         self.assertEqual(self.calls()[-1], [str(installer), '--lang=enUS'])
 
     # REC-68: finish-installer closes the Battle.net Blizzard's installer opens.
-    def session_process(self, windows_name):
+    def session_process(self, windows_name, *, gate=None):
         """A stand-in Wine process as the worker finds one: Windows name, engine program, prefix file mapped."""
         program = self.root/'runtimes/v1/bin/session-process'
         if not program.exists():
             source = self.base/'session-process.c'
             source.write_text('#include <fcntl.h>\n#include <sys/mman.h>\n#include <unistd.h>\n'
-                              'int main(int c,char**v){int f=open(v[1],O_RDONLY);'
+                              'int main(int c,char**v){if(c>2)while(access(v[2],F_OK))usleep(10000);int f=open(v[1],O_RDONLY);'
                               'if(f<0||mmap(0,4096,PROT_READ,MAP_PRIVATE,f,0)==MAP_FAILED)return 1;sleep(60);return 0;}\n')
             subprocess.run(['clang', '-o', program, source], check=True)
         mapped = self.root/'environment/drive_c/Program Files (x86)/Battle.net/Battle.net.exe'
-        process = subprocess.Popen([windows_name, mapped], executable=program)
+        process = subprocess.Popen([windows_name, mapped] + ([gate] if gate else []), executable=program)
         self.addCleanup(process.kill)
         threading.Thread(target=process.wait, daemon=True).start()  # reaped as soon as it ends
         time.sleep(0.3)
@@ -586,6 +663,119 @@ class AdvancedSettings(unittest.TestCase):
     def finished(self, worker):
         stdout, _ = worker.communicate(timeout=20)
         return worker.returncode, [json.loads(line) for line in stdout.splitlines()]
+
+    def monitor(self, *, after=0, seconds=30):
+        """The pid of the session's monitor, once one other than AFTER holds the job."""
+        named = self.root/'cache/monitor.pid'
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                pid = int(named.read_text())
+                if pid != after:
+                    return pid
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        return None
+
+    def run_record(self, wanted, seconds=20):
+        """The newest run's record, once WANTED says it is the one waited for."""
+        deadline = time.monotonic() + seconds
+        record = None
+        while time.monotonic() < deadline:
+            files = sorted((self.root/'runs').glob('2*.json'))
+            record = json.loads(files[-1].read_text()) if files else None
+            if record and wanted(record):
+                return record
+            time.sleep(0.05)
+        return record
+
+    def session_record(self, session):
+        return json.loads((self.root/'logs/sessions'/session/'session.json').read_text())
+
+    def test_opening_battlenet_again_hands_the_next_game_to_the_new_sessions_monitor(self):
+        # A session's monitor waits until two minutes after Battle.net closes. Battle.net opened again
+        # within them (after an engine switch, REC-176) starts another session, and the game played in
+        # it must be recorded there: the old monitor took it, and the run had no numbers and no ending.
+        self.launch_fixture()
+        self.addCleanup(subprocess.run, ['pkill', '-f', f'ow2-setup watch --root {self.root}'])
+        opened = lambda events: next(e['session'] for e in events if e['stage'] == 'battlenet_open')
+        first = opened(self.call('launch'))
+        last = self.monitor()
+        self.assertIsNotNone(last)
+        second = opened(self.call('launch'))
+        self.assertNotEqual(first, second)
+        current = self.monitor(after=last)
+        self.assertIsNotNone(current, 'the last session\'s monitor is still the one waiting')
+        self.assertIn('ended', self.session_record(first))
+        # Play from the Battle.net that is open now is the same session: its monitor stays.
+        client = self.session_process(r'C:\Program Files (x86)\Battle.net\Battle.net.exe')
+        self.assertIn('session_existing', [e['stage'] for e in self.call('launch')])
+        self.assertIsNone(client.poll())
+        self.assertEqual(self.monitor(), current)
+        self.session_process(r'C:\Overwatch\_retail_\Overwatch.exe')
+        self.assertEqual(self.run_record(lambda record: True)['session'], second)
+        self.assertEqual(len(self.session_record(second)['games']), 1)
+        self.assertNotIn('games', self.session_record(first))
+        self.assertEqual(self.monitor(), current)
+
+    def test_a_monitor_ended_as_the_game_closes_still_records_the_end(self):
+        # Overwatch quits, and Battle.net is opened again before the monitor's next look (every two seconds).
+        self.launch_fixture()
+        self.addCleanup(subprocess.run, ['pkill', '-f', f'ow2-setup watch --root {self.root}'])
+        session = next(e['session'] for e in self.call('launch') if e['stage'] == 'battlenet_open')
+        monitor = self.monitor()
+        self.assertIsNotNone(monitor)
+        game = self.session_process(r'C:\Overwatch\_retail_\Overwatch.exe')
+        self.assertEqual(self.run_record(lambda record: True)['ending'], 'running')
+        game.kill()
+        game.wait(timeout=5)
+        os.kill(monitor, signal.SIGTERM)
+        record = self.run_record(lambda record: record['ending'] != 'running')
+        self.assertNotEqual(record['ending'], 'running')
+        self.assertIn('ended', record)
+        for _ in range(100):
+            if 'ended' in self.session_record(session):
+                break
+            time.sleep(0.05)
+        kept = self.session_record(session)
+        self.assertIn('ended', kept['games'][0])
+        self.assertEqual(kept['ended'], kept['games'][0]['ended'])
+
+    def test_a_look_that_fails_does_not_end_the_monitor(self):
+        # ps or lsof can fail or time out on a busy Mac. One failed look used to end the monitor for good: the
+        # run was never recorded and nothing was prepared after the match. Here every look fails for a while,
+        # because the monitor can't write its list.
+        self.launch_fixture()
+        self.addCleanup(subprocess.run, ['pkill', '-f', f'ow2-setup watch --root {self.root}'])
+        session = next(e['session'] for e in self.call('launch') if e['stage'] == 'battlenet_open')
+        monitor = self.monitor()
+        self.assertIsNotNone(monitor)
+        logs = self.root/'logs'
+        # Where it writes the list (session-query-<pid>.log) stands a folder it can't remove.
+        blocked = logs/f'session-query-{monitor}.log'
+        held = blocked/'held'
+        while True:
+            try:
+                blocked.mkdir()
+                break
+            except FileExistsError:  # a look is being made just now
+                time.sleep(0.02)
+        held.mkdir()
+        (held/'file').write_text('')
+        held.chmod(0o500)
+        self.addCleanup(lambda: held.exists() and held.chmod(0o700))
+        failures = lambda: sum(p.read_text().count('monitor_look_failed') for p in logs.glob('client-monitor-*.log'))
+        deadline = time.monotonic() + 20
+        while failures() < 2 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        seen = failures()
+        held.chmod(0o700)
+        shutil.rmtree(blocked, ignore_errors=True)  # the monitor's own clean-up may get there first
+        self.assertGreaterEqual(seen, 2)
+        self.session_process(r'C:\Overwatch\_retail_\Overwatch.exe')
+        self.assertEqual((self.run_record(lambda record: True) or {}).get('session'), session)
+        self.assertEqual(self.monitor(), monitor)
 
     def test_installer_watch_leaves_setup_free_while_it_waits(self):
         self.fixture()
@@ -613,6 +803,149 @@ class AdvancedSettings(unittest.TestCase):
         self.session_process(r'C:\Program Files (x86)\Overwatch\_retail_\Overwatch.exe')
         self.assertEqual(self.call('finish-installer', '--timeout', '30'), [{'stage': 'installer_wait_ended', 'game': True}])
         self.assertIsNone(client.poll())
+
+    def test_installer_watch_recognizes_installation_in_non_ascii_folder(self):
+        self.root = self.root.parent/'Café 한글 游戏'/'Overwatch2Mac'
+        self.root.parent.mkdir()
+        self.launch_fixture()
+        client = self.session_process('C:/Program Files (x86)/Battle.net/Battle.net.exe')
+        self.assertEqual([p['pid'] for p in self.call('session')[-1]['processes']], [client.pid])
+        self.assertEqual(self.call('finish-installer', '--timeout', '5')[-1]['stage'], 'installer_client_closed')
+        self.assertEqual(client.wait(timeout=5), -15)
+
+    def test_installer_watch_checks_again_if_wine_has_not_mapped_the_prefix_yet(self):
+        self.launch_fixture()
+        gate = self.base/'map-now'
+        client = self.session_process('C:/Program Files (x86)/Battle.net/Battle.net.exe', gate=gate)
+        worker = self.installer_watch('--timeout', '6')
+        time.sleep(1.2)  # multiple polls with just the engine, no prefix
+        self.assertIsNone(client.poll())
+        self.assertEqual(self.call('session')[-1]['processes'], [])
+        gate.touch()
+        self.assertEqual(self.finished(worker), (0, [{'stage': 'installer_client_closed', 'processes': 1}]))
+        self.assertEqual(client.wait(timeout=5), -15)
+
+    def first_launch_fixture(self):
+        self.launch_fixture()
+        (self.root/'state.json').write_text(json.dumps({**self.state(), 'stage': 'installing_battlenet'}))
+        self.addCleanup(subprocess.run, ['pkill', '-f', f'ow2-setup watch --root {self.root}'])
+
+    def test_first_launch_replaces_an_installer_client_that_arrives_after_continue(self):
+        self.first_launch_fixture()
+        self.assertEqual(self.call('session')[-1]['processes'], [])  # Continue checked before the client started
+        client = self.session_process('C:/Program Files (x86)/Battle.net/Battle.net.exe')
+        events = self.call('launch')
+        self.assertIn('battlenet_open', [e['stage'] for e in events])
+        self.assertEqual(client.wait(timeout=5), -15)
+        self.client_started(1)
+        self.assertIn('--use-angle=swiftshader', self.calls()[-1])
+        self.assertEqual(self.state()['stage'], 'battlenet_started')
+        # Opening again must leave the replacement alone.
+        replacement = self.session_process(r'C:\Program Files (x86)\Battle.net\Battle.net.exe')
+        self.assertIn('session_existing', [e['stage'] for e in self.call('launch')])
+        self.assertIsNone(replacement.poll())
+
+    def test_first_launch_checks_again_if_the_installer_client_arrives_during_graphics_setup(self):
+        self.first_launch_fixture()
+        helper = self.binary.parent/'ow2-pipeline'
+        helper.write_text('#!/bin/bash\ntouch "$1/warming"\n'
+                          'for i in {1..200}; do [ -e "$1/ready" ] && exit 0; sleep .05; done\nexit 1\n')
+        helper.chmod(0o755)
+        self.addCleanup(helper.unlink)
+        worker = subprocess.Popen([self.binary, 'launch', '--root', self.root],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(worker.kill)
+        for _ in range(200):
+            if (self.root/'warming').exists() or worker.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertTrue((self.root/'warming').exists())
+        client = self.session_process('C:/Program Files (x86)/Battle.net/Battle.net.exe')
+        (self.root/'ready').touch()
+        code, events = self.finished(worker)
+        self.assertEqual(code, 0, events)
+        self.assertIn('battlenet_open', [e['stage'] for e in events])
+        self.assertEqual(client.wait(timeout=5), -15)
+        self.client_started(1)
+
+    def waiting_launch(self):
+        # First launch normally resets the Wine server for the current display.
+        server = self.root/'runtimes/v1/bin/wineserver'
+        server.write_text('#!/bin/sh\nif [ "$1" = -k ]; then touch "$WINEPREFIX/stopped"; fi\n')
+        worker = subprocess.Popen([self.binary, 'launch', '--root', self.root],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(worker.kill)
+        self.assertTrue(select.select([worker.stdout], [], [], 10)[0], 'No installer wait event')
+        self.assertEqual(json.loads(worker.stdout.readline())['stage'], 'waiting_for_setup')
+        return worker
+
+    def test_early_continue_does_not_end_wine_while_blizzard_is_updating(self):
+        self.first_launch_fixture()
+        installer = self.session_process(r'C:\ProgramData\Battle.net\Setup\bna_2\Battle.net-Setup.exe')
+        self.assertEqual(self.call('session')[-1]['processes'], [])
+        worker = self.waiting_launch()
+        client = self.session_process('C:/Program Files (x86)/Battle.net/Battle.net.exe')
+        time.sleep(0.8)  # both processes exist for at least one more scan
+        self.assertIsNone(worker.poll())
+        self.assertFalse((self.root/'environment/stopped').exists())
+        self.assertIsNone(installer.poll())
+        self.assertIsNone(client.poll())
+        installer.terminate()
+        installer.wait(timeout=5)
+        code, events = self.finished(worker)
+        self.assertEqual(code, 0, events)
+        self.assertEqual(client.wait(timeout=5), -15)
+        self.assertIn('battlenet_open', [e['stage'] for e in events])
+        self.assertTrue((self.root/'environment/stopped').exists())
+        self.client_started(1)
+
+    def test_cancelling_early_continue_leaves_installer_running_and_setup_retryable(self):
+        self.first_launch_fixture()
+        installer = self.session_process('C:/ProgramData/Battle.net/Setup/bna_2/Battle.net-Setup-CN.exe')
+        worker = self.waiting_launch()
+        worker.terminate()
+        self.assertEqual(self.finished(worker), (1, [{'stage': 'error', 'code': 'cancelled'}]))
+        self.assertIsNone(installer.poll())
+        self.assertFalse((self.root/'environment/stopped').exists())
+        self.assertFalse(list((self.root/'logs').glob('session-query-*.log')))
+        self.assertEqual(self.state()['stage'], 'installing_battlenet')
+        installer.terminate()
+        installer.wait(timeout=5)
+        self.assertIn('battlenet_open', [e['stage'] for e in self.call('launch')])
+        self.client_started(1)
+
+    def test_stale_installer_stage_does_not_replace_a_previously_launched_client(self):
+        self.first_launch_fixture()
+        (self.root/'state.json').write_text(json.dumps({**self.state(), 'log_session': '20261215T090000Z'}))
+        client = self.session_process('C:/Program Files (x86)/Battle.net/Battle.net.exe')
+        self.assertIn('session_existing', [e['stage'] for e in self.call('launch')])
+        self.assertIsNone(client.poll())
+
+    def test_stale_installer_stage_does_not_replace_a_client_with_a_game_installed(self):
+        self.first_launch_fixture()
+        game = self.root/'environment/drive_c/Program Files (x86)/Overwatch/_retail_/Overwatch.exe'
+        game.parent.mkdir(parents=True)
+        game.touch()
+        client = self.session_process(r'C:\Program Files (x86)\Battle.net\Battle.net.exe')
+        self.assertIn('session_existing', [e['stage'] for e in self.call('launch')])
+        self.assertIsNone(client.poll())
+
+    def test_first_launch_leaves_a_running_game_and_its_client_alone(self):
+        self.first_launch_fixture()
+        client = self.session_process('C:/Program Files (x86)/Battle.net/Battle.net.exe')
+        game = self.session_process(r'C:\Overwatch\_retail_\Overwatch.exe')
+        events = self.call('launch')
+        self.assertEqual([e['kind'] for e in events if e['stage'] == 'session_existing'], ['game'])
+        self.assertIsNone(client.poll())
+        self.assertIsNone(game.poll())
+
+    def test_interrupted_setup_can_recover_even_if_the_app_marked_it_onboarded(self):
+        self.first_launch_fixture()
+        self.call('onboarded')
+        client = self.session_process(r'C:\Program Files (x86)\Battle.net\Battle.net.exe')
+        self.assertIn('battlenet_open', [e['stage'] for e in self.call('launch')])
+        self.assertEqual(client.wait(timeout=5), -15)
+        self.client_started(1)
 
     def test_a_launch_or_another_watch_stops_the_installer_watch(self):
         self.launch_fixture()

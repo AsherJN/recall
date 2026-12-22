@@ -2,7 +2,8 @@
  * the inherited environment or personal preference sections. */
 static NSDictionary *parityReport(NSString *engine, NSDictionary *env) {
     NSMutableDictionary *files=[NSMutableDictionary dictionary];
-    for(NSString *name in @[@"bin/wine",@"bin/wineserver",@"lib/wine/x86_64-windows/d3d11.dll",@"lib/wine/x86_64-windows/dxgi.dll",@"lib/wine/x86_64-windows/winemetal.dll",@"lib/wine/x86_64-unix/winemetal.so",@"lib/wine/x86_64-unix/winemac.so",@"lib/wine/x86_64-unix/ntdll.so",@"lib/wine/x86_64-unix/win32u.so"])
+    NSString *windows=engineWindows(engine),*native=engineUnix(engine);
+    for(NSString *name in @[@"bin/wine",@"bin/wineserver",join(windows,@"d3d11.dll"),join(windows,@"dxgi.dll"),join(windows,@"winemetal.dll"),join(native,@"winemetal.so"),join(native,@"winemac.so"),join(native,@"ntdll.so"),join(native,@"win32u.so")])
         files[name]=hashFile(join(engine,name));
     NSMutableDictionary *preferences=[NSMutableDictionary dictionary];
     NSString *path=settingsPath();

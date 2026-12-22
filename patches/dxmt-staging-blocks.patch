@@ -1,0 +1,41 @@
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -261,7 +261,7 @@
+     return encoder_seq++;
+   }
+ 
+-  RingBumpState<StagingBufferBlockAllocator> staging_allocator;
++  RingBumpState<StagingBufferBlockAllocator, kStagingUploadBlockSize> staging_allocator;
+   RingBumpState<GpuPrivateBufferBlockAllocator> copy_temp_allocator;
+   RingBumpState<StagingBufferBlockAllocator, kCommandChunkGPUHeapSize> argbuf_allocator;
+   RingBumpState<HostBufferBlockAllocator, kCommandChunkCPUHeapSize, dxmt::null_mutex> cpu_command_allocator;
+--- a/src/dxmt/dxmt_resource_initializer.hpp
++++ b/src/dxmt/dxmt_resource_initializer.hpp
+@@ -26,7 +26,8 @@
+ namespace dxmt {
+ 
+ constexpr size_t kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB
+-constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB
++// 4 MB, was 32 MB: see kStagingUploadBlockSize (dxmt_ring_bump_allocator.hpp).
++constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x400000; // 4MB
+ constexpr size_t kResourceInitializerGpuUploadHeapAlignment = 256;
+ constexpr size_t kResourceInitializerChunks = 2;
+ 
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -12,6 +12,15 @@
+ 
+ constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
+ constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
++// The blocks that a game's uploads are copied into (UpdateSubresource and initial data). A ring
++// hands a block out again once the GPU is done with it, but only while it is younger than
++// kStagingBlockLifetime commits (about 0.6 s). Overwatch stages about 40 MB a second in play:
++// a 32 MB block took longer to fill than that, so each one was used once and freed, and every
++// byte the game uploaded landed on a page that had never been touched (about 10,000 page
++// faults a second on the thread that issues its draw calls, in a process whose pages are 4 KB).
++// Small blocks come round again while they are still warm. A larger upload gets a block of
++// its own size, as an upload over 32 MB always did.
++constexpr size_t kStagingUploadBlockSize = 0x200000; // 2MB
+ constexpr size_t kStagingBlockLifetime = 300;
+ 
+ template <typename Allocator, size_t BlockSize = kStagingBlockSize, class mutex = dxmt::mutex> class RingBumpState {

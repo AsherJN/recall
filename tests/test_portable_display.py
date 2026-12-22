@@ -323,19 +323,23 @@ class DisplaySetup(setup.NativeSetup):
         client.parent.mkdir(parents=True);client.write_text('fixture')
         calls=self.base/'wineserver-calls'
         server=engine/'bin/wineserver';server.write_text(f'#!/bin/sh\necho "$1" >> "{calls}"\nexit 0\n')
+        # Registry setup runs before the display signature is saved. Without a Wine
+        # stand-in the launch fails there, masquerading as a missing display list.
+        wine=engine/'bin/wine';wine.write_text('#!/bin/sh\nexit 0\n');wine.chmod(0o755)
+        self.addCleanup(subprocess.run,['pkill','-f',f'ow2-setup watch --root {self.root}'])
         def ended():
             text=calls.read_text() if calls.exists() else ''
             calls.unlink(missing_ok=True)
             return '-k' in text.split()
-        self.call('launch',success=False)  # the fixture runtime cannot start Wine
+        self.call('launch')
         displays=self.call('status')[-1]['state'].get('session_displays')
         if not displays:self.skipTest('this environment has no display list')
         self.assertTrue(ended())  # a session of unknown displays
-        self.call('launch',success=False)
+        self.call('launch')
         self.assertFalse(ended())  # the same displays: a running session is kept
         state=self.root/'state.json';saved=setup.json.loads(state.read_text())
         saved['session_displays']='1 main 0,0 2560x1440 2560x1440 m0';state.write_text(setup.json.dumps(saved))
-        self.call('launch',success=False)
+        self.call('launch')
         self.assertTrue(ended())
         self.assertEqual(self.call('status')[-1]['state']['session_displays'],displays)
     def test_launch_ends_a_session_before_changing_retina_mode(self):
@@ -419,14 +423,154 @@ class DisplaySetup(setup.NativeSetup):
         lowered=launched('--mouse','high-precision','--mouse-rate','500')
         self.assertEqual((lowered['WINEMAC_RAW_SOURCE'],lowered[rate]),('hid','2000'))
         self.assertNotIn(rate,launched('--mouse','classic','--mouse-rate','500'))
-        # Faster key response (Settings › General › Mouse, experimental, PR #73): only --faster-keys 1 has
-        # the window driver turn AppKit's display-synchronized event loop off.
-        cycle='WINEMAC_APPKIT_UPDATE_CYCLE'
+        # Faster key response (Settings › Controls, experimental, PR #73): only --faster-keys 1 has
+        # the window driver turn AppKit's display-synchronized event loop off, and read the keys from
+        # the keyboard itself (PR #89). High-precision alone reads only the mouse.
+        cycle,keys='WINEMAC_APPKIT_UPDATE_CYCLE','WINEMAC_KEY_SOURCE'
         self.assertNotIn(cycle,hud)
         self.assertNotIn(cycle,launched('--faster-keys','0'))
         self.assertNotIn(cycle,launched('--faster-keys','yes'))
+        self.assertEqual((hud[keys],precise[keys],launched('--faster-keys','yes')[keys]),('appkit','appkit','appkit'))
         faster=launched('--faster-keys','1','--mouse','high-precision')
-        self.assertEqual((faster[cycle],faster['WINEMAC_RAW_SOURCE'],faster['WINEMAC_MOUSELOOK']),('0','hid','Overwatch.exe'))
+        self.assertEqual((faster[cycle],faster[keys],faster['WINEMAC_RAW_SOURCE'],faster['WINEMAC_MOUSELOOK']),('0','hid','hid','Overwatch.exe'))
+        self.assertEqual(launched('--faster-keys','1')[keys],'hid')
+        # --key-source (QA builds) names the keyboard's route and changes nothing else: AppKit's
+        # keys with its display-synchronized loop still off is what a Mac without Input Monitoring
+        # gets. Anything but appkit or hid is ignored.
+        appkit=launched('--faster-keys','1','--key-source','appkit','--mouse','standard')
+        self.assertEqual((appkit[keys],appkit[cycle],'WINEMAC_RAW_SOURCE' in appkit),('appkit','0',False))
+        self.assertEqual(launched('--faster-keys','1','--key-source','keyboard')[keys],'hid')
+        direct=launched('--key-source','hid')
+        self.assertEqual((direct[keys],cycle in direct),('hid',False))
+        # Speaker setup (Settings › Sound, REC-138): automatic sets nothing; stereo and surround tell
+        # Wine's sound driver; headphone surround turns on its 7.1-for-headphones mix (PR #89) with the
+        # list of outputs the player marked and the filters file the app passes.
+        sound=['WINE_SPEAKER_SETUP','WINE_HEADPHONE_SURROUND','WINE_HEADPHONE_OUTPUTS','WINE_HEADPHONE_SURROUND_FILTERS']
+        for chosen in [(),('--speaker-setup','automatic'),('--speaker-setup','7.1'),('--surround','1')]:
+            self.assertFalse([key for key in launched(*chosen) if key in sound],chosen)
+        for chosen in ['stereo','surround']:
+            env=launched('--speaker-setup',chosen,'--surround-filters','/tmp/filters.txt')
+            self.assertEqual({key:env[key] for key in sound if key in env},{'WINE_SPEAKER_SETUP':chosen})
+        headphones=launched('--speaker-setup','headphone-surround','--surround-filters','/tmp/filters.txt')
+        self.assertEqual(sorted(key for key in sound if key in headphones),sorted(sound[1:]))
+        self.assertEqual((headphones[sound[1]],os.path.realpath(headphones[sound[2]]),headphones[sound[3]]),
+            ('1',os.path.realpath(self.root/'headphone-outputs.tsv'),'/tmp/filters.txt'))
+        self.assertNotIn('WINE_HEADPHONE_SURROUND_FILTERS',launched('--speaker-setup','headphone-surround'))
+        # Key combos (Settings › Controls, PR #89): the listed macOS shortcuts go to the game, and the
+        # driver records what it switched off in the data folder. Nothing listed, nothing set; a list
+        # with anything but the characters the app writes is refused whole.
+        combos=['WINEMAC_GAME_SHORTCUTS','WINEMAC_GAME_SHORTCUTS_RECORD']
+        self.assertFalse([key for key in hud if key in combos])
+        self.assertFalse([key for key in launched('--shortcuts','ctrl+space;rm -rf') if key in combos])
+        taken=launched('--shortcuts','ctrl+space,ctrl+up')
+        self.assertEqual((taken[combos[0]],os.path.realpath(taken[combos[1]])),('ctrl+space,ctrl+up',os.path.realpath(self.root/'shortcuts-taken')))
+        self.assertTrue((self.root/'shortcuts-taken').is_dir())
+        # A record whose process is still running is left for its own driver to hand back.
+        mine=self.root/'shortcuts-taken'/str(os.getpid())
+        mine.write_text('499\n')
+        self.assertEqual(self.call('restore-shortcuts')[-1]['stage'],'shortcuts_checked')
+        self.assertTrue(mine.exists())
+        mine.unlink()
+    def controller_fixture(self,probe_lines,then='exec sleep 30'):
+        """An installed engine whose Wine stands in for the real one: wineboot makes the prefix's
+        registry, the probe prints PROBE_LINES, and every wineserver call is recorded."""
+        self.install()
+        engine=self.root/'runtimes/v1'
+        calls=self.base/'wine-calls'
+        (engine/'bin/wineserver').write_text(f'#!/bin/sh\necho "wineserver $WINEPREFIX $*" >> "{calls}"\nexit 0\n')
+        printed=''.join(f"printf '%s\\r\\n' '{line}'\n" for line in probe_lines)
+        (engine/'bin/wine').write_text('#!/bin/sh\n'+f'echo "wine $WINEPREFIX $HOME $WINEDLLOVERRIDES $*" >> "{calls}"\n'
+            'case "$1" in\nwineboot.exe) : > "$WINEPREFIX/system.reg";;\n*controller_check.exe)\n'
+            f'echo "prefix $(ls "$WINEPREFIX/drive_c/windows/system32" 2>/dev/null | tr "\\n" " ")$(readlink "$WINEPREFIX/dosdevices/c:") $(readlink "$WINEPREFIX/dosdevices/z:") $(cat "$WINEPREFIX/system.reg")" >> "{calls}"\n'
+            +printed+then+'\n;;\nesac\n')
+        for name in ('wine','wineserver'):(engine/'bin'/name).chmod(0o755)
+        probe=self.base/'Recall.app/Contents/Resources/controller_check.exe'
+        probe.parent.mkdir(parents=True,exist_ok=True);probe.write_text('fixture')
+        return probe,calls
+    def controller_check(self,probe,until):
+        """Runs the check until an event named UNTIL arrives, closes it as the app does, and returns
+        every event."""
+        worker=subprocess.Popen([str(self.binary),'controller-check','--root',str(self.root),'--probe',str(probe)],
+                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        self.addCleanup(worker.kill);self.addCleanup(worker.stdout.close)
+        events=[]
+        for line in worker.stdout:
+            events.append(json.loads(line))
+            if events[-1]['stage']==until:break
+        worker.stdin.close()
+        events+=[json.loads(line) for line in worker.stdout]
+        self.assertEqual(worker.wait(timeout=20),0,events)
+        return events
+    def test_controller_check_reports_what_the_probe_sees_until_it_is_closed(self):
+        # Settings › Controls › Controller check (portable_controller.h; PR #89): the probe runs with
+        # the engine's Wine in a prefix of its own, and its lines reach the app as events.
+        # From REC-140 a state line also carries the sticks; a line with some of them, or with words
+        # for numbers, is passed over.
+        probe,calls=self.controller_fixture(['waiting','slot 0','state 0000 0 0','state 1000 0 255','state 0040 0 0 -12000 32767 0 -32768',
+                                             'state 0000 0 0 1 2 3','state 0000 0 0 a b c d','rate 250','lost','waiting',
+                                             'state zz 0 0','slot 9','anything else'])
+        prefix=self.root/'controller-check/prefix'
+        events=self.controller_check(probe,'controller_waiting')
+        self.assertEqual([e['stage'] for e in events],['controller_check_preparing','controller_check_started','controller_waiting',
+            'controller_connected','controller_input','controller_input','controller_input','controller_rate','controller_lost','controller_waiting',
+            'controller_check_ended'])
+        self.assertEqual(events[3]['slot'],0)
+        self.assertEqual(events[5],{'stage':'controller_input','buttons':0x1000,'left_trigger':0,'right_trigger':255})
+        self.assertEqual(events[6],{'stage':'controller_input','buttons':0x40,'left_trigger':0,'right_trigger':0,
+                                    'left_x':-12000,'left_y':32767,'right_x':0,'right_y':-32768})
+        self.assertEqual(events[7]['updates'],250)
+        root=str(self.root).replace('/private/var/','/var/');prefix=f'{root}/controller-check/prefix'  # as the worker names its folder
+        ran=lambda:calls.read_text().replace('/private/var/','/var/').splitlines()
+        probe_path=str(probe).replace('/private/var/','/var/')
+        lines=ran()
+        # Never the game's prefix, home inside Recall's folder, and no .NET or browser engine installs.
+        self.assertIn(f'wine {prefix} {root}/home mscoree,mshtml= wineboot.exe -u',lines)
+        self.assertIn(f'wine {prefix} {root}/home mscoree,mshtml= {probe_path}',lines)
+        self.assertFalse([line for line in lines if f'{root}/environment' in line])
+        # Closing the check ends Wine's processes for the check's prefix, and the prefix goes.
+        self.assertEqual(lines[-1],f'wineserver {prefix} -k')
+        self.assertFalse((self.root/'controller-check').exists())
+        # With the game's prefix there, the check runs on a copy of its Windows folder and registry:
+        # nothing to prepare, the game's own files untouched, and no copy left afterwards.
+        game=self.root/'environment'
+        (game/'drive_c/windows/system32').mkdir(parents=True);(game/'drive_c/windows/system32/xinput1_4.dll').write_text('fixture')
+        (game/'drive_c/Program Files').mkdir();(game/'system.reg').write_text('game-registry');(game/'user.reg').write_text('user')
+        calls.unlink()
+        events=self.controller_check(probe,'controller_waiting')
+        self.assertEqual([e['stage'] for e in events][:2],['controller_check_started','controller_waiting'])
+        lines=ran()
+        self.assertFalse([line for line in lines if 'wineboot' in line])
+        self.assertIn('prefix xinput1_4.dll ../drive_c / game-registry',lines)
+        self.assertFalse((self.root/'controller-check').exists())
+        self.assertEqual(((game/'system.reg').read_text(),(game/'drive_c/windows/system32/xinput1_4.dll').read_text()),('game-registry','fixture'))
+        # setup.lock is free while a check runs: the rest of the app carries on.
+        worker=subprocess.Popen([str(self.binary),'controller-check','--root',str(self.root),'--probe',str(probe)],
+                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        self.addCleanup(worker.kill);self.addCleanup(worker.stdout.close)
+        for line in worker.stdout:
+            if json.loads(line)['stage']=='controller_waiting':break
+        self.assertEqual(self.call('status')[-1]['stage'],'status')
+        # Terminated (the app quits) ends the same way.
+        worker.terminate()
+        self.assertEqual(json.loads(worker.stdout.read().splitlines()[-1])['stage'],'controller_check_ended')
+        self.assertEqual(worker.wait(timeout=20),0)
+        self.assertEqual(ran()[-1],f'wineserver {prefix} -k')
+    def test_controller_check_refuses_other_programs_and_says_when_the_probe_gives_up(self):
+        probe,calls=self.controller_fixture(['waiting'],then='exit 3')
+        # A folder an app that was force-quit left behind is replaced, not reused.
+        (self.root/'controller-check/prefix').mkdir(parents=True);(self.root/'controller-check/prefix/leftover').write_text('')
+        worker=subprocess.Popen([str(self.binary),'controller-check','--root',str(self.root),'--probe',str(probe)],
+                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        self.addCleanup(worker.kill);self.addCleanup(worker.stdout.close)
+        events=[json.loads(line) for line in worker.stdout]   # standard input stays open: nobody closed the check
+        self.assertEqual((worker.wait(timeout=20),events[-1]),(1,{'stage':'error','code':'controller_check_stopped'}),events)
+        self.assertEqual(calls.read_text().splitlines()[-1].replace('/private/var/','/var/'),
+                         f"wineserver {str(self.root).replace('/private/var/','/var/')}/controller-check/prefix -k")
+        self.assertFalse((self.root/'controller-check').exists())
+        other=self.base/'anything.exe';other.write_text('fixture')
+        for wrong in (other,probe.parent,'controller_check.exe',self.base/'missing/controller_check.exe'):
+            self.assertEqual(self.call('controller-check','--probe',wrong,success=False)[-1]['code'],'invalid_arguments')
+        self.assertEqual(self.call('controller-check',success=False)[-1]['code'],'invalid_arguments')
     def test_battlenet_keeps_windows_dpi_on_a_main_display_without_retina(self):
         # Without Retina mode (a main display that isn't Retina, portable_retina.h) a Windows
         # pixel is a point already: Battle.net at 192 DPI would come out twice its size.

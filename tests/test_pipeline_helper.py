@@ -31,9 +31,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # captures the ones the pack lacks and adds them as one more archive. With
 # `deadline` (used once) the last is finished too late to be captured; keys in
 # `fail` fail to build; with `nosave` nothing is saved. Verification counts the
-# selection's pipelines found in the loaded archives.
+# selection's pipelines found in the loaded archives. Like the real tool it logs each
+# pipeline it builds; a verification keeps a copy of the progress record
+# (cache/preparing.json) as the batch before it left it.
 PREPARE = r'''#!/usr/bin/python3
-import hashlib, json, os, sys
+import hashlib, json, os, shutil, sys
 from pathlib import Path
 here = Path(sys.argv[0]).parent; env = os.environ
 folder = next(p for p in Path(env['DXMT_PIPELINE_CACHE_PATH']).iterdir() if p.is_dir())
@@ -49,13 +51,18 @@ selection = json.loads(Path(env['DXMT_PIPELINE_CACHE_SELECTION']).read_text())
 limit = int(env['DXMT_PIPELINE_CACHE_PREWARM_LIMIT']); verify = env['DXMT_PIPELINE_CACHE_VERIFY_ONLY'] == '1'
 with open(here / 'calls', 'a') as calls: calls.write(('verify' if verify else 'prepare') + ' %d\n' % len(selection))
 with open(here / 'selections', 'a') as out: out.write(json.dumps(selection) + '\n')
+record = Path(env['HOME']).parent / 'cache/preparing.json'
 if verify:
+    if record.exists(): shutil.copy(record, here / ('record-%d' % len(list(here.glob('record-*')))))
     found = [k for k in selection if k in archived]
     print(json.dumps({'write_owner': True, 'verify_only': True, 'failures': len(selection) - len(found), 'archive_failures': failures, 'prepared': len(found)})); sys.exit()
 recipes = {f.stem for f in (folder / 'recipes').glob('*.json')}
 failing = set((here / 'fail').read_text().split()) if (here / 'fail').exists() else set()
 built = [k for k in selection if k in recipes][:limit]
 built = [k for k in built if k not in failing]
+if env.get('DXMT_PIPELINE_CACHE_LOG'):
+    with open('%s-%d.jsonl' % (env['DXMT_PIPELINE_CACHE_LOG'], os.getpid()), 'w') as out:
+        for key in built: out.write(json.dumps({'event': 'prewarm', 'key': key, 'success': True, 'duration_us': 1000}) + '\n')
 late = (here / 'deadline').exists()
 if late: (here / 'deadline').unlink()
 captured = [k for k in built if k not in archived]
@@ -69,15 +76,20 @@ if captured and not (here / 'nosave').exists():
         'archives': loaded + [{'sha256': sha, 'bytes': len(captured) * 150000, 'prepared_keys': captured}]}))
 print(json.dumps(result))
 '''
-# "Compiles" each selected pipeline into the cache folder it is given.
+# "Compiles" each selected pipeline into the cache folder it is given. With `slow` it
+# takes long enough for the progress record to be written meanwhile, and keeps a copy.
 WARM = r'''#!/usr/bin/python3
-import json, os, sys
+import json, os, shutil, sys, time
 from pathlib import Path
 folder, cache, selection, log, seconds = sys.argv[1:]
 keys = json.loads(Path(selection).read_text())
 Path(cache).mkdir(parents=True, exist_ok=True); (Path(cache) / 'functions.data').write_text('\n'.join(keys))
 with open('%s-%d.jsonl' % (log, os.getpid()), 'w') as out:
     for key in keys: out.write(json.dumps({'event': 'prewarm', 'key': key, 'success': True, 'duration_us': 1500}) + '\n')
+here = Path(sys.argv[0]).parent; record = Path(os.environ['HOME']).parent / 'cache/preparing.json'
+if (here / 'slow').exists():
+    time.sleep(1.4)
+    if record.exists(): shutil.copy(record, here / 'record-warm')
 print(json.dumps({'attempted': len(keys), 'warmed': len(keys), 'failed': 0, 'complete': True, 'cache': cache}))
 '''
 IDENTITY = '#import <Metal/Metal.h>\nint main(void){@autoreleasepool{id<MTLDevice> d=MTLCreateSystemDefaultDevice();printf("%llu\\n%s\\n%s\\n",d.registryID,NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String,d.name.UTF8String);}return 0;}\n'
@@ -158,6 +170,10 @@ class PipelineHelper(unittest.TestCase):
     def catalog(self):
         return json.loads((self.folder / 'archive.json').read_text())
 
+    def record(self, name):
+        # The progress record as a stand-in tool found it (PREPARE, WARM).
+        return json.loads((self.helpers / name).read_text())
+
     def selections(self):
         path = self.helpers / 'selections'
         selections = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -179,9 +195,32 @@ class PipelineHelper(unittest.TestCase):
         self.assertEqual([s['graphics'] for s in steps if s['graphics'] != 'pipelines'],
                          ['learned', 'checking', 'preparing', 'verifying', 'preparing', 'verifying', 'done'])
         self.assertFalse((self.root / 'cache/preparing.json').exists())
+        # While it ran, the record said how many were ready and listed the dozen built last.
+        first, second = self.selections()[0::2]
+        self.assertEqual(self.record('record-0'), {'ready': 2648, 'learned': 3600, 'recent': [[k[:12], 1.0, True] for k in first[-12:]]})
+        self.assertEqual(self.record('record-1'), {'ready': 3600, 'learned': 3600, 'recent': [[k[:12], 1.0, True] for k in second[-12:]]})
         again, steps, calls = self.run_helper()
         self.assertEqual((again.returncode, calls), (0, []))
         self.assertIn('Learned pipelines are up to date', again.stdout)
+
+    def test_the_list_of_the_dozen_prepared_last_carries_on_between_batches(self):
+        # The main window lists the shaders just prepared (cache/preparing.json, `recent`):
+        # the dozen handled last, oldest first, each as the pipelines events carry it. Three
+        # fit a batch here, and a small archive is built again into the next batch, so the
+        # list runs on from batch to batch and says which of them were built before.
+        self.recipes(8, cost=50000000)
+        result, steps, calls = self.run_helper()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(calls, ['prepare 3', 'verify 3', 'prepare 6', 'verify 6', 'prepare 8', 'verify 8'])
+        batches = self.selections()[0::2]
+        handled, before = [], set()
+        for number, batch in enumerate(batches):
+            handled += [[key[:12], key not in before] for key in batch]; before |= set(batch)
+            record = self.record('record-%d' % number)
+            self.assertEqual((record['ready'], record['learned']), (len(before), 8))
+            self.assertEqual([[key, new] for key, ms, new in record['recent']], handled[-12:])
+            self.assertEqual({ms for key, ms, new in record['recent']}, {1.0})
+        self.assertEqual([new for key, ms, new in self.record('record-2')['recent']], [False] + [True] * 3 + [False] * 6 + [True] * 2)
 
     def test_the_slowest_come_first_and_a_batch_holds_about_150_seconds(self):
         quick = self.recipes(100, cost=1000); slow = self.recipes(900, cost=200000)
@@ -354,6 +393,23 @@ class PipelineHelper(unittest.TestCase):
         again, steps, calls = self.run_helper(app)
         self.assertEqual(calls, [])
         self.assertIn('Warmed 620', again.stdout)
+
+    def test_the_list_of_the_dozen_prepared_last_runs_through_the_warm_up_after_a_session(self):
+        # The warm-up that follows the batches goes on for a while with every pipeline
+        # ready: the list keeps moving, with the ones it is putting into the game app's cache.
+        identifier = 'org.overwatch2mac.helper-test-' + secrets.token_hex(4)
+        self.addCleanup(shutil.rmtree, self.caches / identifier, True)
+        app = self.base / 'Overwatch.app'; (app / 'Contents').mkdir(parents=True)
+        (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': identifier}))
+        old = self.recipes(600, age=7 * 86400); self.archives(old); new = self.recipes(20, cost=200000)
+        (self.helpers / 'slow').write_text('')
+        result, steps, calls = self.run_helper(app)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn('Warmed 620 learned pipelines for ' + identifier, result.stdout)
+        self.assertEqual(self.record('record-0')['recent'], [[k[:12], 1.0, True] for k in self.selections()[0][-12:]])
+        # The warm-up takes the costliest first, then by key: the last dozen are the older ones'.
+        self.assertEqual(self.record('record-warm'), {'ready': 620, 'learned': 620, 'recent': [[k[:12], 1.5, False] for k in sorted(old)[-12:]]})
+        self.assertFalse((self.root / 'cache/preparing.json').exists())
 
     def test_without_game_mode_wines_own_loaders_cache_is_warmed(self):
         # Without Game Mode the game runs as Wine's own loader (REC-51), an x86_64 program whose

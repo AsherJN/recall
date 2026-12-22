@@ -1,0 +1,88 @@
+    /* AppKit finishes a tap before HID even starts. At 55 ms the current
+     * drivers mistake only the release for a copy and re-press the key. */
+    reset(); appkit(YES, 100); appkit(NO, 140); hid(YES, 100, 55); hid(NO, 140, 15.1);
+    expect("delayed 40 ms tap", 1, 1, 0);
+
+    reset(); appkit(YES, 100); appkit(NO, 140); hid(YES, 100, 95); hid(NO, 140, 55.1);
+    expect("both direct copies over 50 ms late", 1, 1, 0);
+
+    reset(); appkit(YES, 100); appkit(NO, 140); hid(YES, 100, 14500); hid(NO, 140, 14460.1);
+    expect("both direct copies over 14 seconds late", 1, 1, 0);
+
+    reset(); hid(YES, 100, 0.1); appkit(YES, 100);
+    expect("still held before a late release", 1, 0, 1);
+    appkit(NO, 14560); hid(NO, 14560, 70);
+    expect("long hold then a late copy", 1, 1, 0);
+
+    reset(); appkit(YES, 100); appkit(NO, 115); hid(YES, 135, 0.1); appkit(YES, 135);
+    expect("a new press after AppKit handled a short tap alone", 2, 1, 1);
+
+    reset(); hid_key_manager = NULL;
+    appkit(YES, 100); appkit(NO, 14560); appkit(YES, 14565); appkit(NO, 14570);
+    expect("Input Monitoring denied", 2, 2, 0);
+    hid_key_manager = (void *)1;
+
+#ifdef EVENT_TIME
+    reset();
+    if (hid_key_hid_copy(KEY+1, YES, MS(90))) deliver(YES);
+    hid_key_defer_locked(KEY, MS(100));
+    if (hid_key_hid_copy(KEY+1, NO, MS(120))) deliver(NO);
+    expect("unrelated release while a shortcut is left to AppKit", 1, 1, 0);
+
+    /* A translated process's Mach timebase may be 1:1 on a 24 MHz Mac. */
+    uint64_t sent = MS(100), callback = MS(195);
+    if (hid_key_stamp_ns(sent, callback, 24000000) != sent ||
+        hid_key_stamp_ns(sent * 3 / 125, callback, 24000000) != sent ||
+        hid_key_stamp_ns(sent, callback, 1000000000) != sent ||
+        hid_key_stamp_ns(callback + 10, callback, 24000000) != callback ||
+        hid_key_stamp_ns(0, callback, 24000000) != 0 ||
+        hid_key_stamp_ns(sent, callback, 0) != 0 ||
+        hid_key_stamp_ns(UINT64_MAX, callback, 24000000) != 0) failures++;
+#endif
+
+    /* All FIFO interleavings of 1 to 7 alternating edges on the two queues.
+     * Arrival can be late, never before the physical edge. Include a small
+     * timestamp skew in either direction and a final hold as well as taps. */
+    const int spacing[] = {5, 15, 24, 25, 26, 50, 65, 112};
+    for (int handoffs = 0; handoffs <= 1; handoffs++)
+    {
+        int cases = 0, bad = 0, wrong = 0;
+        for (int n = 1; n <= 7; n++)
+        for (unsigned order = 0; order < (1u << (2*n)); order++)
+        {
+            if (__builtin_popcount(order) != n) continue;
+            /* Repeat with every possible subset of HID callbacks declined
+             * (Command/Globe or an enabled system shortcut).
+             * AppKit still sees each event in order in this model. */
+            for (unsigned declined = 0; declined < (handoffs ? 1u << n : 1u); declined++)
+            for (int d = 0; d < sizeof(spacing)/sizeof(*spacing); d++)
+            for (int skew = -1; skew <= 1; skew++)
+            {
+                int app = 0, direct = 0;
+                double now = 0;
+                reset();
+                for (int j = 0; j < 2*n; j++)
+                {
+                    int via_hid = (order >> j) & 1;
+                    int edge = via_hid ? direct++ : app++;
+                    double when = 1000 + edge * spacing[d];
+                    if (when > now) now = when;
+                    now += 0.1;
+                    if (via_hid && (declined & (1u << edge)))
+                    {
+#ifdef EVENT_TIME
+                        hid_key_defer_locked(KEY, MS(when));
+#endif
+                    }
+                    else if (via_hid) hid(!(edge % 2), when, now - when);
+                    else if (!handoffs || !(edge % 2) || held)
+                        appkit(!(edge % 2), when + skew * 0.05);
+                }
+                cases++;
+                bad += nonalternating || presses != (n+1)/2 || releases != n/2;
+                wrong += held != n%2;
+            }
+        }
+        printf("%d %s, %d bad sequences, %d wrong end states\n", cases, handoffs ? "handoffs" : "orders", bad, wrong);
+        failures += bad + wrong;
+    }

@@ -563,7 +563,7 @@ index 91926a8..9e349a6 100644
      {
          struct syscall_frame *frame = get_syscall_frame();
 diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
-index f1324c7..34ffde2 100644
+index f1324c7..56bbc2f 100644
 --- a/dlls/ntdll/unix/thread.c
 +++ b/dlls/ntdll/unix/thread.c
 @@ -76,6 +76,7 @@
@@ -595,6 +595,179 @@ index f1324c7..34ffde2 100644
      thread_data->pthread_id = pthread_self();
      pthread_setspecific( teb_key, teb );
      server_init_thread( thread_data->start, &suspend );
+@@ -1504,11 +1508,155 @@ void abort_thread( int status )
+ }
+ 
+ 
++/* Recall (2.0 Preview, REC-155): how a program ended. WINE_EXIT_REPORT names a folder and
++ * WINE_EXIT_REPORT_APPS lists programs by file name, separated by commas (Recall names Overwatch.exe).
++ * When a listed program ends by its own doing, it leaves <folder>/exit-<Mac pid>.json with its exit
++ * status: 0 for an ordinary quit, an error status after an unhandled exception, then with the last
++ * exception the program raised: its code and where it was (the module's file name and the offset in
++ * it, never a path). A program that is ended from outside (killed, or a crash Wine never sees) leaves
++ * no file, which tells the two apart. The file is written once, as the process exits. While the
++ * program runs, only exceptions that can end a program are noted (errors and warnings; never a C++
++ * throw or a debugger message, which programs raise by the thousand), each costs a few stores, and
++ * their module is looked up at most five times in a burst and ten times a second after that. */
++static struct
++{
++    int          set;
++    unsigned int code, flags, nb_params;
++    ULONG_PTR    address, offset, info[2];
++    char         module[64];
++} exit_exception;
++
++/* the last part of a Windows path, reduced to characters that need no escaping */
++static void exit_report_name( char *buffer, size_t size, const WCHAR *path, unsigned int chars )
++{
++    unsigned int i, start = 0, len = 0;
++
++    for (i = 0; i < chars; i++) if (path[i] == '\\' || path[i] == '/') start = i + 1;
++    for (i = start; i < chars && len + 1 < size; i++)
++    {
++        WCHAR c = path[i];
++        buffer[len++] = ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++                         c == '.' || c == '-' || c == ' ') ? (char)c : '_';
++    }
++    buffer[len] = 0;
++}
++
++/* the program's file name if WINE_EXIT_REPORT_APPS lists it */
++static BOOL exit_report_program( char *buffer, size_t size )
++{
++    const char *list = getenv( "WINE_EXIT_REPORT_APPS" ), *end;
++    TEB *teb = NtCurrentTeb();
++    RTL_USER_PROCESS_PARAMETERS *params = teb && teb->Peb ? teb->Peb->ProcessParameters : NULL;
++    size_t len;
++
++    if (!list || !params || !params->ImagePathName.Buffer) return FALSE;
++    exit_report_name( buffer, size, params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR) );
++    len = strlen( buffer );
++    for (; *list; list = *end ? end + 1 : end)
++    {
++        if (!(end = strchr( list, ',' ))) end = list + strlen( list );
++        if (len && (size_t)(end - list) == len && !strncasecmp( list, buffer, len )) return TRUE;
++    }
++    return FALSE;
++}
++
++/* every exception passes here: the last one is kept for the report the process writes as it ends */
++static void note_exit_exception( const EXCEPTION_RECORD *rec )
++{
++    static int enabled = -1, lookups = 5;
++    static LONG busy;
++    static ULONGLONG refilled;
++    struct { MEMORY_SECTION_NAME name; WCHAR buffer[1024]; } section;
++    MEMORY_BASIC_INFORMATION info;
++    struct timeval now;
++    ULONGLONG ms;
++    SIZE_T len;
++
++    if (enabled < 0) enabled = getenv( "WINE_EXIT_REPORT" ) != NULL;
++    if (!enabled || (unsigned int)rec->ExceptionCode < 0x80000000 || rec->ExceptionCode == 0xe06d7363) return;
++    if (InterlockedExchange( &busy, 1 )) return;
++    if (exit_exception.set && exit_exception.code == rec->ExceptionCode &&
++        exit_exception.address == (ULONG_PTR)rec->ExceptionAddress)
++    {
++        /* the same exception again (its last chance, after no handler took it): what is known stays */
++        InterlockedExchange( &busy, 0 );
++        return;
++    }
++    exit_exception.set = 0;
++    exit_exception.offset = 0;
++    exit_exception.module[0] = 0;
++    exit_exception.code = rec->ExceptionCode;
++    exit_exception.flags = rec->ExceptionFlags;
++    exit_exception.address = (ULONG_PTR)rec->ExceptionAddress;
++    exit_exception.nb_params = rec->NumberParameters;
++    if (rec->NumberParameters >= 2)
++    {
++        exit_exception.info[0] = rec->ExceptionInformation[0];
++        exit_exception.info[1] = rec->ExceptionInformation[1];
++    }
++    gettimeofday( &now, NULL );
++    ms = (ULONGLONG)now.tv_sec * 1000 + now.tv_usec / 1000;
++    if (ms - refilled >= 100)
++    {
++        lookups = min( 5, lookups + (int)min( 5, (ms - refilled) / 100 ));
++        refilled = ms;
++    }
++    if (lookups > 0)
++    {
++        lookups--;
++        if (!NtQueryVirtualMemory( NtCurrentProcess(), rec->ExceptionAddress, MemoryBasicInformation, &info, sizeof(info), &len ) &&
++            info.AllocationBase)
++            exit_exception.offset = exit_exception.address - (ULONG_PTR)info.AllocationBase;
++        if (!NtQueryVirtualMemory( NtCurrentProcess(), rec->ExceptionAddress, MemoryMappedFilenameInformation, &section, sizeof(section), &len ) &&
++            section.name.SectionFileName.Buffer)
++            exit_report_name( exit_exception.module, sizeof(exit_exception.module), section.name.SectionFileName.Buffer,
++                              section.name.SectionFileName.Length / sizeof(WCHAR) );
++    }
++    exit_exception.set = 1;
++    InterlockedExchange( &busy, 0 );
++}
++
++static void write_exit_report( int status )
++{
++    static LONG written;
++    const char *folder = getenv( "WINE_EXIT_REPORT" );
++    char program[64], path[1024], temp[1040], text[768];
++    struct timeval now;
++    int fd, len;
++
++    if (!folder || folder[0] != '/' || !exit_report_program( program, sizeof(program) )) return;
++    if (InterlockedExchange( &written, 1 )) return;
++    if (snprintf( path, sizeof(path), "%s/exit-%d.json", folder, (int)getpid() ) >= (int)sizeof(path)) return;
++    snprintf( temp, sizeof(temp), "%s.tmp", path );
++    gettimeofday( &now, NULL );
++    len = snprintf( text, sizeof(text), "{\"schema\":1,\"program\":\"%s\",\"pid\":%d,\"status\":%u,\"time_unix_ms\":%llu",
++                    program, (int)getpid(), (unsigned int)status,
++                    (unsigned long long)now.tv_sec * 1000 + (unsigned long long)now.tv_usec / 1000 );
++    if (exit_exception.set && (unsigned int)status >= 0x80000000)
++    {
++        len += snprintf( text + len, sizeof(text) - len,
++                         ",\"last_exception\":{\"code\":%u,\"flags\":%u,\"address\":\"0x%llx\",\"module\":\"%s\",\"offset\":\"0x%llx\"",
++                         exit_exception.code, exit_exception.flags, (unsigned long long)exit_exception.address,
++                         exit_exception.module, (unsigned long long)exit_exception.offset );
++        if (exit_exception.code == STATUS_ACCESS_VIOLATION && exit_exception.nb_params >= 2)
++            len += snprintf( text + len, sizeof(text) - len, ",\"access\":\"%s\",\"target\":\"0x%llx\"",
++                             exit_exception.info[0] == 1 ? "write" : exit_exception.info[0] == 8 ? "execute" : "read",
++                             (unsigned long long)exit_exception.info[1] );
++        len += snprintf( text + len, sizeof(text) - len, "}" );
++    }
++    len += snprintf( text + len, sizeof(text) - len, "}\n" );
++    if ((fd = open( temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644 )) == -1) return;
++    if (write( fd, text, len ) == len && !close( fd )) rename( temp, path );
++    else { close( fd ); unlink( temp ); }
++}
++
++
+ /***********************************************************************
+  *           abort_process
+  */
+ void abort_process( int status )
+ {
++    write_exit_report( status );
+     _exit( get_unix_exit_code( status ));
+ }
+ 
+@@ -1545,6 +1693,7 @@ static DECLSPEC_NORETURN void exit_thread( int status )
+ void exit_process( int status )
+ {
+     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
++    write_exit_report( status );
+     process_exit_wrapper( get_unix_exit_code( status ));
+ }
+ 
+@@ -1581,6 +1730,8 @@ NTSTATUS send_debug_event( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL first_c
+     union select_op select_op;
+     sigset_t old_set;
+ 
++    note_exit_exception( rec );  /* Recall: for the report the process leaves as it ends */
++
+     if (!peb->BeingDebugged) return 0;  /* no debugger present */
+ 
+     pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
 index 0c68ca4..1c176ab 100644
 --- a/dlls/ntdll/unix/unix_private.h

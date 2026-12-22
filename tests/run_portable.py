@@ -14,9 +14,12 @@ PORTABLE_MODULES = (
     'test_measurement_markers', 'test_resource_ops', 'test_resource_sessions',
     'test_windowed_preferences', 'test_prepare_dxmt_pipelines',
     'test_summarize_frames', 'test_process_probe', 'test_summarize_display',
-    'test_v1_finish', 'test_derive_runtime', 'test_pipeline_helper', 'test_localization',
-    'test_eager_initial_mode',
+    'test_v1_finish', 'test_derive_runtime', 'test_pipeline_helper',
+    'test_eager_initial_mode', 'test_hid_keys', 'test_keyboard_evidence', 'test_keyboard_session',
+    'test_fex_engine_inputs',
 )
+# These read the app's own files; each runs in a checkout that has it.
+APP_MODULES = ('test_localization', 'test_app_settings', 'test_app_engines', 'test_app_preferences')
 
 
 if __name__ == '__main__':
@@ -25,6 +28,8 @@ if __name__ == '__main__':
     subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] /
                                       'scripts/process_probe.py'), '--build'], check=True)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    suite = unittest.defaultTestLoader.loadTestsFromNames(PORTABLE_MODULES)
+    here = Path(__file__).resolve().parent
+    modules = PORTABLE_MODULES + tuple(m for m in APP_MODULES if (here / (m + '.py')).is_file())
+    suite = unittest.defaultTestLoader.loadTestsFromNames(modules)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(not result.wasSuccessful())

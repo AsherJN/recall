@@ -1,0 +1,127 @@
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -227,7 +227,7 @@
+ 
+   ~MTLD3D11SwapChain() {
+     if (native_fullscreen_)
+-      SetMetalViewFullscreen(native_view_.handle, desc_.Width, desc_.Height, 0);
++      SetNativeFullscreen(desc_.Width, desc_.Height, 0);
+     LogWindowEvent("destroy_request", desc_.Width, desc_.Height);
+     if (window_log_)
+       std::fclose(window_log_);
+@@ -378,7 +378,7 @@
+     std::unique_lock<dxmt::mutex> lock(mutex_);
+ 
+     if (native_fullscreen_enabled_) {
+-      if (!SetMetalViewFullscreen(native_view_.handle, desc_.Width, desc_.Height, 1))
++      if (!SetNativeFullscreen(desc_.Width, desc_.Height, 1))
+         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+       DXGI_OUTPUT_DESC output_desc;
+       output->GetDesc(&output_desc);
+@@ -434,7 +434,7 @@
+     std::lock_guard<dxmt::mutex> lock(mutex_);
+ 
+     if (native_fullscreen_) {
+-      if (!SetMetalViewFullscreen(native_view_.handle, desc_.Width, desc_.Height, 0))
++      if (!SetNativeFullscreen(desc_.Width, desc_.Height, 0))
+         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+       native_fullscreen_ = false;
+       fullscreen_desc_.Windowed = TRUE;
+@@ -535,7 +535,7 @@
+   GetFullscreenState(BOOL *pFullscreen, IDXGIOutput **ppTarget) final {
+     HRESULT hr = S_OK;
+ 
+-    if (native_fullscreen_ && !SetMetalViewFullscreen(native_view_.handle, desc_.Width, desc_.Height, 2)) {
++    if (native_fullscreen_ && !NativeFullscreenStillOn()) {
+       native_fullscreen_ = false;
+       fullscreen_desc_.Windowed = TRUE;
+       target_ = nullptr;
+@@ -587,7 +587,7 @@
+       desc_.Width = Width;
+       desc_.Height = Height;
+     }
+-    if (native_fullscreen_ && !SetMetalViewFullscreen(native_view_.handle, desc_.Width, desc_.Height, 1))
++    if (native_fullscreen_ && !SetNativeFullscreen(desc_.Width, desc_.Height, 1))
+       return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+     if (Format != DXGI_FORMAT_UNKNOWN) {
+       if (ConvertSwapChainFormat(Format) != WMTPixelFormatInvalid)
+@@ -681,7 +681,7 @@
+       wsi::resizeWindow(hWnd, &window_state_, newDisplayMode.Width,
+                         newDisplayMode.Height);
+     } else if (native_fullscreen_) {
+-      if (!SetMetalViewFullscreen(native_view_.handle, newDisplayMode.Width, newDisplayMode.Height, 1))
++      if (!SetNativeFullscreen(newDisplayMode.Width, newDisplayMode.Height, 1))
+         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+     } else {
+       ChangeDisplayMode(target_.ptr(), &newDisplayMode);
+@@ -1212,6 +1212,29 @@
+   bool native_fullscreen_enabled_ = false;
+   bool native_fullscreen_ = false;
+ 
++  // The window driver answers "is the canvas still fullscreen" on the Mac's main thread, which the
++  // asking thread waits for, and Overwatch asks (GetFullscreenState) every frame from its render
++  // thread. The answer is kept for 50 ms; a change DXMT makes itself asks again at once.
++  std::atomic_bool native_fullscreen_asked_{false};
++  bool native_fullscreen_still_on_ = false;
++  std::chrono::steady_clock::time_point native_fullscreen_asked_at_{};
++
++  bool SetNativeFullscreen(UINT width, UINT height, unsigned enable) {
++    native_fullscreen_asked_.store(false, std::memory_order_release);
++    return SetMetalViewFullscreen(native_view_.handle, width, height, enable) != 0;
++  }
++
++  bool NativeFullscreenStillOn() {
++    auto now = std::chrono::steady_clock::now();
++    if (!native_fullscreen_asked_.load(std::memory_order_acquire) ||
++        now - native_fullscreen_asked_at_ >= std::chrono::milliseconds(50)) {
++      native_fullscreen_still_on_ = SetMetalViewFullscreen(native_view_.handle, desc_.Width, desc_.Height, 2) != 0;
++      native_fullscreen_asked_at_ = now;
++      native_fullscreen_asked_.store(true, std::memory_order_release);
++    }
++    return native_fullscreen_still_on_;
++  }
++
+   std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
+   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
+   float scale_factor = 1.0;
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -49,6 +49,11 @@
+   }
+ }
+ 
++// The window driver's helpers are found by name once per call site: dlsym(RTLD_DEFAULT) searches every
++// loaded image (about 0.4 ms in Overwatch), and the game asks for the fullscreen state every frame.
++// A name that is not there yet is looked for again.
++#define MACDRV_SYMBOL(name) ({ static void *symbol; if (!symbol) symbol = dlsym(RTLD_DEFAULT, name); symbol; })
++
+ static NTSTATUS
+ _NSObject_retain(NSObject **obj) {
+   [*obj retain];
+@@ -1634,7 +1639,7 @@
+     layer.displaySyncEnabled = props->display_sync_enabled;
+     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
+     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
+-    void (*update)(void *) = dlsym(RTLD_DEFAULT, "macdrv_v1_update_metal_layer");
++    void (*update)(void *) = MACDRV_SYMBOL("macdrv_v1_update_metal_layer");
+     if (update) update(layer);
+   });
+   return STATUS_SUCCESS;
+@@ -1724,7 +1729,7 @@
+ static NTSTATUS
+ _ConfigureMetalViewCanvas(void *obj) {
+   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
+-  unsigned (*configure)(void *, unsigned, unsigned, unsigned) = dlsym(RTLD_DEFAULT, "macdrv_v1_configure_canvas");
++  unsigned (*configure)(void *, unsigned, unsigned, unsigned) = MACDRV_SYMBOL("macdrv_v1_configure_canvas");
+   params->ret = 0;
+   if (configure) {
+     // DXMT's Metal view is a child of the game client's Wine view. Register
+@@ -1897,7 +1902,7 @@
+ static NTSTATUS
+ _SetMetalViewFullscreen(void *obj) {
+   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
+-  unsigned (*change)(void *, unsigned, unsigned, unsigned) = dlsym(RTLD_DEFAULT, "macdrv_v1_set_fullscreen");
++  unsigned (*change)(void *, unsigned, unsigned, unsigned) = MACDRV_SYMBOL("macdrv_v1_set_fullscreen");
+   params->ret = 0;
+   if (change) execute_on_main(^{
+     NSView *view = (NSView *)params->handle;

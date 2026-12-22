@@ -26,11 +26,11 @@ key down ──USB──▶ IOHID (kernel stamp) ──▶ WindowServer ──�
 | leg | stage | native app | under Wine | lever | status |
 |---|---|---|---|---|---|
 | input | **frame stalls on key presses** (MacBook display's EDR steps) | none | ~half of all presses stall 30–60 ms; key→screen mean 31–36 ms | skip screen-parameter notices that change nothing Wine uses | **fixed** in `wine-winemac-activation.patch`: 17.4 ms in the stand-in, no stalls ([below](#key-presses-stall-the-game-the-edr-screen-parameter-storm)) |
-| input | key → app's main thread (`sendEvent:`) | 6.4–6.9 ms (real keys); 3.8 (injected, fullscreen) | 2.6–3.6 (injected) | read keys with IOHIDManager on a thread: 0.05 ms | **built**, on with Faster key response: −3.0 ms in the stand-in ([below](#keys-from-iohidmanager-built-and-measured-2026-12-03)) |
+| input | key → app's main thread (`sendEvent:`) | 6.4–6.9 ms (real keys); 3.8 (injected, fullscreen) | 2.6–3.6 (injected) | read keys with IOHIDManager on a thread: 0.05 ms | **built**: how Recall reads keys once Input Monitoring is allowed: −3.0 ms in the stand-in ([below](#keys-from-iohidmanager-built-and-measured-2026-12-03)) |
 | input | Wine's main-thread handling | — | 0.11 ms | | negligible |
 | input | main thread → game's window procedure | — | 2.1–4.1 ms, about half a frame of it the game's once-per-frame read | | measured |
 | output | Present → GPU done | the game's GPU work | same | | out of scope |
-| output | GPU done → on screen | 1.1 ms (arm64) | **3.5 ms → 1.8 ms** with `dxgi.framebufferOnly` | framebuffer-only layer | **done**: on in the game's profile |
+| output | GPU done → on screen | 1.1 ms (arm64) | **3.5 ms → 1.8 ms** with `dxgi.framebufferOnly` | framebuffer-only layer | measured; not Recall's default: a player sets `dxgi.framebufferOnly = True` in Settings › Advanced › Custom renderer settings |
 | output | scan-out | 0–6.25 ms by screen row | same | refresh rate only | fixed |
 
 ## Key presses stall the game: the EDR screen-parameter storm
@@ -147,7 +147,7 @@ Measured natively (against the kernel's stamp, real keys, fullscreen with Game M
 Almost all of the ~6.5 ms is WindowServer routing plus waiting for AppKit's main thread. Karabiner
 (it seizes the keyboard and re-posts presses through a virtual keyboard) costs nothing measurable.
 Turning AppKit's update cycle off (`NSApplicationUpdateCycleEnabled`, Wine's
-`WINEMAC_APPKIT_UPDATE_CYCLE=0`, the app's "Faster key response") changed little natively.
+`WINEMAC_APPKIT_UPDATE_CYCLE=0`, which Recall sets on every launch) changed little natively.
 
 ### 2. Wine's main thread
 
@@ -167,7 +167,8 @@ Wine's own handling on the main thread is ~0.1 ms (timed with a hook on `sendEve
 With injected presses (no keyboard: posted at the HID event tap), a key
 reaches Wine's main thread 2.6–3.6 ms after posting, the same as a native fullscreen app's
 `sendEvent:` (3.8 ms): macOS delivers to Wine as fast as to any app.
-esync, Game Mode off, Faster key response and no `TranslateMessage` made no difference beyond noise.
+esync, Game Mode off, `WINEMAC_APPKIT_UPDATE_CYCLE=0` and no `TranslateMessage` made no difference
+beyond noise.
 
 ### 3. Into the game thread and wineserver
 
@@ -183,9 +184,10 @@ esync, Game Mode off, Faster key response and no `TranslateMessage` made no diff
 ### Keys from IOHIDManager: built and measured (2026-12-03)
 
 In `patches/wine-winemac-activation.patch`, on only with `WINEMAC_KEY_SOURCE=hid` and Input
-Monitoring (unset or `appkit`: AppKit's path). The worker sets it only for Faster key response,
-because Recall tells players High-precision reads the mouse alone. Real key presses (press times are
-the kernel's IOHID stamps), Wine stand-in, two rounds each:
+Monitoring (unset or `appkit`: AppKit's path). The worker sets it on every launch: Faster key
+response, a switch through Recall 1.6.7, is how Recall always works from 2.0. Without Input
+Monitoring, which the High-precision mouse asks for, keys come through AppKit as before. Real key
+presses (press times are the kernel's IOHID stamps), Wine stand-in, two rounds each:
 
 | | key → screen | press → window procedure (median) |
 |---|---|---|
@@ -221,26 +223,31 @@ Saves the ~6.5 ms between the keyboard and AppKit's main thread (native: IOHIDMa
 thread sees a key 0.05 ms after the kernel's stamp, `sendEvent:` 6.4–6.9 ms; camera −9.1 ± 3.6 ms).
 It does not touch the stall above, which happens later, on the game thread, so both are needed.
 
-Where: `cocoa_app.m`, next to the High-precision mouse's IOHID code (`hid_start`, `hid_value`,
-`raw_queue`), which already solves device matching, Input Monitoring and Rosetta.
+Where: `cocoa_window.m` (`macdrv_hid_keys_start`), beside the High-precision mouse's IOHID code in
+`cocoa_app.m`, which already solves device matching, Input Monitoring and Rosetta.
 
-- A keyboard IOHIDManager (usage page 7) on `raw_queue`; each key-down/up becomes a `KEY_PRESS` /
+- A keyboard IOHIDManager (usage page 7) on its own queue; each key-down/up becomes a `KEY_PRESS` /
   `KEY_RELEASE` macdrv event posted straight to the key window's queue (as `postKey:` does), with the
   HID usage mapped to the Mac key code (`kVK_*`, a fixed table; Wine maps key codes to virtual keys
-  per layout as before) and the HID stamp as the event time.
-- Delivered only while it is safe, else AppKit's copy is used as today: Recall's process is the
-  active application, its key window is a Wine window, no secure text input is on
-  (`IsSecureEventInputEnabled`), and Command is not held (Cmd shortcuts, Cmd-Tab and the game
-  shortcuts patch stay with AppKit). The mouse path's lesson (macOS once routed input to another
-  application while this one still counted as active) argues for a confirmation rule as well: HID
-  keys go only while AppKit has delivered this process any key or mouse input recently.
-- AppKit's copy of a key HID delivered is dropped in `-[WineWindow sendEvent:]` / `postKey:` (same
-  key code and direction within a short window); repeats (`isARepeat`) still come from AppKit, and
-  modifier changes still come from `flagsChanged:` so modifier state stays in one place.
-- A release always follows a press HID delivered (on focus loss, release what HID pressed), so no
-  key sticks.
-- Behind a setting first (`WINEMAC_KEY_SOURCE=hid`), off by default; input report counters for
-  HID keys delivered, AppKit copies dropped, and unmatched copies.
+  per layout as before).
+- Delivered only while it is safe, else AppKit's copy is used as before: Recall's process is the
+  active application and its key window is a Wine window; no secure text input is on; Command is
+  not held (shortcuts and Command-Tab stay with AppKit); fn (Globe) is not held; and the key with
+  the modifiers held is not an enabled macOS shortcut (Control-Space for the input source, for
+  example), because macOS acts on those and gives the application nothing.
+- The top row stays with AppKit: an Apple keyboard reports F1–F12 whether or not macOS then makes
+  the key brightness or volume, so reading them from IOHID would send the game an F-key with every
+  volume change. Keys whose code depends on the keyboard type (ISO section/grave) stay with AppKit
+  too.
+- AppKit's copy of a key HID delivered is dropped. The two copies are matched by when the keyboard
+  sent the key, not by when each arrived: AppKit's event carries that time, while the main thread
+  can be hundreds of milliseconds late. A copy that arrives after the key's opposite event has
+  already gone to Wine with a later time is dropped as well, so a press delivered after its own
+  release cannot leave the key held in the game.
+- Repeats (`isARepeat`) still come from AppKit, and modifier changes and Caps Lock still come from
+  `flagsChanged:`, so modifier state stays in one place.
+- Chosen by `WINEMAC_KEY_SOURCE=hid`, which the worker sets; the input report counts HID keys
+  delivered and the copies dropped on either side.
 
 Testing needs real presses: injected keys never pass through IOHID.
 
@@ -307,7 +314,9 @@ display (directly, when the layer qualifies) without waiting for a refresh (disp
 Wine runs as an x86_64 process under Rosetta, and there a layer that is not framebuffer-only costs
 1.4–2.8 ms more (more at lower frame rates); on arm64 it is the opposite, which is why DXMT upstream
 leaves it off. Both are presented directly (layer probe: compositing status 0 in 100 % of samples).
-Turned on in the game's profile (`config/dxmt-source60-1200.conf`), fps unchanged. ~0.6 ms remains
+Measured with it on, fps unchanged. Recall's profile (`config/dxmt-source60-1200.conf`) does not set
+it; a player can, with `dxgi.framebufferOnly = True` in Settings › Advanced › Custom renderer
+settings. ~0.6 ms remains
 between the stand-in and the x86 probe, unexplained and not worth chasing for now.
 
 Ruled out on this leg (no effect or worse): the sharp present pass, canvas size, pacing on/off and

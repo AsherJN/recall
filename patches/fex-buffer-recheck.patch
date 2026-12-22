@@ -1,0 +1,116 @@
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index ac39051ed034328c7a08ef684c5aaea5f3bada86..3edfd608c07ab6cfa4fba534fa2aa31c2a53f8d6 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -311,8 +311,7 @@ namespace CPU {
+   auto CPUBackend::AcquireNewSharedCodeBuffer() -> CodeBuffer* {
+     auto PrevCodeBuffer = CurrentCodeBuffer;
+ 
+-    // Resize the code buffer and reallocate our code size
+-    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer();
++    CurrentCodeBuffer = SharedCodeBuffers.StartLargerCodeBuffer(PrevCodeBuffer.get());
+ 
+     RegisterForSignalHandler(std::move(PrevCodeBuffer));
+     return CurrentCodeBuffer.get();
+@@ -330,6 +329,10 @@ namespace CPU {
+   }
+ 
+   fextl::shared_ptr<CodeBuffer> CPUBackend::CheckCodeBufferUpdate() {
++    // The common case needs neither the publication lock nor a new reference.
++    if (CurrentCodeBuffer && SharedCodeBuffers.IsLatest(*CurrentCodeBuffer)) {
++      return nullptr;
++    }
+     auto NewCodeBuffer = SharedCodeBuffers.GetLatest();
+     if (CurrentCodeBuffer != NewCodeBuffer) {
+       RegisterForSignalHandler(CurrentCodeBuffer);
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 4d1ecdd2dffc49e1a60e18f38ca588251b0a0079..f4c4288c2a35d15496c184eeab376dd4de029861 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -84,29 +84,30 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+   Latest = Buffer;
+ 
+   OnCodeBufferAllocated(Buffer);
++  Published.store(Buffer.get(), std::memory_order_release);
+ 
+   return Buffer;
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::GetLatest() {
+-  if (!Latest) {
+-    AllocateNew(INITIAL_CODE_SIZE);
+-  }
+-  return Latest;
++  std::scoped_lock Lock {LatestLock};
++  return Latest ? Latest : AllocateNew(INITIAL_CODE_SIZE);
+ }
+ 
+-fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer() {
++fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartLargerCodeBuffer(const CodeBuffer* Previous) {
++  std::scoped_lock Lock {LatestLock};
+   if (!Latest) {
+-    // Allocate initial CodeBuffer and return it
+-    return GetLatest();
++    return AllocateNew(INITIAL_CODE_SIZE);
+   }
+-
+-  auto NewCodeBufferSize = GetLatest()->TotalAllocationSize();
+-  NewCodeBufferSize = std::min<size_t>(NewCodeBufferSize * 2, MAX_CODE_SIZE);
+-  return AllocateNew(NewCodeBufferSize);
++  if (Latest.get() != Previous) {
++    // A waiter on the old lookup lock must retry the allocation in the winner's buffer.
++    return Latest;
++  }
++  return AllocateNew(std::min<size_t>(Latest->TotalAllocationSize() * 2, MAX_CODE_SIZE));
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::StartMaximalCodeBuffer() {
++  std::scoped_lock Lock {LatestLock};
+   return AllocateNew(MAX_CODE_SIZE);
+ }
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index be7de210bcdf7b5542e072959fa0141da423f8fc..4a08072d6542b63d93dc4445a83b70eebf4288b0 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -12,8 +12,10 @@ $end_info$
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <mutex>
+ 
+ namespace FEXCore {
+ struct GuestToHostMap;
+@@ -118,9 +120,13 @@ public:
+   // This is the only CodeBuffer that data may be written to.
+   fextl::shared_ptr<CodeBuffer> GetLatest();
+ 
+-  // Allocate a new CodeBuffer with geometric growth up to an internal maximum.
+-  // Subsequent calls to GetLatest will point to the returned buffer.
+-  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer();
++  // Compare identities only. The caller holds a strong reference, so the address can't be recycled.
++  bool IsLatest(const CodeBuffer& Current) const {
++    return Published.load(std::memory_order_acquire) == &Current;
++  }
++
++  // Grow only if another thread has not already replaced the buffer we failed to allocate from.
++  fextl::shared_ptr<CodeBuffer> StartLargerCodeBuffer(const CodeBuffer* Previous);
+ 
+   // Allocate a new CodeBuffer with maximum internal size.
+   // Subsequent calls to GetLatest will point to the returned buffer.
+@@ -129,8 +135,12 @@ public:
+   virtual void OnCodeBufferAllocated(const std::shared_ptr<CodeBuffer>&) {};
+ 
+ private:
++  // Lookup locks belong to individual generations. Protect ownership across generations here.
++  std::mutex LatestLock;
+   fextl::shared_ptr<CodeBuffer> Latest;
++  std::atomic<const CodeBuffer*> Published {};
+ 
++  // The caller holds LatestLock through allocation and registration.
+   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+ 
+   bool NameJITBuffers {true};

@@ -20,7 +20,33 @@ the probe's process plays to:
 With --control ENGINE, the connect case also runs on an engine without the change, to show
 the old behaviour (no notice; the probe keeps playing on the Mac's speakers).
 
-Plays silence only and never opens a microphone. Switches the Mac's default output and input
+The speaker setup (GitHub #91, REC-139) and headphone surround (PR #89), from the format Wine
+offers the probe for the default output:
+  setup       a device with more than two channels and no speaker names (an aggregate of
+              several outputs, the way a studio interface looks) is offered as stereo;
+              WINE_SPEAKER_SETUP=surround offers all its channels, =stereo stereo
+  headphones  with WINE_HEADPHONE_SURROUND=1 a stereo output marked as headphones
+              (WINE_HEADPHONE_OUTPUTS) is offered as 7.1 and takes sound; one marked as not
+              headphones, or the Mac's speakers unmarked, stays stereo; so does everything when
+              the filter file is missing, the wrong size or out of range, or with
+              WINE_SPEAKER_SETUP=stereo, and sound is still taken
+These need outputs that add up to more than two channels (any second output will do); without
+them the setup cases are skipped and say so.
+
+With --loopback, also where the sound goes. Virtual devices that loop their output back to
+their input (Microsoft Teams Audio, Steam Streaming Speakers and the like; two or more) stand
+in for an interface and for headphones; the probe plays a quiet tone to them and audio-switch
+listens on their inputs:
+  route       the stereo the unnamed device is offered arrives on its first two channels, and
+              on its preferred stereo pair when that is channels 3 and 4; with
+              WINE_SPEAKER_SETUP=surround every channel gets sound (what #91 heard)
+  rendered    headphone surround plays a rear-left and a side-right channel through that
+              position's filters for each ear (a test filter file with a different level per
+              ear), and the bass channel equally in both
+The tone goes only to those virtual devices, never to the speakers. Listening needs the
+microphone permission of the program that runs the test (macOS asks once).
+
+Otherwise plays silence only and never opens a microphone. Switches the Mac's default output and input
 for a few seconds at a time and restores both at the end. Needs Rosetta, a Mac with
 built-in speakers and microphone, and Wine outside the command sandbox; no game, account or
 Battle.net. Wine's server for the scratch root is stopped at exit.
@@ -29,6 +55,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import threading
 import time
@@ -36,6 +63,25 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = 'org.recall.test.audio-devices.'
 SPEAKERS, MICROPHONE = 'BuiltInSpeakerDevice', 'BuiltInMicrophoneDevice'
+# The driver's filter file (coreaudio.c, struct surround_baked): its positions, in order.
+POSITIONS = ['C', 'FLC', 'FRC', 'FL', 'FR', 'SL', 'SR', 'S5L', 'S5R', 'BL', 'BR', 'BC']
+TAPS = 304
+STEREO, SURROUND_71 = 0x3, 0x63f
+
+
+def write_filters(path, ears=None, tail_lp=6000.0, short=False):
+    """A filter file that passes each position straight through, at a level per ear (EARS:
+    {position: (left, right)}, default 1 and 1), with no reverb tail: what arrives at each ear
+    then says which position's filters a channel was played through."""
+    ears = ears or {}
+    data = b'SDSURR1\0' + struct.pack('<3I', 48000, TAPS, len(POSITIONS))
+    data += struct.pack('<12f', *([1.0] * len(POSITIONS)))
+    data += struct.pack('<5f', 0.25, 0.0, 0.4, tail_lp, 5.0)   # bass gain; tail level, time, damping, start
+    for name in POSITIONS:
+        for level in ears.get(name, (1.0, 1.0)):
+            data += struct.pack(f'<{TAPS}f', level, *([0.0] * (TAPS - 1)))
+    path.write_bytes(data[:-4] if short else data)
+    return path
 
 
 def main():
@@ -45,6 +91,9 @@ def main():
     p.add_argument('--root', type=Path, required=True, help='new scratch folder outside the checkout')
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--other-output', help='UID of a second real output device (default: the first one found)')
+    p.add_argument('--loopback', action='store_true',
+                   help='also play a quiet tone to virtual loopback devices and listen where it arrives '
+                        '(needs microphone permission for the program running this)')
     a = p.parse_args()
     root, out = a.root.resolve(), a.output.resolve()
     if root.is_relative_to(ROOT) or root.exists():
@@ -71,7 +120,7 @@ def main():
                                     and d['transport'] not in ('grup', 'virt')), None)
     defaults = mac('defaults')[0]
     contract = json.loads((ROOT / 'docs/candidate-parity-contract.json').read_text())['environment']
-    results, checks = {}, {}
+    results, checks, skipped = {}, {}, []
 
     def environment(engine, extra=None):
         env = dict(contract, PATH='/usr/bin:/bin:/usr/sbin:/sbin', HOME=str(root / 'home'), USER='player',
@@ -81,13 +130,13 @@ def main():
         env.update(extra or {})
         return env
 
-    def case(name, engine, mode, seconds, steps, extra=None):
+    def case(name, engine, mode, seconds, steps, extra=None, arguments=()):
         """Runs the probe for SECONDS while STEPS ([(at, label, function)]) run; returns its lines."""
         env = environment(engine, extra)
         subprocess.run([str(engine / 'bin/wineserver'), '-w'], env=env, timeout=60)
         log = (out / f'{name}.jsonl').open('w')
         start = time.monotonic()
-        proc = subprocess.Popen([str(engine / 'bin/wine'), str(probe), mode, str(seconds)], env=env, cwd=root,
+        proc = subprocess.Popen([str(engine / 'bin/wine'), str(probe), mode, str(seconds), *map(str, arguments)], env=env, cwd=root,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         lines = []
 
@@ -237,6 +286,125 @@ def main():
         mac('set-default', 'input', MICROPHONE)
         mac('destroy', mic)
 
+        # speaker setup and headphone surround: the format Wine offers for the default output.
+        outputs = [d for d in mac('list') if d['out'] and d['transport'] != 'grup']
+        loops = [d for d in outputs if d['transport'] == 'virt' and d['in'] >= d['out'] == 2]
+        # Silent outputs when there are enough of them; the speakers only ever get silence.
+        members = loops if sum(d['out'] for d in loops) > 2 else outputs
+        total = sum(d['out'] for d in members)
+        interface, interface_name = PREFIX + 'interface', 'Recall Test Interface'
+        speakers_name = name_of(SPEAKERS)
+        files = root / 'surround'
+        files.mkdir()
+        filters = write_filters(files / 'filters.sdsurr', {'BL': (1.0, 0.5), 'SR': (0.25, 1.0)})
+        surround_on = {'WINE_HEADPHONE_SURROUND': '1', 'WINE_HEADPHONE_SURROUND_FILTERS': str(filters)}
+
+        def marks(name, lines):
+            path = files / name
+            path.write_text(''.join(f'{uid}\t{mark}\n' for uid, mark in lines))
+            return {'WINE_HEADPHONE_OUTPUTS': str(path)}
+
+        def offered(name, extra, output, steps=(), mode='follow', seconds=4, arguments=()):
+            """The format the probe was offered on the output named OUTPUT ((channels, mask)),
+            whether sound was taken, and the case's lines. The probe opens that output by name:
+            the Mac's default stays where it is (virtual devices can't be the default), and a tone
+            can never reach another output."""
+            lines = case(name, engine, mode, seconds, list(steps), extra=extra, arguments=(output, *arguments))
+            first = next((l for l in lines if l.get('event') == 'playing' and l.get('name') == output), {})
+            took = bool(first) and any(l.get('event') == 'report' and l['taken'] > 0 for l in lines)
+            return (first.get('channels'), first.get('mask')), took, lines
+
+        if total > 2:
+            mac('create', interface, interface_name, *[d['uid'] for d in members])
+            fmt, took, _ = offered('setup-auto', None, interface_name)
+            checks[f'setup: {total} channels without speaker names are offered as stereo'] = fmt == (2, STEREO) and took
+            fmt, took, _ = offered('setup-surround', {'WINE_SPEAKER_SETUP': 'surround'}, interface_name)
+            checks['setup: WINE_SPEAKER_SETUP=surround offers them all, as before'] = (
+                (fmt[0] == total if total in (4, 6, 8) else (fmt[0] or 0) > 2) and took)
+            fmt, took, _ = offered('setup-stereo', {'WINE_SPEAKER_SETUP': 'stereo'}, interface_name)
+            checks['setup: WINE_SPEAKER_SETUP=stereo offers stereo'] = fmt == (2, STEREO) and took
+            fmt, took, _ = offered('setup-interface-surround-on', dict(surround_on, **marks('interface.tsv', [(interface, 'headphones')])), interface_name)
+            checks['setup: headphone surround leaves a device with more than two channels alone'] = fmt == (2, STEREO) and took
+        else:
+            skipped.append('setup: needs outputs that add up to more than two channels (connect any second output)')
+
+        fmt, took, _ = offered('headphones-marked', dict(surround_on, **marks('yes.tsv', [(SPEAKERS, 'headphones')])), speakers_name)
+        checks['headphones: a stereo output marked as headphones is offered as 7.1 and takes sound'] = fmt == (8, SURROUND_71) and took
+        # The filters the app ships: baked from app/Resources/Surround/fitted.json as build_native_app.py does.
+        preview, fitted = files / 'surround_preview', files / 'fitted.sdsurr'
+        subprocess.run(['/usr/bin/clang', '-O2', '-I', str(ROOT / 'scripts'), str(ROOT / 'scripts/surround_preview.c'),
+                        '-framework', 'AudioToolbox', '-o', str(preview)], check=True)
+        knobs = [f'{name}={value}' for name, value in json.loads((ROOT / 'app/Resources/Surround/fitted.json').read_text()).items()]
+        subprocess.run([str(preview), str(ROOT / 'app/Resources/Surround/kemar.head'), *knobs, f'--bake={fitted}'], check=True, capture_output=True)
+        fmt, took, _ = offered('headphones-fitted', dict(marks('yes.tsv', [(SPEAKERS, 'headphones')]), WINE_HEADPHONE_SURROUND='1',
+                                                         WINE_HEADPHONE_SURROUND_FILTERS=str(fitted)), speakers_name)
+        checks['headphones: the fitted filters the app bakes are loaded (7.1 offered, sound taken)'] = fmt == (8, SURROUND_71) and took
+        fmt, took, _ = offered('headphones-not', dict(surround_on, **marks('no.tsv', [(SPEAKERS, 'not-headphones')])), speakers_name)
+        checks['headphones: one marked as not headphones stays stereo'] = fmt == (2, STEREO) and took
+        fmt, took, _ = offered('headphones-unmarked', dict(surround_on, **marks('none.tsv', [('SomeOtherDevice', 'headphones')])), speakers_name)
+        checks['headphones: the Mac\'s speakers, unmarked, stay stereo'] = fmt == (2, STEREO) and took
+        yes = marks('yes.tsv', [(SPEAKERS, 'headphones')])
+        fmt, took, _ = offered('headphones-off', yes, speakers_name)
+        checks['headphones: without WINE_HEADPHONE_SURROUND nothing changes'] = fmt == (2, STEREO) and took
+        for label, path in (('missing', files / 'absent.sdsurr'),
+                            ('the wrong size', write_filters(files / 'short.sdsurr', short=True)),
+                            ('out of range', write_filters(files / 'range.sdsurr', tail_lp=-6000.0))):
+            fmt, took, _ = offered('headphones-filters-' + label.split()[-1], dict(
+                yes, WINE_HEADPHONE_SURROUND='1', WINE_HEADPHONE_SURROUND_FILTERS=str(path)), speakers_name)
+            checks[f'headphones: a filter file that is {label} leaves stereo, and sound is taken'] = fmt == (2, STEREO) and took
+        fmt, took, _ = offered('headphones-setup-stereo', dict(surround_on, WINE_SPEAKER_SETUP='stereo', **yes), speakers_name)
+        checks['headphones: WINE_SPEAKER_SETUP=stereo turns headphone surround off'] = fmt == (2, STEREO) and took
+
+        # where the sound goes: a quiet tone to loopback devices, heard on their inputs.
+        if a.loopback and len(loops) >= 2:
+            loops = loops[:4]
+            uids = [d['uid'] for d in loops]
+            level = 0.01 / 2 ** 0.5   # RMS of the tone on channel 0
+
+            def heard_at(lines):
+                found = next((l['result'] for l in lines if l.get('step') == 'listen'), [])
+                return [row.get('rms', []) + [0, 0] for row in found] or [[0, 0]] * len(uids)
+
+            def listen():
+                return (2.0, 'listen', lambda: mac('listen', '1.5', *uids))
+
+            def about(value, expected):
+                return abs(value - expected) <= 0.15 * expected
+
+            mac('destroy', interface)
+            mac('create', interface, interface_name, *uids)
+            fmt, took, lines = offered('route-auto', None, interface_name, [listen()], 'tone', 5)
+            rms = heard_at(lines)
+            checks['route: stereo arrives on the unnamed device\'s first two channels only'] = (
+                fmt == (2, STEREO) and about(rms[0][0], level) and about(rms[0][1], 2 * level)
+                and all(max(r[:2]) < level / 20 for r in rms[1:]))
+            mac('stereo-pair', interface, '3', '4')
+            fmt, took, lines = offered('route-pair', None, interface_name, [listen()], 'tone', 5)
+            rms = heard_at(lines)
+            checks['route: and on its preferred stereo pair when that is channels 3 and 4'] = (
+                fmt == (2, STEREO) and about(rms[1][0], level) and about(rms[1][1], 2 * level)
+                and all(max(r[:2]) < level / 20 for i, r in enumerate(rms) if i != 1))
+            mac('stereo-pair', interface, '1', '2')
+            fmt, took, lines = offered('route-surround', {'WINE_SPEAKER_SETUP': 'surround'}, interface_name, [listen()], 'tone', 5)
+            rms = heard_at(lines)
+            checks['route: WINE_SPEAKER_SETUP=surround puts sound on every channel (what #91 heard)'] = (
+                (fmt[0] or 0) > 2 and all(min(r[:2]) > level / 2 for r in rms[:(fmt[0] or 0) // 2]))
+            mac('destroy', interface)
+
+            # headphone surround, rendered: one channel at a time through its position's filters.
+            phones = uids[0]
+            uids = [phones]
+            on = dict(surround_on, **marks('loop.tsv', [(phones, 'headphones')]))
+            tone = 0.02 / 2 ** 0.5
+            for channel, position, left, right in ((4, 'rear left', 1.0, 0.5), (7, 'side right', 0.25, 1.0), (3, 'bass', 0.25, 0.25)):
+                fmt, took, lines = offered(f'rendered-{channel}', on, loops[0]['name'], [listen()], 'tone', 5, (channel,))
+                rms = heard_at(lines)[0]
+                checks[f'rendered: the {position} channel reaches each ear through its own filter'] = (
+                    fmt == (8, SURROUND_71) and about(rms[0], left * tone) and about(rms[1], right * tone))
+        elif a.loopback:
+            skipped.append('route, rendered: need two or more virtual loopback outputs (Microsoft Teams Audio, Steam Streaming Speakers, ...)')
+        mac('destroy', interface)
+
         if a.control:
             control = a.control.resolve()
             subprocess.run([str(engine / 'bin/wineserver'), '-k'], env=env, timeout=60)
@@ -258,6 +426,8 @@ def main():
 
     for name, ok in checks.items():
         print(('PASS ' if ok else 'FAIL ') + name)
+    for note in skipped:
+        print('SKIP ' + note)
     return 0 if checks and all(checks.values()) else 1
 
 

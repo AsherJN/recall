@@ -1,28 +1,30 @@
-/* Headphone surround's live preview: macSteam › Experimental › Headphone surround › Settings…
- * (SurroundSettings.swift, docs/SURROUND.md). Shipped as Contents/Helpers/surround_preview.
+/* Headphone surround's live preview and the bake of the filters Wine plays, from SteamDriver by
+ * @Seglats (Recall PR #89). Shipped as Contents/Helpers/surround_preview (SurroundSettings.swift).
  *
- * The fitted model itself (scripts/surround_fit/render2.c: the head table reshaped by the knobs,
- * minimum-phase filters, group gains, reverb tail), played on the Mac's output with an AudioQueue,
- * so a changed knob is heard at once. Save bakes the knobs into the file Wine's driver loads for
- * games (wine-coreaudio-headphone-surround-settings.patch): the same filters, gains and tail.
+ * The fitted model itself (surround_model.h: the head table reshaped by the knobs, minimum-phase
+ * filters, group gains, reverb tail), played on the Mac's output with an AudioQueue, so a changed
+ * knob is heard at once. A bake writes the knobs as the file Wine's Core Audio driver loads for
+ * games (WINE_HEADPHONE_SURROUND_FILTERS, patches/wine-audio-devices.patch): the same filters,
+ * gains and tail. build_native_app.py bakes app/Resources/Surround/fitted.json into the app that way.
  *
  *   surround_preview HEAD [knob=value ...] [--bake=PATH]
- *     HEAD: the head table (scripts/surround/kemar.head)
- *     --bake=PATH: only bake PATH and exit, without playing (tests)
+ *     HEAD: the head table (app/Resources/Surround/kemar.head)
+ *     --bake=PATH: only bake PATH and exit, without playing (the app build, tests)
  *
  * The test is a short knock made here (test_sound), repeated around the listener
  * (surround_signal.h); no recording is shipped.
  *
  * Standard input: "play", "pause", "seek S", "gain X" (0-1), "surround 1|0" (0: the plain stereo mix
- * a game makes without headphone surround, as Wine's Off), "set knob=value ...", "file PATH" (a WAV,
- * 3 to 8 channels or stereo), "test" (back to the knock test), "bake PATH", "quit".
+ * a game makes without headphone surround), "set knob=value ...", "file PATH" (a WAV, 3 to 8
+ * channels or stereo), "test" (back to the knock test), "bake PATH", "quit". It also ends when
+ * standard input closes.
  * Standard output: "length S", "ready", "time S" (four times a second), "hit DEGREES PATTERN",
- * "file CHANNELS RATE SECONDS", "end" (played to the end), "baked PATH", "error TEXT".
+ * "file CHANNELS RATE SECONDS", "end" (played to the end), "baked PATH", and "error WORD ..." with
+ * head, knob NAME, bake, memory, output, or file and why (cannot_open, not_wav, no_audio,
+ * unsupported_format, too_big).
  *
  * Build: clang -O2 -I scripts scripts/surround_preview.c -framework AudioToolbox -o surround_preview */
-#define main render2_main
-#include "surround_fit/render2.c"
-#undef main
+#include "surround_model.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -54,7 +56,7 @@ static void say(const char *fmt, ...)
     fflush(stdout);
 }
 
-/* ---- WAV files, mapped to 7.1 (FL FR FC LFE BL BR SL SR) at 48 kHz ---- */
+/* ---- WAV files (a recording of the player's own to listen to), mapped to 7.1 (FL FR FC LFE BL BR SL SR) at 48 kHz ---- */
 static int channel_71(uint32_t bit)
 {
     switch (bit) {
@@ -80,7 +82,7 @@ static float sample_at(const unsigned char *p, int bytes, int is_float)
     }
 }
 
-/* The whole file as 7.1 at 48 kHz; NULL with *why set when it can't be read. */
+/* The whole file as 7.1 at 48 kHz; NULL with *why set to a word for the reason when it can't be read. */
 static float *load_wav(const char *path, unsigned long long *frames_out, int *channels_out, int *rate_out, int *five_one_out, const char **why)
 {
     FILE *f = fopen(path, "rb");
@@ -91,12 +93,12 @@ static float *load_wav(const char *path, unsigned long long *frames_out, int *ch
     unsigned long long frames, n, i;
     double step, pos;
 
-    *why = "the file can't be opened";
+    *why = "cannot_open";
     if (!f) return NULL;
-    *why = "not a WAV file";
+    *why = "not_wav";
     if (fread(head, 1, 12, f) != 12 || memcmp(head, "RIFF", 4) || memcmp(head + 8, "WAVE", 4)) { fclose(f); return NULL; }
     for (;;) {
-        if (fread(chunk, 1, 8, f) != 8) { *why = "no audio data in the file"; fclose(f); return NULL; }
+        if (fread(chunk, 1, 8, f) != 8) { *why = "no_audio"; fclose(f); return NULL; }
         size = chunk[4] | chunk[5] << 8 | chunk[6] << 16 | (uint32_t)chunk[7] << 24;
         if (!memcmp(chunk, "fmt ", 4)) {
             if (fread(fmt, 1, size < sizeof(fmt) ? size : sizeof(fmt), f) < 16) { fclose(f); return NULL; }
@@ -116,7 +118,7 @@ static float *load_wav(const char *path, unsigned long long *frames_out, int *ch
         mask = fmt[20] | fmt[21] << 8 | fmt[22] << 16 | (uint32_t)fmt[23] << 24;
         is_float = fmt[24] == 3;
     }
-    *why = "unsupported WAV format (16, 24 or 32 bits, up to 18 channels)";
+    *why = "unsupported_format";   /* 16, 24 or 32 bits, up to 18 channels */
     if (!rate || !channels || channels > 18 || align != channels * bytes || (is_float ? bytes != 4 : (bytes < 2 || bytes > 4))) { fclose(f); return NULL; }
     if (!mask) mask = channels == 1 ? 0x4 : channels == 2 ? 0x3 : channels == 4 ? 0x33 : channels == 6 ? 0x3F : channels == 8 ? 0x63F : 0;
     for (c = 0; c < (int)channels; c++) {
@@ -124,7 +126,7 @@ static float *load_wav(const char *path, unsigned long long *frames_out, int *ch
         if (bit) { map[c] = channel_71(bit); bit <<= 1; } else map[c] = c < 8 ? c : -2;
     }
     frames = size / align;
-    *why = "the file is too big to preview";
+    *why = "too_big";
     if (frames > (unsigned long long)RATE * 60 * 30 || !(data = malloc(frames * align))) { fclose(f); return NULL; }
     frames = fread(data, align, frames, f);
     fclose(f);
@@ -134,6 +136,7 @@ static float *load_wav(const char *path, unsigned long long *frames_out, int *ch
     for (i = 0, pos = 0; i < n; i++, pos += step) {
         unsigned long long j = (unsigned long long)pos;
         float t = (float)(pos - j);
+        if (j >= frames) { n = i; break; }
         for (c = 0; c < (int)channels; c++) {
             float a = sample_at(data + j * align + c * bytes, bytes, is_float);
             float b = j + 1 < frames ? sample_at(data + (j + 1) * align + c * bytes, bytes, is_float) : a;
@@ -313,30 +316,30 @@ int main(int argc, char **argv)
     const char *bake_only = NULL;
 
     if (argc < 2) { fprintf(stderr, "usage: surround_preview HEAD [knob=value ...] [--bake=PATH]\n"); return 2; }
-    if (!load_head(argv[1])) { say("error the head table can't be read"); return 1; }
+    if (!load_head(argv[1])) { say("error head"); return 1; }
     for (i = 2; i < argc; i++) {
         char *eq = strchr(argv[i], '=');
         if (!strncmp(argv[i], "--bake=", 7)) { bake_only = argv[i] + 7; continue; }
-        if (eq) { *eq = 0; if (!set_knob(argv[i], (float)atof(eq + 1))) { say("error no knob %s", argv[i]); return 1; } }
+        if (eq) { *eq = 0; if (!set_knob(argv[i], (float)atof(eq + 1))) { say("error knob %s", argv[i]); return 1; } }
     }
     if (bake_only) {                     /* tests and scripts: bake and leave, no audio */
         configure();
-        if (!bake(bake_only)) { say("error the settings couldn't be saved"); return 1; }
+        if (!bake(bake_only)) { say("error bake"); return 1; }
         say("baked %s", bake_only);
         return 0;
     }
-    if (!(clip = test_sound(&clip_frames))) { say("error the test sound couldn't be made"); return 1; }
+    if (!(clip = test_sound(&clip_frames))) { say("error memory"); return 1; }
     use_test();
     configure_for_source();
     say("length %.1f", (double)total / RATE);
 
-    if (AudioQueueNewOutput(&fmt, callback, NULL, NULL, NULL, 0, &q)) { say("error no audio output"); return 1; }
+    if (AudioQueueNewOutput(&fmt, callback, NULL, NULL, NULL, 0, &q)) { say("error output"); return 1; }
     for (i = 0; i < 3; i++) {
         AudioQueueBufferRef b;
         AudioQueueAllocateBuffer(q, BUF_FRAMES * 8, &b);
         callback(NULL, q, b);
     }
-    if (AudioQueueStart(q, NULL)) { say("error the audio output didn't start"); return 1; }
+    if (AudioQueueStart(q, NULL)) { say("error output"); return 1; }
     pthread_create(&thread, NULL, reporter, NULL);
     say("ready");
 
@@ -357,13 +360,13 @@ int main(int argc, char **argv)
             char *p = line + 4, *tok;
             while ((tok = strsep(&p, " "))) {
                 char *eq = strchr(tok, '=');
-                if (eq) { *eq = 0; if (!set_knob(tok, (float)atof(eq + 1))) say("error no knob %s", tok); }
+                if (eq) { *eq = 0; if (!set_knob(tok, (float)atof(eq + 1))) say("error knob %s", tok); }
             }
             reconfigure();
         }
         else if (!strncmp(line, "file ", 5) && arg) {
             float *data = load_wav(arg + 1, &frames, &channels, &rate, &fo, &why);
-            if (!data) { say("error %s", why); continue; }
+            if (!data) { say("error file %s", why); continue; }
             pthread_mutex_lock(&lock);
             playing = 0;
             free(source); source = data; total = frames; at_frame = 0; ended = 0; five_one = fo;
@@ -383,7 +386,7 @@ int main(int argc, char **argv)
             pthread_mutex_lock(&lock);       /* make() shares buffers with nothing the player uses, but knobs stay put */
             ok = bake(arg + 1);
             pthread_mutex_unlock(&lock);
-            if (ok) say("baked %s", arg + 1); else say("error the settings couldn't be saved");
+            if (ok) say("baked %s", arg + 1); else say("error bake");
         }
         else if (!strcmp(line, "quit")) break;
     }

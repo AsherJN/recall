@@ -39,6 +39,11 @@
      "patch": "patches/dxmt-stream-output.patch",
      "sha256": "4361f2d828b5761ea22fde36d0c02af2562f7f4a19a68e143b7ab53003f518ab",
      "applies_after": "patches/dxmt-gpu-errors.patch"
+    },
+    {
+     "patch": "patches/dxmt-session-numbers.patch",
+     "sha256": "5d424b93621c0fbabfa12fcf3c21ea418d5b96da261215cc8b5a66a115b8f576",
+     "applies_after": "patches/dxmt-stream-output.patch"
     }
    ],
    "nvapi_headers_commit": "d08488fcc82eef313b0464db37d2955709691e94",
@@ -48,7 +53,7 @@
    "url": "https://media.codeweavers.com/pub/crossover/source/crossover-sources-26.3.0.tar.gz",
    "license": "LGPL-2.1-or-later plus component notices",
    "patch": "patches/wine-v1-canvas.patch",
-   "patch_sha256": "9330cab51c59edbd5b8e992f7ba3b71b2dac7ecd2bd50bc4ad1d9cb629441eb4",
+   "patch_sha256": "33d57c155761838988d98777a7cddb1b2d00417d07b2e19ca9533221aa9b6f65",
    "additional_patch": "patches/wine-mouselook.patch",
    "additional_patch_sha256": "4e9d4ab2aff6ec38b03100d4802d2764efe1e33caf151cdb4c5de7a8dfa3dfdb",
    "additional_patch_applies_after": "patches/wine-v1-canvas.patch",
@@ -59,7 +64,7 @@
     },
     {
      "patch": "patches/wine-ntdll-syscall-log.patch",
-     "sha256": "6954daf1e96013d2508920b2999b2532e135541838958d04bb0baccab25b78a1"
+     "sha256": "cfccacd98a617d3c048b7c917d9e63ce04d4600642198879880478ca58a609fc"
     },
     {
      "patch": "patches/wine-win32u-display-log.patch",
@@ -67,39 +72,27 @@
     },
     {
      "patch": "patches/wine-winemac-activation.patch",
-     "sha256": "2cc17213ca9168a7b5fb890d97c60206443b76d2127fe7a612218198369e22fa"
+     "sha256": "c86c7c99707cbfba9adf9a8f34a1d9b896dd8ee0b4723a4a3184bee4a39325c5"
     },
     {
      "patch": "patches/wine-audio-devices.patch",
-     "sha256": "a75446af346c92362afb277cdc8d8a542629c02ad7d7512c7aaa60a42956d225"
-    },
-    {
-     "patch": "patches/wine-coreaudio-headphone-surround.patch",
-     "sha256": "0f6e4f35d5de83a689125848c14745f1c0ea4f9f583c54bdb80190d47abb4a87"
-    },
-    {
-     "patch": "patches/wine-coreaudio-surround-headphones-only.patch",
-     "sha256": "98f490ec5e2fd798b7cee3ed5e88fed82eb198fd6d314c194e94ab44b635f1eb"
+     "sha256": "e806c6a22b73032b964720252c1851f35bf42a39935fcdee8b52757d9acd667b"
     },
     {
      "patch": "patches/wine-service-security.patch",
      "sha256": "964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25"
     },
     {
-     "patch": "patches/wine-winemac-game-shortcuts.patch",
-     "sha256": "eb2c666bb28aaf40e5d7829d8429a82c83d75ee05cb506a31aa1c4a418adb887"
+     "patch": "patches/wine-media-foundation.patch",
+     "sha256": "6953a54789593481cd3396803af1fbcffb9247c33c44a757b5621df826b2251c"
     },
     {
      "patch": "patches/wine-winebus-xinput-any-pad.patch",
-     "sha256": "b6cf1700cbe8767e5a4bd7370703f8b3c6f0b041108d9b211e1b50c822020f29"
+     "sha256": "27ea571d0b9c3e1975adf48581265de1cbc4c81340cf8bdb4fed430cc6b32ecb"
     },
     {
      "patch": "patches/wine-xinput-hotplug-check.patch",
-     "sha256": "a1a8541750040ba59a83a0104fdc7ca453d19becae2dfe57323e05b23427b90d"
-    },
-    {
-     "patch": "patches/wine-media-foundation.patch",
-     "sha256": "6953a54789593481cd3396803af1fbcffb9247c33c44a757b5621df826b2251c"
+     "sha256": "939546994c058c04dda412a12f7c4e8e3be9f42e1c0ce270884418d770ef78d6"
     }
    ],
    "v1_patches_apply_after": "patches/wine-portable-directory-boolean.patch and Soju's ncrypt-persisted-keys.patch"
@@ -171,7 +164,7 @@
   },
   {
    "path": "patches/wine-v1-canvas.patch",
-   "sha256": "9330cab51c59edbd5b8e992f7ba3b71b2dac7ecd2bd50bc4ad1d9cb629441eb4"
+   "sha256": "33d57c155761838988d98777a7cddb1b2d00417d07b2e19ca9533221aa9b6f65"
   },
   {
    "path": "patches/wine-mouselook.patch",
@@ -203,7 +196,7 @@
   },
   {
    "path": "patches/wine-ntdll-syscall-log.patch",
-   "sha256": "6954daf1e96013d2508920b2999b2532e135541838958d04bb0baccab25b78a1"
+   "sha256": "cfccacd98a617d3c048b7c917d9e63ce04d4600642198879880478ca58a609fc"
   },
   {
    "path": "patches/wine-win32u-display-log.patch",
@@ -211,39 +204,45 @@
   },
   {
    "path": "patches/wine-winemac-activation.patch",
-   "sha256": "2cc17213ca9168a7b5fb890d97c60206443b76d2127fe7a612218198369e22fa"
+   "sha256": "c86c7c99707cbfba9adf9a8f34a1d9b896dd8ee0b4723a4a3184bee4a39325c5"
   },
   {
    "path": "patches/wine-audio-devices.patch",
-   "sha256": "a75446af346c92362afb277cdc8d8a542629c02ad7d7512c7aaa60a42956d225"
-  },
-  {
-   "path": "patches/wine-coreaudio-headphone-surround.patch",
-   "sha256": "0f6e4f35d5de83a689125848c14745f1c0ea4f9f583c54bdb80190d47abb4a87"
-  },
-  {
-   "path": "patches/wine-coreaudio-surround-headphones-only.patch",
-   "sha256": "98f490ec5e2fd798b7cee3ed5e88fed82eb198fd6d314c194e94ab44b635f1eb"
+   "sha256": "e806c6a22b73032b964720252c1851f35bf42a39935fcdee8b52757d9acd667b"
   },
   {
    "path": "patches/wine-service-security.patch",
    "sha256": "964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25"
   },
   {
-   "path": "patches/wine-winemac-game-shortcuts.patch",
-   "sha256": "eb2c666bb28aaf40e5d7829d8429a82c83d75ee05cb506a31aa1c4a418adb887"
+   "path": "patches/wine-media-foundation.patch",
+   "sha256": "6953a54789593481cd3396803af1fbcffb9247c33c44a757b5621df826b2251c"
   },
   {
    "path": "patches/wine-winebus-xinput-any-pad.patch",
-   "sha256": "b6cf1700cbe8767e5a4bd7370703f8b3c6f0b041108d9b211e1b50c822020f29"
+   "sha256": "27ea571d0b9c3e1975adf48581265de1cbc4c81340cf8bdb4fed430cc6b32ecb"
   },
   {
    "path": "patches/wine-xinput-hotplug-check.patch",
-   "sha256": "a1a8541750040ba59a83a0104fdc7ca453d19becae2dfe57323e05b23427b90d"
-  },
-  {
-   "path": "patches/wine-media-foundation.patch",
-   "sha256": "6953a54789593481cd3396803af1fbcffb9247c33c44a757b5621df826b2251c"
+   "sha256": "939546994c058c04dda412a12f7c4e8e3be9f42e1c0ce270884418d770ef78d6"
   }
- ]
+ ],
+ "fex_engine": {
+  "inputs": "docs/fex-engine-inputs.json",
+  "build": "scripts/build_fex_engine.py",
+  "assemble": "scripts/assemble_fex_runtime.py",
+  "patches": [
+   "patches/wine12-mac-port.patch",
+   "patches/wine12-recall.patch",
+   "patches/fex-mac-port.patch",
+   "patches/fex-recall.patch",
+   "patches/fex-buffer-recheck.patch",
+   "patches/fex-cache-full.patch",
+   "patches/dxmt-arm64ec-build.patch",
+   "patches/dxmt-shader-list-growth.patch",
+   "patches/dxmt-fullscreen-query.patch",
+   "patches/dxmt-encoder-hold.patch",
+   "patches/dxmt-staging-blocks.patch"
+  ]
+ }
 }

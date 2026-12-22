@@ -354,6 +354,21 @@ class NativeSetup(unittest.TestCase):
         finally:
             subprocess.run(['hdiutil','detach',str(mount)],check=True,capture_output=True)
 
+    def test_real_two_gigabyte_filesystem_installs_and_verifies(self):
+        # Through 1.6.7 an engine install asked for 6 GiB free; an engine unpacks to about 0.65 GiB.
+        image=self.base/'roomy.sparseimage';mount=self.base/'roomy-volume'
+        subprocess.run(['hdiutil','create','-size','2g','-fs','APFS','-type','SPARSE',
+                        '-volname','OW2 Setup Room Test',str(image)],check=True,capture_output=True)
+        subprocess.run(['hdiutil','attach','-nobrowse','-mountpoint',str(mount),str(image)],check=True,capture_output=True)
+        try:
+            free=os.statvfs(mount);free=free.f_bavail*free.f_frsize
+            self.assertTrue(1<<30 < free < 3<<30,free)
+            self.root=mount/'Overwatch2Mac'
+            archive,digest=self.archive()
+            self.call('install-runtime','--archive',archive,'--sha256',digest,'--version','v1');self.call('verify')
+        finally:
+            subprocess.run(['hdiutil','detach',str(mount)],check=True,capture_output=True)
+
     def volume(self,filesystem,name):
         image=self.base/(name+'.sparseimage');mount=self.base/name
         subprocess.run(['hdiutil','create','-size','128m','-fs',filesystem,'-type','SPARSE',
@@ -609,6 +624,165 @@ class NativeSetup(unittest.TestCase):
         events=self.call('move','--to',target)
         self.addCleanup(shutil.rmtree,events[-1]['trashed'],ignore_errors=True)
         self.assertMoved(before,target,events)
+
+
+    # clone-installation (QA builds, portable_clone.h): a copy that shares the installation's bytes.
+    def physical(self,path):
+        """Where a file's first byte sits on the drive: the same place for a clone and its original."""
+        import struct
+        with open(path,'rb') as handle:
+            try:reply=fcntl.fcntl(handle.fileno(),49,struct.pack('=Iqq',0,0,0))  # F_LOG2PHYS
+            except OSError:return None
+        return struct.unpack('=Iqq',reply)[2]
+
+    def lived_in(self):
+        game=self.installation(files=3)
+        for name,content in [('logs/sessions/20260101T000000Z/session.json','{}'),('runs/20260101T000001Z.json','{}'),('tmp/part','x'),
+                             ('pipeline-staging/pack','x'),('controller-check/prefix/system.reg','x'),('shortcuts-taken/1','x'),
+                             ('cache/monitor.pid','123'),('cache/preparing.json','{}'),('launch-monitor.lock',''),('dxmt.conf','d3d11.x = 1\n'),
+                             ('home/Documents/note.txt','mine'),('settings-backup/Settings_v0.ini','kept')]:
+            (self.root/name).parent.mkdir(parents=True,exist_ok=True);(self.root/name).write_text(content)
+        state=json.loads((self.root/'state.json').read_text());state['log_session']='20260101T000000Z'
+        (self.root/'state.json').write_text(json.dumps(state))
+        return game
+
+    def outside_logs(self,folder):
+        # The worker writes its own query log under logs/, as every status check does.
+        return {name:value for name,value in self.snapshot(folder).items() if name!='logs' and not name.startswith('logs/')}
+
+    def test_a_copy_shares_the_installation_and_starts_with_no_session_of_its_own(self):
+        game=self.lived_in();source=self.root;before=self.outside_logs(source)
+        target=self.base/'Recall Keyboard QA'/'Overwatch2Mac'
+        events=self.call('clone-installation','--to',target)
+        done=events[-1]
+        self.assertEqual((done['stage'],done['replaced'],done['seeded']),('installation_cloned',False,[]))
+        self.assertTrue(Path(done['root']).samefile(target));self.assertGreater(done['files'],10)
+        progress=[e for e in events if e['stage']=='clone_progress']
+        self.assertEqual((progress[-1]['copied'],progress[-1]['name']),(progress[-1]['total'],''))
+        self.assertIn('environment',[e['name'] for e in progress])
+        self.assertEqual([e for e in events if e['stage']=='clone_problem'],[])
+        # The installation is as it was.
+        self.assertEqual(self.outside_logs(source),before)
+        after=self.snapshot(target)
+        left_out=('logs','runs','tmp','pipeline-staging','controller-check','shortcuts-taken','cache/monitor.pid','launch-monitor.lock','setup.lock')
+        for name,value in before.items():
+            if name=='state.json' or any(name==gone or name.startswith(gone+'/') for gone in left_out):continue
+            self.assertEqual(after.get(name),value,name)
+        for gone in left_out:self.assertNotIn(gone,after,gone)
+        self.assertFalse(Path(str(target)+'.copying').exists());self.assertFalse((target/'.recall-installation-copying').exists())
+        tag=json.loads((target/'.recall-installation-copy').read_text())
+        self.assertTrue(Path(tag['from']).samefile(source));self.assertEqual(tag['schema'],1)
+        state=json.loads((target/'state.json').read_text())
+        self.assertEqual((state.get('log_session'),state['onboarding_complete'],state['stage']),(None,True,'battlenet_started'))
+        self.assertEqual(json.loads((source/'state.json').read_text())['log_session'],'20260101T000000Z')
+        # Links as they were, byte for byte; modes, times and attributes kept.
+        self.assertEqual(os.readlink(target/'environment'/'dosdevices'/'z:'),'/')
+        self.assertEqual(os.readlink(os.fsencode(target/'environment'/'dosdevices'/'g:')),b'/Volumes/\xff\xfe')
+        copied=target/game.relative_to(source)
+        self.assertEqual(subprocess.run(['xattr','-p','org.example.kept',str(copied/'data.bin')],capture_output=True,text=True).stdout.strip(),'value')
+        # The bytes are shared, not copied; either side can then change without the other.
+        places=(self.physical(game/'data.bin'),self.physical(copied/'data.bin'))
+        if None not in places:self.assertEqual(*places)
+        original=(game/'data.bin').read_bytes()
+        with open(copied/'data.bin','r+b') as handle:handle.write(b'changed in the copy')
+        (source/'cache'/'shaders'/'learned.bin').write_bytes(b'changed in the installation')
+        self.assertEqual((game/'data.bin').read_bytes(),original)
+        self.assertNotEqual((target/'cache'/'shaders'/'learned.bin').read_bytes(),b'changed in the installation')
+        # The worker takes the copy for a data folder of its own.
+        self.root=target
+        self.assertTrue(self.call('status')[-1]['state']['onboarding_complete'])
+        self.assertEqual((target/'.overwatch-2-mac-owner').read_text(),'ow2-native-setup-v1\n')
+
+    def test_a_copy_is_refused_where_it_cannot_be_made_and_nothing_is_left(self):
+        self.lived_in();source=self.root;before=self.outside_logs(source)
+        def refused(target,code,*args):
+            self.assertEqual(self.call('clone-installation','--to',target,*args,success=False)[-1]['code'],code)
+            self.assertEqual(self.outside_logs(source),before)
+            self.assertFalse(Path(str(target)+'.copying').exists())
+        refused(source,'clone_target_inside_source')
+        refused(source/'cache'/'Overwatch2Mac','clone_target_inside_source')
+        refused(source.parent,'clone_target_inside_source')
+        refused(self.base/'No'/'Such'/'Overwatch2Mac','clone_target_unavailable');self.assertFalse((self.base/'No').exists())
+        # The player's own folder, or an installation, is never replaced: only a copy this worker made.
+        personal=self.base/'Personal'/'Overwatch2Mac';personal.mkdir(parents=True);(personal/'notes.txt').write_text('keep')
+        refused(personal,'clone_target_not_a_copy');refused(personal,'clone_target_not_a_copy','--replace','1')
+        self.assertEqual((personal/'notes.txt').read_text(),'keep')
+        other=self.base/'Other'/'Overwatch2Mac';other.mkdir(parents=True);(other/'.overwatch-2-mac-owner').write_text('ow2-native-setup-v1\n')
+        refused(other,'clone_target_not_a_copy','--replace','1')
+        # A folder named like an unfinished copy that this worker did not make.
+        foreign=self.base/'Mine'/'Overwatch2Mac.copying';foreign.mkdir(parents=True);(foreign/'mine.txt').write_text('keep')
+        self.assertEqual(self.call('clone-installation','--to',self.base/'Mine'/'Overwatch2Mac',success=False)[-1]['code'],'clone_target_in_use')
+        self.assertEqual((foreign/'mine.txt').read_text(),'keep')
+        # Another volume cannot share the bytes, so nothing is copied there the long way.
+        apfs=self.volume('APFS','Copy Elsewhere')
+        refused(apfs/'Overwatch2Mac','clone_not_same_volume');refused(apfs/'New'/'Overwatch2Mac','clone_not_same_volume')
+        self.assertEqual([p.name for p in apfs.iterdir() if not p.name.startswith('.')],[])
+        # While a monitor or a shader preparation runs in the installation: refused, and the folder
+        # made for the copy does not stay.
+        target=self.base/'Recall Keyboard QA'/'Overwatch2Mac'
+        with open(source/'launch-monitor.lock','r+') as held:
+            fcntl.flock(held,fcntl.LOCK_EX)
+            refused(target,'session_running')
+        self.assertFalse(target.parent.exists())
+        # A folder that is no installation.
+        self.root=self.base/'Empty'/'Overwatch2Mac';self.root.parent.mkdir();self.call('status')
+        self.assertEqual(self.call('clone-installation','--to',target,success=False)[-1]['code'],'clone_source_missing')
+        self.assertFalse(target.parent.exists())
+
+    def test_replacing_a_copy_swaps_in_a_new_one_and_only_ever_a_copy(self):
+        self.lived_in();source=self.root
+        target=self.base/'Recall Keyboard QA'/'Overwatch2Mac'
+        self.call('clone-installation','--to',target)
+        self.assertEqual(self.call('clone-installation','--to',target,success=False)[-1]['code'],'clone_target_exists')
+        # The copy was used: a session of its own, a file of its own. The installation moved on too.
+        for name in ('logs/sessions/20260202T000000Z/session.json','runs/20260202T000001Z.json','cache/only-in-the-copy'):
+            (target/name).parent.mkdir(parents=True,exist_ok=True);(target/name).write_text('{}')
+        (target/'launch-monitor.lock').write_text('');(source/'cache'/'new-in-the-installation').write_text('new')
+        # Nothing may run in the copy that is about to go.
+        with open(target/'launch-monitor.lock','r+') as held:
+            fcntl.flock(held,fcntl.LOCK_EX)
+            self.assertEqual(self.call('clone-installation','--to',target,'--replace','1',success=False)[-1]['code'],'clone_target_running')
+        self.assertTrue((target/'cache'/'only-in-the-copy').exists())
+        # What an earlier replacement left behind is cleared first.
+        stale=Path(str(target)+'.replaced');stale.mkdir();(stale/'.recall-installation-copy').write_text('{}');(stale/'old').write_text('x')
+        done=self.call('clone-installation','--to',target,'--replace','1')[-1]
+        self.assertEqual((done['stage'],done['replaced']),('installation_cloned',True))
+        self.assertTrue((target/'cache'/'new-in-the-installation').exists());self.assertFalse((target/'cache'/'only-in-the-copy').exists())
+        self.assertFalse((target/'runs').exists());self.assertFalse((target/'logs'/'sessions').exists())
+        self.assertFalse(stale.exists());self.assertFalse(Path(str(target)+'.copying').exists())
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()),['Overwatch2Mac'])
+
+    def test_a_copy_takes_unpacked_engines_that_pass_their_own_check(self):
+        # Unpacked engines, as another data folder holds them.
+        self.root=self.base/'Engines'/'Overwatch2Mac';self.root.parent.mkdir()
+        self.install('v7');self.install('v8')
+        seeds=self.base/'seeds';shutil.copytree(self.root/'runtimes',seeds)
+        (seeds/'v8'/'bin'/'wine').write_bytes(b'changed since it was packed')
+        (seeds/'not-an-engine').mkdir();(seeds/'notes.txt').write_text('x')
+        self.root=self.base/'Player'/'Overwatch2Mac';self.root.parent.mkdir();self.lived_in()
+        target=self.base/'Recall Keyboard QA'/'Overwatch2Mac'
+        events=self.call('clone-installation','--to',target,'--seed-runtimes',seeds)
+        self.assertEqual(events[-1]['seeded'],['v7'])
+        skipped=[e for e in events if e['stage']=='clone_seed_skipped']
+        self.assertEqual([(e['version'],e['code']) for e in skipped],[('v8','runtime_file_hash_mismatch')])
+        self.assertEqual(sorted(p.name for p in (target/'runtimes').iterdir()),['v7'])
+        # No engine is in use in this installation, so the seeded one is recorded as its kind's.
+        self.assertEqual(json.loads((target/'state.json').read_text())['engine_runtimes'],{'rosetta':'v7'})
+        # With an engine of that kind in use, the record keeps the engine in use: the app's own
+        # update moves it on. (A kind not in use would take the seeded engine.)
+        state=json.loads((self.root/'state.json').read_text())
+        state.update(engine='rosetta',engine_runtimes={'rosetta':'v1','fex':'f1'});(self.root/'state.json').write_text(json.dumps(state))
+        again=self.base/'Second QA'/'Overwatch2Mac'
+        self.assertEqual(self.call('clone-installation','--to',again,'--seed-runtimes',seeds)[-1]['seeded'],['v7'])
+        self.assertEqual(json.loads((again/'state.json').read_text())['engine_runtimes'],{'rosetta':'v1','fex':'f1'})
+        places=(self.physical(seeds/'v7'/'bin'/'wine'),self.physical(target/'runtimes'/'v7'/'bin'/'wine'))
+        if None not in places:self.assertEqual(*places)
+        # The app's install step then finds the engine present and unpacks nothing: an archive
+        # that could not be unpacked is never opened.
+        self.root=target
+        archive,digest=self.archive('v7')
+        self.assertEqual(self.call('install-runtime','--archive',archive,'--sha256',digest,'--version','v7')[-1]['stage'],'runtime_ready')
+        self.call('verify')
 
 
 if __name__=='__main__':unittest.main()

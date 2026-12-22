@@ -15,13 +15,13 @@
  * With it off, each of those is undone (the placeholder is put back, the Mac's card is written)
  * and a choice of DLSS in the game's settings (HighQualityUpsample "3") is cleared, so the game
  * uses its default; otherwise the launch is the same as before 1.3. */
-static NSString *const metalfxNVNGX=@"lib/wine/x86_64-windows/nvngx.dll";
+static NSString *metalfxNVNGX(NSString *engine) { return join(engineWindows(engine),@"nvngx.dll"); }
 static NSString *systemDLSS(void) {return join(root,@"environment/drive_c/windows/system32/nvngx.dll");}
 // The engine's DLSS stand-in by its manifest hash, or nil for an engine without the stand-ins.
 static NSString *engineDLSS(NSString *engine) {
     NSDictionary *files=readJSON(join(engine,@"runtime.json"))[@"files"];
-    if(![files isKindOfClass:NSDictionary.class] || ![files[@"lib/wine/x86_64-windows/nvapi64.dll"] isKindOfClass:NSDictionary.class])return nil;
-    NSDictionary *nvngx=files[metalfxNVNGX];
+    if(![files isKindOfClass:NSDictionary.class] || ![files[join(engineWindows(engine),@"nvapi64.dll")] isKindOfClass:NSDictionary.class])return nil;
+    NSDictionary *nvngx=files[metalfxNVNGX(engine)];
     return [nvngx isKindOfClass:NSDictionary.class] && matches(nvngx[@"sha256"],@"^[a-f0-9]{64}$") ? nvngx[@"sha256"] : nil;
 }
 static NSString *regularFileHash(NSString *path) {
@@ -47,7 +47,7 @@ static NSString *configureDLSSFile(NSString *engine, NSString *wanted, BOOL appl
         if(!apply)return @"install";
         // A file Recall didn't put there (Wine's placeholder) is kept, to put back later.
         if(current && ![current isEqual:ours]) {mkdirs(backup.stringByDeletingLastPathComponent);if(!replaceFile(path,backup))return @"failed";}
-        if(!replaceFile(join(engine,metalfxNVNGX),path) || ![regularFileHash(path) isEqual:wanted])return @"failed";
+        if(!replaceFile(join(engine,metalfxNVNGX(engine)),path) || ![regularFileHash(path) isEqual:wanted])return @"failed";
         NSMutableDictionary *s=state();s[@"metalfx_nvngx"]=wanted;writeJSON(s,join(root,@"state.json"));
         return @"installed";
     }

@@ -37,8 +37,12 @@ static NSString *monitorSession;
 static BOOL ownedPreparation;
 static volatile sig_atomic_t childPID;
 static volatile sig_atomic_t cancelRequested;
-static void cancelled(int sig) { cancelRequested=sig; if (childPID > 0) kill(childPID, SIGTERM); }
+// A step that must not stop halfway (switch-engine's update of the environment) holds cancelling.
+static volatile sig_atomic_t cancelHeld;
+static void cancelled(int sig) { if(cancelHeld)return; cancelRequested=sig; if (childPID > 0) kill(childPID, SIGTERM); }
 static void fail(NSString *code) { @throw [NSException exceptionWithName:@"SetupError" reason:code userInfo:nil]; }
+// A failure whose error event says more than its code.
+static void failWith(NSString *code, NSDictionary *details) { @throw [NSException exceptionWithName:@"SetupError" reason:code userInfo:details]; }
 static NSString *join(NSString *a, NSString *b) { return [a stringByAppendingPathComponent:b]; }
 static void event(NSString *stage, NSDictionary *details) {
     NSMutableDictionary *value = [@{@"stage":stage} mutableCopy];
@@ -90,7 +94,12 @@ static NSString *hashFile(NSString *path) {
 static uint64_t freeBytes(void) {
     return [[fm attributesOfFileSystemForPath:root error:nil][NSFileSystemFreeSize] unsignedLongLongValue];
 }
-static void space(uint64_t needed) { if (freeBytes() < needed) fail(@"insufficient_disk_space"); }
+// Every step that writes stops below this much free space, so a step never half-writes a full
+// disk. It covers the largest single write with room to spare: a new engine unpacks to about
+// 0.65 GiB and a new environment to about 0.4 GiB (measured December 8). It was 6 GiB for an
+// engine and 3 GiB for the other steps, which kept players with enough room from updating.
+static const uint64_t STEP_FREE_BYTES=1ULL<<30;
+static void space(void) { if (freeBytes() < STEP_FREE_BYTES) fail(@"insufficient_disk_space"); }
 static void supportedVolume(NSString *path) {
     // Wine needs POSIX symlinks and Windows games expect case-insensitive
     // names: only APFS or Mac OS Extended, never case-sensitive or read-only.
@@ -164,6 +173,7 @@ static NSString *runtime(void) {
     if (![fm fileExistsAtPath:join(p,@"runtime.json")]) fail(@"runtime_missing");
     return p;
 }
+#include "portable_engine.h"
 static NSMutableDictionary *wineEnv(NSString *engine) {
     // Keep Wine's Windows profile and shell-folder symlinks inside this new
     // environment. Never borrow the developer's HOME, account state or caches.
@@ -179,6 +189,27 @@ static NSMutableDictionary *wineEnv(NSString *engine) {
         @"DXMT_SHADER_CACHE_PATH":join(root,@"cache/shaders"),@"DXMT_LOG_LEVEL":@"error",@"DXMT_LOG_PATH":@"none",
         @"DXMT_CONFIG_FILE":[@"Z:" stringByAppendingString:[([fm fileExistsAtPath:join(root,@"dxmt.conf")]?join(root,@"dxmt.conf"):join(engine,@"config/dxmt.conf")) stringByReplacingOccurrencesOfString:@"/" withString:@"\\"]],
         @"DXMT_PIPELINE_CACHE_PATH":join(root,@"cache/pipelines")}];
+    if(fexEngine(engine)) {
+        /* The FEX engine (portable_engine.h). Rosetta's and CrossOver's own switches mean nothing to
+         * it. Its Wine takes the Windows user's name from USER, where CrossOver's always says
+         * "crossover": the same name keeps the same Windows user folder, so Overwatch's settings and
+         * Battle.net's sign-in are the ones the rosetta engines made. FEX keeps the processor's
+         * Intel memory ordering on across calls into Wine (a quarter of the cost of switching it
+         * each call, measured December 11). And Battle.net's 4 GB of room (portable_network.h) is
+         * asked for by name here; CrossOver's Wine reads the registry value instead. FEX keeps the
+         * code it translates on disk (its own cache, under the Windows user's AppData\Local\fex-emu):
+         * without it, Overwatch's early code is translated again at every start, 15.8 to 18.4 s on one
+         * core before the game's first log line, against 5.3 to 7.1 s from the cache and Rosetta's
+         * 3.8 s (December 15, 2026). A start begins it again after an engine or game update
+         * (refreshFexCache, portable_engine.h). */
+        [env removeObjectsForKeys:@[@"WINEESYNC",@"ROSETTA_ADVERTISE_AVX",@"CX_ACTIVE_GRAPHICS_BACKEND",@"CX_GRAPHICS_BACKEND",@"CX_APPLEGPTK_LIBD3DSHARED_PATH"]];
+        [env addEntriesFromDictionary:@{@"USER":@"crossover",@"FEX_HARDWARE_TSO_STAY_ON":@"1",@"FEX_DISKCACHE":@"1",@"WINE_LARGE_ADDRESS_APPS":@"Battle.net.exe"}];
+    }
+#ifdef HEADLESS_WINE
+    // Checks that run real engines (tests/run_engine_switch.py) build the worker so that Wine has no
+    // display: nothing of Wine's opens a window, or takes the keyboard, on the Mac they run on.
+    env[@"WINEDLLOVERRIDES"]=[env[@"WINEDLLOVERRIDES"] stringByAppendingString:@";winemac.drv=d"];
+#endif
     return env;
 }
 static NSTask *task(NSString *executable, NSArray *args, NSDictionary *env, NSString *logname) {
@@ -228,23 +259,44 @@ static BOOL busy(NSString *engine) {
 #include "portable_renderer.h"
 #include "portable_diagnostics.h"
 #include "portable_highlights.h"
+#include "portable_controller.h"
+#include "portable_runs.h"
 // Tests build the worker with a probe that fails, as on a Mac without Rosetta.
 #ifndef ROSETTA_PROBE
 #define ROSETTA_PROBE @"/usr/bin/arch"
 #endif
-// Battle.net, Overwatch and Wine are Intel programs. Upgrading to macOS 27 doesn't keep
-// Rosetta (issue #15), so launches check too, before anything starts Wine.
-static void requireRosetta(void) {
-    if(waitTask(task(ROSETTA_PROBE,@[@"-x86_64",@"/usr/bin/true"],nil,@"rosetta-check.log"),10))fail(@"rosetta_required");
+// On a rosetta engine Battle.net, Overwatch and Wine are Intel programs. Upgrading to macOS 27
+// doesn't keep Rosetta (issue #15), so launches check too, before anything starts Wine. The FEX
+// engine needs no Rosetta (portable_engine.h).
+static BOOL rosettaInstalled(void) {
+    static int known=-1;
+    if(known<0)known=!waitTask(task(ROSETTA_PROBE,@[@"-x86_64",@"/usr/bin/true"],nil,@"rosetta-check.log"),10);
+    return known;
 }
-static void preflight(void) {
+static void requireRosetta(NSString *engine) { if(!fexEngine(engine) && !rosettaInstalled())fail(@"rosetta_required"); }
+// The kind of the engine in use; nil before one is installed.
+static NSString *activeEngineKind(void) {
+    NSString *version=state()[@"active_runtime"];
+    if(!matches(version,@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))return nil;
+    NSString *engine=join(join(root,@"runtimes"),version);
+    return [fm fileExistsAtPath:join(engine,@"runtime.json")] ? engineKind(engine) : nil;
+}
+// Why this Mac cannot run an engine of KIND, or nil when it can.
+static NSString *engineUnavailable(NSString *kind) {
+    return [kind isEqual:@"rosetta"] && !rosettaInstalled() ? @"rosetta_required" : nil;
+}
+/* KIND is the engine about to be used: the one setup is about to install (preflight --engine), else
+ * the one in use, else a rosetta engine, as before 2.0. */
+static void preflight(NSString *kind) {
     int silicon=0;size_t size=sizeof(silicon);
     sysctlbyname("hw.optional.arm64",&silicon,&size,NULL,0);
     if(!silicon)fail(@"apple_silicon_required");
-    // Overwatch needs Rosetta's fixes in macOS 26.5; on older macOS it hangs before its window opens.
+    // Both engines need macOS 26.5: Rosetta's fixes for Overwatch (on older macOS it hangs before its
+    // window opens), and the processor modes the FEX engine runs in, which macOS added in 26.5.
     if(![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){26,5,0}])fail(@"macos_26_5_required");
-    requireRosetta();
-    event(@"preflight_ok",@{@"free_bytes":@(freeBytes()),@"runtime_headroom_bytes":@(6ULL<<30)});
+    if(!validEngineKind(kind))kind=activeEngineKind() ?: @"rosetta";
+    if(engineUnavailable(kind))fail(engineUnavailable(kind));
+    event(@"preflight_ok",@{@"engine":kind,@"free_bytes":@(freeBytes()),@"runtime_headroom_bytes":@(STEP_FREE_BYTES)});
 }
 static NSString *download(NSString *url, NSString *expected) {
     if(!matches(expected,@"^[a-f0-9]{64}$"))fail(@"invalid_download_hash");
@@ -260,7 +312,7 @@ static NSString *download(NSString *url, NSString *expected) {
         if(usable && [hashFile(dest) isEqual:expected])return dest;
         if(![fm removeItemAtPath:dest error:nil])fail(@"cached_download_hash_mismatch");
     }
-    space(3ULL<<30);
+    space();
     NSString *part=[dest stringByAppendingString:@".part"];
     struct stat st;
     if(!lstat(part.fileSystemRepresentation,&st) && !S_ISREG(st.st_mode))fail(@"unsafe_partial_download");
@@ -278,7 +330,10 @@ static NSString *download(NSString *url, NSString *expected) {
     if(![fm moveItemAtPath:part toPath:dest error:nil])fail(@"download_commit_failed");
     event(@"download_verified",nil);return dest;
 }
-static void extract(NSString *archivePath, NSString *destination) {
+// PROGRESS, if any, hears how far into the archive file the extraction is, a few times a second.
+static void extract(NSString *archivePath, NSString *destination, void (^progress)(long long done, long long total)) {
+    long long archiveBytes=[[fm attributesOfItemAtPath:archivePath error:nil][NSFileSize] longLongValue];
+    NSTimeInterval told=0;
     struct archive *a=archive_read_new();archive_read_support_filter_gzip(a);archive_read_support_format_tar(a);
     if(archive_read_open_filename(a,archivePath.fileSystemRepresentation,131072)!=ARCHIVE_OK)fail(@"archive_open_failed");
     NSMutableSet *seen=[NSMutableSet set];NSMutableArray *links=[NSMutableArray array];
@@ -315,6 +370,9 @@ static void extract(NSString *archivePath, NSString *destination) {
                 wrote+=(uint64_t)n;
             }
             close(fd);if(n<0 || wrote!=(uint64_t)length)fail(@"archive_truncated");
+            if(progress && NSProcessInfo.processInfo.systemUptime-told>=0.2) {
+                told=NSProcessInfo.processInfo.systemUptime;progress(archive_filter_bytes(a,-1),archiveBytes);
+            }
         }
         if(result!=ARCHIVE_EOF)fail(@"archive_corrupt");
         // No symlink can be traversed during extraction: create all of them last.
@@ -355,72 +413,114 @@ static void verifyRuntime(NSString *engine, NSString *version) {
         if(S_ISREG(st.st_mode) && [name.lastPathComponent isEqual:@".DS_Store"])continue;
         if(!S_ISDIR(st.st_mode) && ![name isEqual:@"runtime.json"] && !files[name])fail(@"runtime_unlisted_file");
     }
-    for(NSString *required in @[@"bin/wine",@"bin/wineserver",@"config/dxmt.conf",@"lib/external/libd3dshared.dylib",
-                              @"lib/wine/x86_64-unix/winemetal.so",@"lib/wine/x86_64-unix/winemac.so"])
+    // The manifest names the engine's kind (portable_engine.h); each kind has its own files.
+    BOOL fex=[manifest[@"engine"] isEqual:@"fex"];
+    if(manifest[@"engine"] && !validEngineKind(manifest[@"engine"]))fail(@"runtime_identity_mismatch");
+    NSString *native=fex ? @"lib/wine/aarch64-unix" : @"lib/wine/x86_64-unix",*windows=fex ? @"lib/wine/aarch64-windows" : @"lib/wine/x86_64-windows";
+    NSArray *own=fex ? @[join(native,@"wine.app/Contents/MacOS/wine"),join(native,@"libarm64ecfex.so"),join(native,@"libwow64fex.so"),
+                         join(windows,@"libarm64ecfex.dll"),join(windows,@"libwow64fex.dll")]
+                     : @[@"lib/external/libd3dshared.dylib"];
+    for(NSString *required in [@[@"bin/wine",@"bin/wineserver",@"config/dxmt.conf",join(native,@"winemetal.so"),join(native,@"winemac.so")] arrayByAddingObjectsFromArray:own])
         if(!files[required])fail(@"runtime_required_component_missing");
-    for(NSString *architecture in @[@"x86_64-windows",@"i386-windows"])
+    for(NSString *architecture in @[windows,@"lib/wine/i386-windows"])
         for(NSString *module in @[@"winemac.drv",@"mountmgr.sys",@"nsiproxy.sys",@"kernel32.dll",@"ntdll.dll"])
-            if(!files[join(join(@"lib/wine",architecture),module)])fail(@"runtime_required_component_missing");
+            if(!files[join(architecture,module)])fail(@"runtime_required_component_missing");
 }
 // Each update leaves the runtime it replaced (~0.7 GB). Keep the active and the
-// previous one; older runtimes this worker installed are removed.
+// previous one, and the engine of each kind (portable_engine.h: the one not in use is a switch
+// away); older runtimes this worker installed are removed.
 static void pruneRuntimes(NSString *active, NSString *previous) {
     NSString *directory=join(root,@"runtimes");
+    NSDictionary *kinds=[state()[@"engine_runtimes"] isKindOfClass:NSDictionary.class] ? state()[@"engine_runtimes"] : @{};
     for(NSString *name in [fm contentsOfDirectoryAtPath:directory error:nil]) {
-        if([name isEqual:active] || [name isEqual:previous] || !matches(name,@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))continue;
+        if([name isEqual:active] || [name isEqual:previous] || [kinds.allValues containsObject:name] || !matches(name,@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))continue;
         NSString *path=join(directory,name);struct stat st;
         if(lstat(path.fileSystemRepresentation,&st) || !S_ISDIR(st.st_mode) || ![fm fileExistsAtPath:join(path,@"runtime.json")])continue;
         [fm removeItemAtPath:path error:nil];
     }
 }
-static void installRuntime(NSString *archivePath, NSString *expected, NSString *version, BOOL repair) {
-    if(!matches(version,@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$") || !matches(expected,@"^[a-f0-9]{64}$"))fail(@"invalid_runtime_identity");
-    if(state()[@"active_runtime"] && busy(runtime()))fail(@"close_game_before_maintenance");
-    if(![hashFile(archivePath) isEqual:expected])fail(@"archive_hash_mismatch");
-    space(6ULL<<30);
+// The engine VERSION in runtimes/, from the app's archive (its hash already checked) unless a
+// verified copy is already there. Nothing else changes: the engine in use stays in use.
+static NSString *placeRuntime(NSString *archivePath, NSString *version, BOOL repair, void (^progress)(long long done, long long total)) {
     NSString *target=join(join(root,@"runtimes"),version),*stage=join(root,@"incoming-runtime");
-    saveStage(@"installing_runtime");
     if([fm fileExistsAtPath:target] && !repair)verifyRuntime(target,version);
     else {
         // Repair extracts a fresh copy from the app's archive and swaps it in;
         // the replaced copy is removed only after the new one verified.
         if([fm fileExistsAtPath:stage] && ![fm removeItemAtPath:stage error:nil])fail(@"staging_cleanup_failed");
-        mkdirs(stage);extract(archivePath,stage);verifyRuntime(stage,version);
+        mkdirs(stage);extract(archivePath,stage,progress);verifyRuntime(stage,version);
         NSString *replaced=join(root,@"replaced-runtime");
         if([fm fileExistsAtPath:replaced] && ![fm removeItemAtPath:replaced error:nil])fail(@"staging_cleanup_failed");
         if([fm fileExistsAtPath:target] && ![fm moveItemAtPath:target toPath:replaced error:nil])fail(@"runtime_commit_failed");
         if(![fm moveItemAtPath:stage toPath:target error:nil])fail(@"runtime_commit_failed");
         [fm removeItemAtPath:replaced error:nil];
     }
-    NSMutableDictionary *s=state();NSString *previous=s[@"active_runtime"];
-    if(previous && ![previous isEqual:version])s[@"previous_runtime"]=previous;
-    if(repair)[s removeObjectForKey:@"prepared_runtime"];
-    s[@"active_runtime"]=version;s[@"stage"]=@"runtime_ready";writeJSON(s,join(root,@"state.json"));
-    pruneRuntimes(version,s[@"previous_runtime"]);
-    event(@"runtime_ready",@{@"version":version});
+    return target;
 }
-static void prepare(void) {
-    preflight();NSString *engine=runtime();verifyRuntime(engine,state()[@"active_runtime"]);
-    if(busy(engine))fail(@"close_game_before_setup");space(3ULL<<30);
+// The engine VERSION, in place and verified, becomes the engine in use, and its kind's engine.
+static void useRuntime(NSMutableDictionary *s, NSString *version) {
+    NSString *previous=s[@"active_runtime"],*kind=engineKind(join(join(root,@"runtimes"),version));
+    if(previous && ![previous isEqual:version])s[@"previous_runtime"]=previous;
+    NSMutableDictionary *kinds=[s[@"engine_runtimes"] isKindOfClass:NSDictionary.class] ? [s[@"engine_runtimes"] mutableCopy] : [NSMutableDictionary dictionary];
+    kinds[kind]=version;
+    s[@"engine_runtimes"]=kinds;s[@"engine"]=kind;s[@"active_runtime"]=version;
+}
+static void installRuntime(NSString *archivePath, NSString *expected, NSString *version, BOOL repair) {
+    if(!matches(version,@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$") || !matches(expected,@"^[a-f0-9]{64}$"))fail(@"invalid_runtime_identity");
+    if(state()[@"active_runtime"] && busy(runtime()))fail(@"close_game_before_maintenance");
+    if(state()[@"active_runtime"]) {endControllerCheck();removeControllerCheck();}  // its Wine is the engine about to be replaced
+    if(![hashFile(archivePath) isEqual:expected])fail(@"archive_hash_mismatch");
+    space();
+    saveStage(@"installing_runtime");
+    placeRuntime(archivePath,version,repair,nil);
+    NSMutableDictionary *s=state();
+    useRuntime(s,version);
+    if(repair)[s removeObjectForKey:@"prepared_runtime"];
+    s[@"stage"]=@"runtime_ready";writeJSON(s,join(root,@"state.json"));
+    pruneRuntimes(version,s[@"previous_runtime"]);
+    event(@"runtime_ready",@{@"version":version,@"engine":s[@"engine"]});
+}
+// Whether Wine has file replacements queued for its next start, in the environment PREFIX's registry
+// (see prepareEnvironment). The wineserver writes the registry out when it exits.
+static BOOL renamesQueued(NSString *prefix) {
+    NSData *registry=[NSData dataWithContentsOfFile:join(prefix,@"system.reg") options:NSDataReadingMappedIfSafe error:nil];
+    NSData *value=[@"\"PendingFileRenameOperations\"=" dataUsingEncoding:NSUTF8StringEncoding];
+    return registry.length && [registry rangeOfData:value options:0 range:NSMakeRange(0,registry.length)].location!=NSNotFound;
+}
+// The environment made ready for ENGINE, the engine in use: new, after an engine update, or after
+// the other engine used it (switch-engine).
+static void prepareEnvironment(NSString *engine) {
     NSString *prefix=join(root,@"environment");
-    NSString *marker=join(root,@"environment-owned.json");
-    if([fm fileExistsAtPath:prefix] && ![fm fileExistsAtPath:marker])fail(@"existing_environment_not_owned");
-    if(![fm fileExistsAtPath:marker])writeJSON(@{@"schema":@1,@"runtime":state()[@"active_runtime"]},marker);
-    saveStage(@"preparing_environment");ownedPreparation=YES;
+    // Wine's own system files first: an engine cannot start on the other kind's (portable_engine.h).
+    event(@"system_files",refreshSystemFiles(engine));
     // Update registry/drivers without running installed clients' login startup
     // entries. Battle.net must be opened by launchClient with its CEF options.
     if(waitTask(task(join(engine,@"bin/wine"),@[@"wineboot.exe",@"-u",@"-r"],wineEnv(engine),@"wineboot.log"),180))fail(@"environment_initialization_failed");
     if(waitTask(task(join(engine,@"bin/wineserver"),@[@"-w"],wineEnv(engine),@"wineboot-wait.log"),60))fail(@"environment_initialization_busy");
     if(![fm fileExistsAtPath:join(prefix,@"system.reg")])fail(@"environment_registry_missing");
+    // The update can't replace a system file that is in use, so Wine queues the new copy for its
+    // next start (PendingFileRenameOperations). The FEX engine's update queues about 35 in system32
+    // and as many in syswow64, kernel32 and ntdll among them. That next start must be this engine's:
+    // after a switch, the other engine's start puts these files over its own and then can't load
+    // kernel32 (status c000007b; a switch from FEX straight back to Rosetta, December 19, 2026). Any
+    // Windows program run on this engine applies the queue too, so only a switch straight back
+    // showed it. Wine starts once more here, with the engine that queued the files.
+    if(renamesQueued(prefix)) {
+        if(waitTask(task(join(engine,@"bin/wine"),@[@"wineboot.exe",@"-r"],wineEnv(engine),@"wineboot-queued.log"),180))fail(@"environment_initialization_failed");
+        if(waitTask(task(join(engine,@"bin/wineserver"),@[@"-w"],wineEnv(engine),@"wineboot-wait.log"),60))fail(@"environment_initialization_busy");
+        event(@"system_files_queued",@{@"applied":@(!renamesQueued(prefix))});
+    }
     configureRetina();
     // The player's network and Korean account choices (portable_network.h, portable_korea.h),
     // the fonts for Chinese or Korean (portable_region.h), Overwatch's left Option key,
-    // Battle.net's room in memory and the browser links open in (portable_network.h), before
-    // Battle.net's installer first goes online and opens Battle.net. The Korean certificate is
-    // required when chosen: stop here if it cannot be installed.
+    // Battle.net's room in memory, Overwatch's own browser and the browser links open in
+    // (portable_network.h), before Battle.net's installer first goes online and opens
+    // Battle.net. The Korean certificate is required when chosen: stop here if it cannot be
+    // installed.
     configureProxy(engine,proxyDetectionChosen());
     configureOptionKey(engine);
     configureBattleNetMemory(engine);
+    configureGameBrowser(engine);
     configureBrowserLinks(engine);
     if(koreanSupportChosen() && !configureKoreanCertificate(engine,YES,YES))fail(@"korean_support_failed");
     if(cjkFontsChosen())configureFonts(engine,YES);
@@ -431,12 +531,21 @@ static void prepare(void) {
     // Saved highlights go to Movies › Overwatch (portable_highlights.h).
     configureHighlights();
     NSMutableDictionary *s=state();s[@"prepared_runtime"]=s[@"active_runtime"];writeJSON(s,join(root,@"state.json"));
+}
+static void prepare(void) {
+    NSString *engine=runtime();preflight(engineKind(engine));verifyRuntime(engine,state()[@"active_runtime"]);
+    if(busy(engine))fail(@"close_game_before_setup");space();
+    NSString *prefix=join(root,@"environment");
+    NSString *marker=join(root,@"environment-owned.json");
+    if([fm fileExistsAtPath:prefix] && ![fm fileExistsAtPath:marker])fail(@"existing_environment_not_owned");
+    if(![fm fileExistsAtPath:marker])writeJSON(@{@"schema":@1,@"runtime":state()[@"active_runtime"]},marker);
+    saveStage(@"preparing_environment");ownedPreparation=YES;
+    prepareEnvironment(engine);
     saveStage(@"environment_ready");ownedPreparation=NO;
 }
 static NSMutableDictionary *battleNetSize(NSMutableDictionary *env, NSString *installer);
 static void installClient(NSString *installer, NSString *expected) {
-    requireRosetta();
-    NSString *engine=runtime();if(busy(engine))fail(@"close_game_before_setup");
+    NSString *engine=runtime();requireRosetta(engine);if(busy(engine))fail(@"close_game_before_setup");
     if(![fm fileExistsAtPath:join(root,@"environment/system.reg")])fail(@"prepare_environment_first");
     if(!matches(expected,@"^[a-f0-9]{64}$") || ![hashFile(installer) isEqual:expected])fail(@"client_installer_hash_mismatch");
     // The installer's update Agent is what stalled at 45% (portable_network.h). The installer
@@ -542,13 +651,23 @@ static BOOL stopMonitor(void) {
     for(int i=0;i<600 && pid>0 && flock(fd,LOCK_EX|LOCK_NB);i++)[NSThread sleepForTimeInterval:0.05];
     close(fd);return YES;
 }
+/* launch: another Battle.net session is about to start, so the last one is over, but its monitor
+ * waits until two minutes after that Battle.net closed. Left alone it takes the new session's game
+ * for its own: the run is filed under the old session, without its frame numbers or how the game
+ * ended (REC-176). It is told to end and not waited for; the new session's monitor waits for the
+ * lock (watchClient). */
+static void endLastMonitor(void) {
+    pid_t pid=setupProcess(monitorPath());
+    if(pid>0)kill(pid,SIGTERM);
+}
 // The program Overwatch runs as: the engine's game app with Game Mode, Wine's own loader
 // without (Settings › Graphics, REC-51). macOS keeps compiled shaders for each separately.
 static NSString *gameProgram(NSString *engine, BOOL gameMode) {
     NSString *gameApp=join(engine,@"lib/wine/game-mode/Overwatch.app");
     if(gameMode && [fm fileExistsAtPath:join(gameApp,@"Contents/Info.plist")])return gameApp;
-    NSString *loader=join(engine,@"lib/wine/x86_64-unix/wine");
-    return [fm isExecutableFileAtPath:loader] ? loader : nil;
+    // Wine's own loader: a plain program in a rosetta engine, an app in the FEX engine (engineLoader).
+    NSString *loader=join(engine,engineLoader(engine));
+    return (fexEngine(engine) ? [fm fileExistsAtPath:join(loader,@"Contents/Info.plist")] : [fm isExecutableFileAtPath:loader]) ? loader : nil;
 }
 // The session's monitor, told which program Overwatch runs as (gameProgram): preparation after
 // the match also warms that program's own shader cache with every learned pipeline. A launch's
@@ -563,21 +682,32 @@ static void prepareAfterSession(void) {
     if(![fm isExecutableFileAtPath:pipeline])return;
     [fm createDirectoryAtPath:join(root,@"cache") withIntermediateDirectories:YES attributes:nil error:nil];
     [[NSString stringWithFormat:@"%d",getpid()] writeToFile:afterSessionPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    BOOL (^gameRunning)(void)=^BOOL{ for(NSDictionary *p in sessionProcesses())if([p[@"kind"] isEqual:@"game"])return YES;return NO; };
-    NSDate *checked=[NSDate distantPast];
+    // UNKNOWN is the answer when the look could not be made (monitorLook): before preparing, the game
+    // is waited out; a preparation already running goes on, and the next look decides.
+    BOOL (^gameRunning)(BOOL)=^BOOL(BOOL unknown) {
+        NSArray *rows=monitorLook();if(!rows)return unknown;
+        for(NSDictionary *p in rows)if([p[@"kind"] isEqual:@"game"])return YES;
+        return NO;
+    };
+    NSDate *checked=[NSDate distantPast],*sampled=[NSDate date];
     // The game holds the cache's write lock until its process ends: 75 means try again.
     for(int attempt=0;attempt<8 && !cancelRequested;) {
-        if(-checked.timeIntervalSinceNow<10) {[NSThread sleepForTimeInterval:0.25];continue;}
+        if(-checked.timeIntervalSinceNow<10) {
+            [NSThread sleepForTimeInterval:0.25];
+            // The run's record (portable_runs.h) keeps its two-second look while the game plays on.
+            if(-sampled.timeIntervalSinceNow>=2) {sampled=[NSDate date];runPolled();}
+            continue;
+        }
         checked=[NSDate date];
-        if(gameRunning())continue;
-        recordGameEnded(monitorSession);
+        if(gameRunning(YES))continue;
+        recordGameEnded(monitorSession);runEnded();
         NSTask *p=task(pipeline,monitorGameApp ? @[@"--after-session",root,monitorGameApp] : @[@"--after-session",root],nil,@"pipeline-after-session.log");
         childPID=p.processIdentifier;
         NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:4*3600];
         while(p.running && !cancelRequested && deadline.timeIntervalSinceNow>0) {
             [NSThread sleepForTimeInterval:0.25];
             // A game started from Battle.net meanwhile must find the cache free.
-            if(-checked.timeIntervalSinceNow>=5) {checked=[NSDate date];if(gameRunning())break;}
+            if(-checked.timeIntervalSinceNow>=5) {checked=[NSDate date];if(gameRunning(NO))break;}
         }
         if(p.running) {
             kill(p.processIdentifier,SIGTERM);
@@ -590,6 +720,9 @@ static void prepareAfterSession(void) {
         if(p.terminationStatus!=75)break;
         attempt++;
     }
+    // Stopped while waiting out a game that has in fact just gone (Force Quit, then Play at once:
+    // the launch stops this monitor before its next look): the session and the run keep their end.
+    if(cancelRequested && runGone()) {recordGameEnded(monitorSession);runEnded();}
     [fm removeItemAtPath:afterSessionPath() error:nil];
     [fm removeItemAtPath:join(root,@"cache/shader-update") error:nil];
 }
@@ -643,26 +776,40 @@ static NSMutableDictionary *battleNetSize(NSMutableDictionary *env, NSString *in
  * deliveries a second: the driver's WINEMAC_MOUSELOOK_RAW_INTERVAL_US, 0 for every report (the
  * default, and anything unknown) or a million over 2000, 1000, 500 or 250. Classic leaves the
  * driver's own 1 ms, its 1.4 timing.
- * And Faster key response (Settings › General › Mouse, experimental, off by default; launch --faster-keys 1;
- * PR #73): WINEMAC_APPKIT_UPDATE_CYCLE=0 has the window driver turn AppKit's display-synchronized
+ * And Faster key response (always on from 1.7, REC-150: the app passes launch --faster-keys 1 unless
+ * support turned it off; 1.6.4-1.6.7 had an experimental switch, off by default; PR #73): WINEMAC_APPKIT_UPDATE_CYCLE=0 has the window driver turn AppKit's display-synchronized
  * event loop off, so keys stop waiting for the next display refresh, at the cost of handling every
  * pointer event macOS sends; and with Input Monitoring allowed, WINEMAC_KEY_SOURCE=hid reads the keys
- * from IOHID, about 3 ms sooner still (wine-winemac-activation.patch). High-precision reads only the
- * mouse: without Faster key response the worker sets WINEMAC_KEY_SOURCE=appkit. */
-static NSString *mouseInput=@"standard",*mouseRate=@"all";
+ * from IOHID, about 3 ms sooner still (PR #89, wine-winemac-activation.patch). High-precision reads only
+ * the mouse: without Faster key response the worker sets WINEMAC_KEY_SOURCE=appkit.
+ * launch --key-source appkit|hid (QA builds; nothing else passes it) names the keyboard's route
+ * whatever Faster key response says, and changes nothing else: with --faster-keys 1 and
+ * --key-source appkit the keys come through AppKit with its display-synchronized loop still off,
+ * which is what a Mac without Input Monitoring gets. */
+static NSString *mouseInput=@"standard",*mouseRate=@"all",*keySource;
 static BOOL fasterKeys=NO;
-/* Headphone surround (Settings › Audio, experimental, off by default; launch --surround 1; from
- * SteamDriver): WINE_HEADPHONE_SURROUND=1 has Wine's Core Audio driver offer a stereo output as 7.1
- * and render the speakers for headphones (patches/wine-coreaudio-headphone-surround.patch), only on
- * outputs that are headphones (WINE_HEADPHONE_OUTPUTS, wine-coreaudio-surround-headphones-only.patch). */
-static BOOL headphoneSurround=NO;
+/* Speaker setup (Settings › Sound; launch --speaker-setup automatic|stereo|headphone-surround|surround;
+ * automatic by default and for anything unknown): what Wine's Core Audio driver tells the game its
+ * speakers are (patches/wine-audio-devices.patch).
+ *   automatic           the Mac's output as macOS describes it; an output with more than two channels
+ *                       and no speaker labels (a studio interface, #91) is offered as stereo on its
+ *                       main pair.
+ *   stereo              WINE_SPEAKER_SETUP=stereo: always two speakers.
+ *   surround            WINE_SPEAKER_SETUP=surround: the output's channels as 5.1 or 7.1 even without
+ *                       labels, for a real speaker set.
+ *   headphone-surround  WINE_HEADPHONE_SURROUND=1 (PR #89, @Seglats): a stereo output is offered as 7.1
+ *                       and the driver renders the speakers for headphones, only on outputs that are
+ *                       headphones (WINE_HEADPHONE_OUTPUTS). */
+static NSString *speakerSetup=@"automatic";
 static NSString *surroundFilters=@"";
-/* Key combos (Settings › General; launch --shortcuts "ctrl+space,cmd+space", from SteamDriver):
+/* Key combos (Settings › Controls; launch --shortcuts "ctrl+space,ctrl+up"; PR #89, @Seglats):
  * WINEMAC_GAME_SHORTCUTS has the window driver switch the WindowServer shortcuts with those combos
- * off while the game is in front (patches/wine-winemac-game-shortcuts.patch). That switch outlives
+ * off while the game is in front (patches/wine-winemac-activation.patch). That switch outlives
  * the process, so the driver first writes the ids to shortcuts-taken/<pid> in the data folder;
- * restoreShortcuts switches back on the ids of every process that is gone (before each launch and
- * on uninstall), however the game ended. Only the combo characters the app writes are accepted. */
+ * restoreShortcuts switches back on the ids of every process that is gone, however the game ended:
+ * before each launch, when the session is stopped, on uninstall, and whenever the app asks
+ * (restore-shortcuts: when Recall opens and when it sees the game's session end). Only the combo
+ * characters the app writes are accepted. */
 static NSString *shortcuts=@"";
 static NSString *shortcutRecords(void) { return join(root,@"shortcuts-taken"); }
 static void restoreShortcuts(void) {
@@ -703,17 +850,16 @@ static NSMutableDictionary *clientEnvironment(NSMutableDictionary *env, BOOL siz
     /* Faster key response is the only setting that reads the keyboard: WINEMAC_KEY_SOURCE=hid has the
      * driver take keys from IOHID with Recall's Input Monitoring permission (it stays with AppKit
      * without it). Always set, so High-precision alone never turns it on. */
-    env[@"WINEMAC_KEY_SOURCE"]=fasterKeys ? @"hid" : @"appkit";
+    env[@"WINEMAC_KEY_SOURCE"]=keySource ?: (fasterKeys ? @"hid" : @"appkit");
     if(fasterKeys)env[@"WINEMAC_APPKIT_UPDATE_CYCLE"]=@"0";
-    if(headphoneSurround){
+    if([speakerSetup isEqual:@"stereo"] || [speakerSetup isEqual:@"surround"])env[@"WINE_SPEAKER_SETUP"]=speakerSetup;
+    if([speakerSetup isEqual:@"headphone-surround"]){
         env[@"WINE_HEADPHONE_SURROUND"]=@"1";
-        /* Only on headphones: the outputs the player marked (Settings › Audio › Headphone surround ›
-         * Outputs, HeadphoneOutputs.swift); without the file, macOS's own detection decides
-         * (patches/wine-coreaudio-surround-headphones-only.patch). */
+        /* Only on headphones: the outputs the player marked (HeadphoneOutputs.swift); without the
+         * file, macOS's own detection decides. */
         env[@"WINE_HEADPHONE_OUTPUTS"]=join(root,@"headphone-outputs.tsv");
-        /* The filters (launch --surround-filters, SurroundSettings.filters): the player's own from
-         * Settings › Audio › Headphone surround › Settings…, else the fitted ones the app ships. The
-         * driver keeps surround off without a file it can read. */
+        /* The filters (launch --surround-filters, SurroundSettings.filters): the player's own tuning,
+         * else the fitted ones the app ships. The driver keeps surround off without a file it can read. */
         if(surroundFilters.length)env[@"WINE_HEADPHONE_SURROUND_FILTERS"]=surroundFilters;
     }
     restoreShortcuts();
@@ -823,19 +969,45 @@ static void deleteShaders(void) {
     applyShaderMemory();
     event(@"shaders_deleted",nil);
 }
+// Blizzard can open its client after Continue's session check (e.g. while macOS asks about
+// the microphone). Reusing it would leave sign-in blank even on later attempts. Only a
+// first setup still waiting for Recall's own launch can take this path (REC-68).
+static NSArray *launchProcesses(BOOL finishingInstaller) {
+    if(!finishingInstaller)return sessionProcesses();
+    // Battle.net.exe appears on disk while Blizzard is still updating it. A first launch
+    // resets the Wine session for its displays. Don't interrupt that update on an early
+    // Continue. The player can cancel, and a stalled installer leaves setup retryable.
+    NSTimeInterval deadline=NSProcessInfo.processInfo.systemUptime+90;
+    BOOL announced=NO;
+    for(;;) {
+        BOOL installing=NO;
+        NSArray *rows=scanSession(&installing);
+        if(cancelRequested)fail(@"cancelled");
+        if([[rows valueForKey:@"kind"] containsObject:@"game"])return rows;
+        if(!installing) {
+            if(rows.count)closeClient(@"close_game_before_maintenance");
+            return @[];
+        }
+        if(!announced) {event(@"waiting_for_setup",nil);announced=YES;}
+        if(NSProcessInfo.processInfo.systemUptime>=deadline)fail(@"battlenet_not_installed");
+        [NSThread sleepForTimeInterval:0.25];
+    }
+}
 static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL gameMode, BOOL metalfx, NSString *sharpening,
                          NSString *logging, NSString *loggingCustom, NSString *rendererCustom) {
     // A logging setting Wine wouldn't understand stops the launch before anything starts.
     NSDictionary *logs=loggingEnvironment(logging,loggingCustom);
-    requireRosetta();
-    NSString *engine=runtime();if(![fm fileExistsAtPath:clientPath()])fail(@"battlenet_not_installed");
+    NSString *engine=runtime();requireRosetta(engine);if(![fm fileExistsAtPath:clientPath()])fail(@"battlenet_not_installed");
     // A Battle.net this launch opens is not the installer's (finish-installer).
     stopInstallerWatch();
     // Saved highlights go to Movies › Overwatch; a launch restores the link if it went (portable_highlights.h).
     configureHighlights();
     // Before anything else: an Overwatch started from a Battle.net already open reads it too.
     applyShaderMemory();
-    NSArray *existing=sessionProcesses();
+    NSDictionary *s=state();
+    BOOL finishingInstaller=!diagnostic && [s[@"stage"] isEqual:@"installing_battlenet"] &&
+        !s[@"log_session"] && ![fm fileExistsAtPath:join(gameFolder(),@"Overwatch.exe")];
+    NSArray *existing=launchProcesses(finishingInstaller);
     if(diagnostic && existing.count)fail(@"close_game_before_maintenance");
     // Battle.net's own command for starting Overwatch ("Pro"). A running client
     // receives it from a second launch, which hands it over and exits.
@@ -847,6 +1019,8 @@ static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL 
     NSString *displays=displaySignature(),*sessionDisplays=state()[@"session_displays"];
     BOOL displaysChanged=displays && ![displays isEqual:sessionDisplays];
     BOOL game=NO;for(NSDictionary *p in existing)game|=[p[@"kind"] isEqual:@"game"];
+    // FEX's cache begins again after an engine or game update, never under a running game (portable_engine.h).
+    if(!game)refreshFexCache(engine);
     if(existing.count && !game && sessionDisplays && displaysChanged) {
         event(@"displays_changed",nil);closeClient(@"close_game_before_maintenance");existing=@[];
     }
@@ -895,12 +1069,14 @@ static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL 
         if(code==75)fail(@"pipeline_cache_busy");
         if(code)event(@"pipeline_preparation_skipped",nil);
     }
-    if(focusSession(sessionProcesses()))return;
+    if(focusSession(launchProcesses(finishingInstaller)))return;
+    endControllerCheck();removeControllerCheck();  // a check still open would keep a wired Xbox 360 pad from the game
     // Setup applies these; a launch puts back any that went missing (the registry tool runs
     // only then). The voice step below waits for Wine's server, as Battle.net needs.
     configureProxy(engine,proxyDetectionChosen());
     configureOptionKey(engine);
     configureBattleNetMemory(engine);
+    configureGameBrowser(engine);
     configureBrowserLinks(engine);
     if(koreanSupportChosen() && !configureKoreanCertificate(engine,YES,YES))fail(@"korean_support_failed");
     if(cjkFontsChosen())configureFonts(engine,YES);
@@ -910,9 +1086,9 @@ static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL 
     [env addEntriesFromDictionary:logs];
     NSArray *chosen=loggingChoice(logging);
     NSMutableDictionary *record=[@{@"logging":loggingName(chosen),@"winedebug":env[@"WINEDEBUG"],@"dxmt_log_level":env[@"DXMT_LOG_LEVEL"],
-        @"runtime":state()[@"active_runtime"],@"region":state()[@"battlenet_region"] ?: @"global",@"korean_support":@(koreanSupportChosen()),
+        @"runtime":state()[@"active_runtime"],@"engine":engineKind(engine),@"region":state()[@"battlenet_region"] ?: @"global",@"korean_support":@(koreanSupportChosen()),
         @"game_mode":@(gameMode),@"metalfx":@(metalfx),@"metal_hud":@(hud),@"mouse_input":mouseInput,
-        @"mouse_rate":[mouseInput isEqual:@"classic"] ? @"classic" : mouseRate,@"faster_keys":@(fasterKeys),@"headphone_surround":@(headphoneSurround)} mutableCopy];
+        @"mouse_rate":[mouseInput isEqual:@"classic"] ? @"classic" : mouseRate,@"faster_keys":@(fasterKeys),@"key_source":env[@"WINEMAC_KEY_SOURCE"] ?: @"appkit",@"speaker_setup":speakerSetup,@"game_shortcuts":@(shortcuts.length>0)} mutableCopy];
     if([chosen containsObject:@"custom"])record[@"logging_custom"]=loggingCustom;
     NSString *session=startSessionLog(record);
     // Mouse (REC-51): the window driver writes its report beside the session's record, one file per
@@ -922,6 +1098,13 @@ static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL 
     // beside the session's record (gpu-<exe>-<pid>.json), whatever the logging setting. The app
     // reads Overwatch's when the game ends: macOS had cut it off from the GPU if it says so.
     env[@"DXMT_GPU_REPORT"]=join(sessionsFolder(),session);
+    // The run's record (portable_runs.h; REC-154, REC-155), whatever the logging setting: the graphics
+    // layer's frame numbers for the run (frames-<pid>.json) and how Overwatch ended (exit-<pid>.json),
+    // both beside the session's record. Neither does anything while the game plays beyond counting.
+    env[@"DXMT_SESSION_REPORT"]=join(sessionsFolder(),session);
+    env[@"WINE_EXIT_REPORT"]=join(sessionsFolder(),session);
+    env[@"WINE_EXIT_REPORT_APPS"]=@"Overwatch.exe";
+    endLastMonitor();
     NSTask *p=task(join(engine,@"bin/wine"),client,env,[NSString stringWithFormat:@"sessions/%@/battlenet.log",session]);
     saveStage(@"battlenet_started");event(@"battlenet_open",@{@"pid":@(p.processIdentifier),@"session":session});
     task(NSProcessInfo.processInfo.arguments[0],watchArguments(engine,gameMode,session),nil,[NSString stringWithFormat:@"client-monitor-%d.log",getpid()]);
@@ -963,13 +1146,108 @@ static void closeClient(NSString *gameRunning) {
     }
     if(!closed)fail(@"client_close_failed");
 }
+/* switch-engine --to rosetta|fex --archive <file> --sha256 <hash> --version <name> (Recall 2.0
+ * Preview, REC-153): the app's engine of the other kind becomes the engine in use, on the same
+ * environment. The game, Battle.net's sign-in, the settings, the highlights and the shaders are the
+ * environment's and the data folder's, so they stay as they were (portable_engine.h).
+ * It reports engine_switch_started (from, to, steps), then each step as it begins
+ * (engine_switch_step: name, index, steps, cancellable), then engine_switch_finished:
+ *   checking    the app's archive is the one the app names, and an engine already installed is whole;
+ *   installing  only when that engine isn't installed yet: it is unpacked from the app's archive
+ *               (engine_switch_progress: done_bytes of total_bytes of the archive). Nothing is downloaded;
+ *   updating    what is left of the old session ends, Wine's system files become the new engine's
+ *               and the engine updates the environment, as after any engine update (prepareEnvironment);
+ *   finishing   every system file is checked against the engine, and engines no longer needed go.
+ * Up to updating nothing in use has changed, and a cancel stops it there. Updating and finishing
+ * can't be cancelled: a signal is held until they end. If they fail, the engine it had is put back
+ * the same way, and the error says so: engine_switch_failed with reason (the step's own code),
+ * engine (the one in use now) and recovered (whether putting it back worked; if not, setup's
+ * prepare does it when Recall next opens). Before anything starts it refuses with session_running
+ * while Battle.net or Overwatch is open (the app offers to quit them: stop), and with
+ * engine_requires_rosetta for the rosetta engine on a Mac without Rosetta. */
+static void switchStep(NSString *name, int index, int steps, BOOL cancellable) {
+    event(@"engine_switch_step",@{@"name":name,@"index":@(index),@"steps":@(steps),@"cancellable":@(cancellable)});
+}
+static void switchEngine(NSString *to, NSString *archivePath, NSString *expected, NSString *version) {
+    if(!validEngineKind(to) || !archivePath.length || !matches(version,@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$") || !matches(expected,@"^[a-f0-9]{64}$"))fail(@"invalid_arguments");
+    NSString *old=runtime(),*from=engineKind(old),*fromVersion=state()[@"active_runtime"];
+    if([version isEqual:fromVersion] && [state()[@"prepared_runtime"] isEqual:version]) {
+        if(![from isEqual:to])fail(@"invalid_arguments");
+        event(@"engine_switch_finished",@{@"engine":to,@"runtime":version,@"unchanged":@YES});return;
+    }
+    if(engineUnavailable(to))fail(@"engine_requires_rosetta");
+    if(sessionProcesses().count)fail(@"session_running");
+    NSDate *began=[NSDate date];
+    NSString *target=join(join(root,@"runtimes"),version);
+    BOOL installed=[fm fileExistsAtPath:join(target,@"runtime.json")];
+    int steps=installed ? 3 : 4,index=0;
+    event(@"engine_switch_started",@{@"from":from,@"to":to,@"steps":@(steps)});
+    switchStep(@"checking",++index,steps,YES);
+    if(![hashFile(archivePath) isEqual:expected])fail(@"archive_hash_mismatch");
+    space();
+    if(!installed)switchStep(@"installing",++index,steps,YES);
+    placeRuntime(archivePath,version,NO,^(long long done, long long total) {
+        event(@"engine_switch_progress",@{@"done_bytes":@(done),@"total_bytes":@(total)});
+    });
+    // The archive must hold an engine of the kind asked for.
+    if(![engineKind(target) isEqual:to])fail(@"invalid_arguments");
+    switchStep(@"updating",++index,steps,NO);
+    cancelHeld=1;
+    if(cancelRequested) {cancelHeld=0;fail(@"cancelled");}
+    @try {
+        // Battle.net's update Agent and Wine's own services can outlive Battle.net: they are the old engine's.
+        endControllerCheck();removeControllerCheck();
+        endSession(old);
+        NSMutableDictionary *s=state();
+        useRuntime(s,version);[s removeObjectForKey:@"prepared_runtime"];writeJSON(s,join(root,@"state.json"));
+        prepareEnvironment(target);
+        switchStep(@"finishing",++index,steps,NO);
+        if([refreshSystemFiles(target)[@"replaced"] integerValue])fail(@"system_files_failed");
+    } @catch(NSException *exception) {
+        NSString *reason=[exception.name isEqual:@"SetupError"] ? exception.reason : @"unexpected_setup_error";
+        BOOL recovered=NO;
+        @try {
+            NSMutableDictionary *s=state();
+            if(![s[@"active_runtime"] isEqual:fromVersion]) {
+                // Whatever the new engine started ends; the engine it had takes the environment back.
+                @try { endSession(target); } @catch(NSException *ignored) { (void)ignored; }
+                useRuntime(s,fromVersion);[s removeObjectForKey:@"prepared_runtime"];writeJSON(s,join(root,@"state.json"));
+                prepareEnvironment(old);
+            }
+            recovered=YES;
+        } @catch(NSException *ignored) { (void)ignored; }
+        cancelHeld=0;
+        failWith(@"engine_switch_failed",@{@"reason":reason,@"engine":from,@"recovered":@(recovered)});
+    }
+    cancelHeld=0;
+    pruneRuntimes(version,state()[@"previous_runtime"]);
+    event(@"engine_switch_finished",@{@"engine":to,@"runtime":version,@"seconds":@((long)round(-began.timeIntervalSinceNow))});
+}
+// engines: each kind of engine, whether this Mac can run it (and why not), and the one installed.
+static NSDictionary *engineList(void) {
+    NSString *inUse=activeEngineKind();
+    NSMutableDictionary *installed=[state()[@"engine_runtimes"] isKindOfClass:NSDictionary.class] ? [state()[@"engine_runtimes"] mutableCopy] : [NSMutableDictionary dictionary];
+    if(inUse)installed[inUse]=state()[@"active_runtime"];  // an installation from before 2.0 names only its engine in use
+    NSMutableArray *list=[NSMutableArray array];
+    for(NSString *kind in @[@"rosetta",@"fex"]) {
+        NSString *version=installed[kind],*reason=engineUnavailable(kind);
+        BOOL present=matches(version,@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$") && [fm fileExistsAtPath:join(join(join(root,@"runtimes"),version),@"runtime.json")];
+        NSMutableDictionary *row=[@{@"kind":kind,@"available":@((BOOL)(reason==nil)),@"installed":@(present),@"in_use":@([kind isEqual:inUse])} mutableCopy];
+        if(reason)row[@"reason"]=reason;
+        if(present)row[@"runtime"]=version;
+        [list addObject:row];
+    }
+    return @{@"engines":list,@"in_use":inUse ?: NSNull.null};
+}
 #include "portable_move.h"
+#include "portable_clone.h"
 static void uninstall(void) {
     // Everything this app created lives under the owned root: the Wine
     // environment holding Battle.net and Overwatch, runtimes, downloads, logs
     // and caches. ownRoot already refused any directory without the marker.
     closeClient(@"close_game_before_uninstall");
     stopAfterSession();
+    endControllerCheck();
     restoreShortcuts();  // the game is closed: hand back anything a crashed one left off
     // Move, never delete: the folder is recoverable from the Trash with Put
     // Back. On the same volume this is a rename even for a full game install.
@@ -1009,18 +1287,21 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         NSString *gameApp=[options[@"game-app"] stringByStandardizingPath];
         if(monitorMode && gameApp && [gameApp hasPrefix:[join(root,@"runtimes") stringByAppendingString:@"/"]] &&
            (([gameApp hasSuffix:@"/lib/wine/game-mode/Overwatch.app"] && [fm fileExistsAtPath:join(gameApp,@"Contents/Info.plist")]) ||
-            ([gameApp hasSuffix:@"/lib/wine/x86_64-unix/wine"] && [fm isExecutableFileAtPath:gameApp])))monitorGameApp=gameApp;
+            ([gameApp hasSuffix:@"/lib/wine/x86_64-unix/wine"] && [fm isExecutableFileAtPath:gameApp]) ||
+            ([gameApp hasSuffix:@"/lib/wine/aarch64-unix/wine.app"] && [fm fileExistsAtPath:join(gameApp,@"Contents/Info.plist")])))monitorGameApp=gameApp;
         monitorPrepareNow=monitorMode && [options[@"prepare-now"] isEqual:@"1"];
         if(monitorMode && validSessionName(options[@"session"]))monitorSession=options[@"session"];
         if([@[@"classic",@"high-precision"] containsObject:options[@"mouse"] ?: @""])mouseInput=options[@"mouse"];
         if([@[@"2000",@"1000",@"500",@"250"] containsObject:options[@"mouse-rate"] ?: @""])mouseRate=options[@"mouse-rate"];
         fasterKeys=[options[@"faster-keys"] isEqual:@"1"];
-        headphoneSurround=[options[@"surround"] isEqual:@"1"];
+        if([@[@"appkit",@"hid"] containsObject:options[@"key-source"] ?: @""])keySource=options[@"key-source"];
+        if([@[@"stereo",@"headphone-surround",@"surround"] containsObject:options[@"speaker-setup"] ?: @""])speakerSetup=options[@"speaker-setup"];
         surroundFilters=[options[@"surround-filters"] isKindOfClass:NSString.class] ? options[@"surround-filters"] : @"";
         NSString *wanted=options[@"shortcuts"] ?: @"";
         if(wanted.length<=1000 && [wanted rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
            @"abcdefghijklmnopqrstuvwxyz0123456789+,=-[]\\'/.`"] invertedSet]].location==NSNotFound)shortcuts=wanted;
-        if([command isEqual:@"preflight"])preflight();
+        // --engine rosetta|fex: the engine setup is about to install; without it, the engine in use.
+        if([command isEqual:@"preflight"])preflight(options[@"engine"]);
         else if([command isEqual:@"status"]) {
             // The resolution Overwatch opens at next on the main display.
             NSInteger width,height;NSString *source;nextResolution(&width,&height,&source,NO);
@@ -1030,8 +1311,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             NSString *client=clientPath();
             event(@"status",@{@"state":state(),@"display_next":next,@"battlenet_installed":@([fm fileExistsAtPath:client]),
                 @"battlenet_path":[client substringFromIndex:root.length+1],@"game_installed":@([fm fileExistsAtPath:join(gameFolder(),@"Overwatch.exe")]),
-                @"nexon_build":@(nexonBuild()),@"neac_build":@(neacBuild()),@"free_bytes":@(freeBytes())});
+                @"nexon_build":@(nexonBuild()),@"neac_build":@(neacBuild()),@"free_bytes":@(freeBytes()),
+                @"engine":activeEngineKind() ?: NSNull.null});
         }
+        // The engines (portable_engine.h): which is in use, which are installed, which this Mac can run.
+        else if([command isEqual:@"engines"])event(@"engines",engineList());
+        else if([command isEqual:@"switch-engine"])switchEngine(options[@"to"],options[@"archive"],options[@"sha256"],options[@"version"]);
         // Setup's Choose your Battle.net: --region global|cn, --language enUS|zhCN|koKR (portable_region.h).
         else if([command isEqual:@"battlenet"])chooseBattleNet(options[@"region"],options[@"language"]);
         // Support and tests: the fonts setup and launches add for Chinese and Korean; --apply 0 only reports.
@@ -1040,6 +1325,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if([command isEqual:@"keyboard"])configureOptionKey([options[@"apply"] isEqual:@"0"] ? nil : runtime());
         // Support and tests: Battle.net's 4 GB of room (portable_network.h), which setup and launches set.
         else if([command isEqual:@"battlenet-memory"])configureBattleNetMemory([options[@"apply"] isEqual:@"0"] ? nil : runtime());
+        // Support and tests: Overwatch's own browser without "Now Playing" (portable_network.h), which setup and launches set.
+        else if([command isEqual:@"game-browser"])configureGameBrowser([options[@"apply"] isEqual:@"0"] ? nil : runtime());
         // Support and tests: the clean environment links open the browser with (portable_network.h).
         else if([command isEqual:@"browser-links"])configureBrowserLinks([options[@"apply"] isEqual:@"0"] ? nil : runtime());
         else if([command isEqual:@"onboarded"]) { NSMutableDictionary *s=state();s[@"onboarding_complete"]=@YES;writeJSON(s,join(root,@"state.json"));event(@"onboarding_complete",nil); }
@@ -1126,10 +1413,16 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         // --metal-hud 1 shows Apple's Metal Performance HUD over Overwatch (Settings); off by default.
         // --game-mode 0 starts Overwatch without macOS Game Mode (the app's switch, off by default from 1.6); on otherwise.
         // --metalfx 1 offers DLSS on MetalFX, with --sharpening off|low|high (Settings); off by default.
-        // --faster-keys 1 turns AppKit's display-synchronized event loop off (Settings › General › Mouse); off by default.
+        // --faster-keys 1 turns AppKit's display-synchronized event loop off and, with Input Monitoring, reads keys
+        // from the keyboard itself (Settings › Controls); off by default.
+        // --speaker-setup automatic|stereo|headphone-surround|surround, with --surround-filters <file> for
+        // headphone surround (Settings › Sound); automatic by default.
+        // --shortcuts "ctrl+space,ctrl+up" hands those macOS shortcuts to the game while it is in front
+        // (Settings › Controls); none by default.
         // --logging off, or any of crashes,graphics,battlenet,mouse,custom joined with commas, with
         // --logging-custom <WINEDEBUG text> for custom (Settings › Advanced); off by default.
         // --mouse standard|classic|high-precision chooses how the game gets the mouse (Settings › General); standard by default.
+        // --key-source appkit|hid (QA builds) names the keyboard's route whatever --faster-keys says; unset otherwise.
         else if([command isEqual:@"launch"])launchClient(NO,[options[@"play"] isEqual:@"1"],![options[@"battlenet-scale"] isEqual:@"1"],[options[@"metal-hud"] isEqual:@"1"],![options[@"game-mode"] isEqual:@"0"],[options[@"metalfx"] isEqual:@"1"],options[@"sharpening"] ?: @"off",options[@"logging"] ?: @"off",options[@"logging-custom"],options[@"renderer-custom"]);
         else if([command isEqual:@"diagnostic-launch"])launchClient(YES,NO,![options[@"battlenet-scale"] isEqual:@"1"],[options[@"metal-hud"] isEqual:@"1"],![options[@"game-mode"] isEqual:@"0"],[options[@"metalfx"] isEqual:@"1"],options[@"sharpening"] ?: @"off",options[@"logging"] ?: @"off",options[@"logging-custom"],nil);
         // Support and tests: what launch --logging (and --logging-custom) gives Wine and the graphics layer,
@@ -1158,7 +1451,29 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if([command isEqual:@"discard-unused"])discardUnused();
         // Settings › General › Move…: the whole data folder to --to <folder> (portable_move.h).
         else if([command isEqual:@"move"])moveInstallation(options[@"to"]);
-        else if([command isEqual:@"stop"]) {NSString *engine=runtime();int code=waitTask(task(join(engine,@"bin/wineserver"),@[@"-k"],wineEnv(engine),@"stop.log"),15);if(code!=0 && code!=1)fail(@"stop_failed");event(@"environment_stopped",nil);}
+        // QA builds: a copy of the data folder at --to <folder> that shares its bytes (portable_clone.h).
+        else if([command isEqual:@"clone-installation"])cloneInstallation(options[@"to"],[options[@"replace"] isEqual:@"1"],options[@"seed-runtimes"]);
+        // --quiet 1: the player is only closing the game (Quit Both), so the run it ends is no freeze.
+        else if([command isEqual:@"stop"]) {NSString *engine=runtime();noteStopped([options[@"quiet"] isEqual:@"1"]);int code=waitTask(task(join(engine,@"bin/wineserver"),@[@"-k"],wineEnv(engine),@"stop.log"),15);if(code!=0 && code!=1)fail(@"stop_failed");restoreShortcuts();event(@"environment_stopped",nil);}
+        // The newest Overwatch runs and how each ended (portable_runs.h), for the app's note after a crash.
+        else if([command isEqual:@"runs"]) {
+            NSString *limit=options[@"limit"] ?: @"20";
+            if(!matches(limit,@"^[0-9]{1,3}$") || !limit.integerValue)fail(@"invalid_arguments");
+            event(@"runs",runList(limit.integerValue));
+        }
+        // Save Logs' Performance.txt: every kept run as text, written to --output inside the bundle being made.
+        else if([command isEqual:@"performance"]) {
+            NSString *output=options[@"output"];
+            if(!output.isAbsolutePath || [fm fileExistsAtPath:output])fail(@"invalid_arguments");
+            NSString *text=performanceText(options[@"app"]);
+            if(![text writeToFile:output atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"performance_write_failed");
+            event(@"performance",@{@"runs":@(finishedRuns(runsKept).count),@"bytes":@([text lengthOfBytesUsingEncoding:NSUTF8StringEncoding])});
+        }
+        // Hands back any macOS shortcut a game process that is gone left switched off (Key combos).
+        else if([command isEqual:@"restore-shortcuts"]) {restoreShortcuts();event(@"shortcuts_checked",nil);}
+        // Settings › Controls › Controller check: what a game gets from the controller, until standard
+        // input closes (portable_controller.h).
+        else if([command isEqual:@"controller-check"])controllerCheck(options[@"probe"]);
         else fail(@"unknown_command");
         if(lockFD>=0)close(lockFD);return 0;
     } @catch(NSException *exception) {
@@ -1168,7 +1483,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             cancelRequested=0;
             @try { NSString *engine=runtime();waitTask(task(join(engine,@"bin/wineserver"),@[@"-k"],wineEnv(engine),@"cancel-prepare.log"),15);waitTask(task(join(engine,@"bin/wineserver"),@[@"-w"],wineEnv(engine),@"cancel-wait.log"),15); } @catch(NSException *ignored) { (void)ignored; }
         }
-        event(@"error",@{@"code":[exception.name isEqual:@"SetupError"]?exception.reason:@"unexpected_setup_error"});
+        NSMutableDictionary *details=[@{@"code":[exception.name isEqual:@"SetupError"]?exception.reason:@"unexpected_setup_error"} mutableCopy];
+        if([exception.name isEqual:@"SetupError"] && exception.userInfo)[details addEntriesFromDictionary:exception.userInfo];
+        event(@"error",details);
         if(lockFD>=0)close(lockFD);return 1;
     }
 }}

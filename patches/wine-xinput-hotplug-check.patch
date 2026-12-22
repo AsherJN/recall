@@ -1,8 +1,8 @@
 diff --git a/dlls/xinput1_3/main.c b/dlls/xinput1_3/main.c
-index c1ad48e..9d5adca 100644
+index c1ad48e..9e819d8 100644
 --- a/dlls/xinput1_3/main.c
 +++ b/dlls/xinput1_3/main.c
-@@ -123,6 +123,24 @@ static HMODULE xinput_instance;
+@@ -123,6 +123,25 @@ static HMODULE xinput_instance;
  static HANDLE start_event;
  static HANDLE update_event;
  
@@ -21,13 +21,14 @@ index c1ad48e..9d5adca 100644
 + * value there before it broadcasts the arrival. */
 +static HKEY device_classes_key;
 +static HANDLE device_classes_changed;
++static BOOL device_classes_retrying;
 +static DWORD device_classes_retry_until;
 +static BOOL device_open_failed;
 +
  static BOOL find_opened_device(const WCHAR *device_path, int *free_slot)
  {
      int i;
-@@ -467,7 +485,11 @@ static BOOL try_add_device(const WCHAR *device_path)
+@@ -467,7 +486,11 @@ static BOOL try_add_device(const WCHAR *device_path)
  
      device = CreateFileW(device_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                           NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, NULL);
@@ -40,7 +41,7 @@ index c1ad48e..9d5adca 100644
  
      preparsed = NULL;
      if (!HidD_GetPreparsedData(device, &preparsed))
-@@ -495,11 +517,22 @@ static void try_remove_device(const WCHAR *device_path)
+@@ -495,11 +518,22 @@ static void try_remove_device(const WCHAR *device_path)
  {
      int i;
  
@@ -63,7 +64,7 @@ index c1ad48e..9d5adca 100644
  {
      char buffer[sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) + MAX_PATH * sizeof(WCHAR)];
      SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer;
-@@ -669,7 +702,12 @@ static LRESULT CALLBACK xinput_devnotify_wndproc(HWND hwnd, UINT msg, WPARAM wpa
+@@ -669,7 +703,12 @@ static LRESULT CALLBACK xinput_devnotify_wndproc(HWND hwnd, UINT msg, WPARAM wpa
      if (msg == WM_DEVICECHANGE)
      {
          DEV_BROADCAST_DEVICEINTERFACE_W *iface = (DEV_BROADCAST_DEVICEINTERFACE_W *)lparam;
@@ -77,7 +78,7 @@ index c1ad48e..9d5adca 100644
          if (wparam == DBT_DEVICEREMOVECOMPLETE) try_remove_device(iface->dbcc_name);
      }
  
-@@ -755,6 +793,12 @@ static BOOL WINAPI start_update_thread_once( INIT_ONCE *once, void *param, void
+@@ -755,6 +794,12 @@ static BOOL WINAPI start_update_thread_once( INIT_ONCE *once, void *param, void
      update_event = CreateEventA(NULL, FALSE, FALSE, NULL);
      if (!update_event) ERR("failed to create update event, error %lu\n", GetLastError());
  
@@ -90,7 +91,7 @@ index c1ad48e..9d5adca 100644
      thread = CreateThread(NULL, 0, hid_update_thread_proc, NULL, 0, NULL);
      if (!thread) ERR("failed to create update thread, error %lu\n", GetLastError());
      CloseHandle(thread);
-@@ -769,6 +813,38 @@ static void start_update_thread(void)
+@@ -769,6 +814,46 @@ static void start_update_thread(void)
      InitOnceExecuteOnce(&init_once, start_update_thread_once, NULL, NULL);
  }
  
@@ -104,21 +105,29 @@ index c1ad48e..9d5adca 100644
 +    BOOL retry;
 +
 +    if (!device_classes_changed) return FALSE;
-+    retry = (LONG)(device_classes_retry_until - GetTickCount()) > 0;
++    /* Only after a change: the tick count alone would call a Mac that has been up for 25 days
++     * (a tick count past 0x7fffffff) "retrying" from the first call, and every question about an
++     * empty slot would list the devices again for as long as one of them could not be opened. */
++    retry = device_classes_retrying && (LONG)(device_classes_retry_until - GetTickCount()) > 0;
 +    if (WaitForSingleObject(device_classes_changed, 0) == WAIT_OBJECT_0)
 +    {
 +        RegNotifyChangeKeyValue(device_classes_key, TRUE, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
 +                                device_classes_changed, TRUE);
 +        device_classes_retry_until = GetTickCount() + 1000;
++        device_classes_retrying = TRUE;
 +    }
-+    else if (!retry) return FALSE;
++    else if (!retry)
++    {
++        device_classes_retrying = FALSE;
++        return FALSE;
++    }
 +
 +    EnterCriticalSection(&devices_cs);
 +    device_open_failed = FALSE;
 +    update_controller_list_locked();
 +    /* "Linked" is written just before the device's symbolic link: keep looking for a second
 +     * while a listed device can't be opened yet. */
-+    if (!device_open_failed) device_classes_retry_until = GetTickCount();
++    if (!device_open_failed) device_classes_retrying = FALSE;
 +    LeaveCriticalSection(&devices_cs);
 +    TRACE("looked for new controllers\n");
 +    return TRUE;
@@ -129,7 +138,7 @@ index c1ad48e..9d5adca 100644
  static BOOL controller_lock(struct xinput_controller *controller)
  {
      if (!controller->device) return FALSE;
-@@ -789,6 +865,12 @@ static void controller_unlock(struct xinput_controller *controller)
+@@ -789,6 +874,12 @@ static void controller_unlock(struct xinput_controller *controller)
      LeaveCriticalSection(&controller->crit);
  }
  
@@ -142,7 +151,7 @@ index c1ad48e..9d5adca 100644
  BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
  {
      TRACE("inst %p, reason %lu, reserved %p.\n", inst, reason, reserved);
-@@ -851,7 +933,7 @@ static DWORD xinput_get_state(DWORD index, XINPUT_STATE *state)
+@@ -851,7 +942,7 @@ static DWORD xinput_get_state(DWORD index, XINPUT_STATE *state)
      start_update_thread();
  
      if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
@@ -151,7 +160,7 @@ index c1ad48e..9d5adca 100644
  
      *state = controllers[index].state;
      controller_unlock(&controllers[index]);
-@@ -1138,7 +1220,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
+@@ -1138,7 +1229,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
  
      if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
  

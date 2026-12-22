@@ -73,27 +73,29 @@ def extract(work, name, prefix=None):
 
 V1_PATCHES = {
     'wine-server-registry-save.patch': '8f89556d5daff60c75ae60720ae5125c68021abc244a95df5f6352468323a1a3',
-    'wine-ntdll-syscall-log.patch': '6954daf1e96013d2508920b2999b2532e135541838958d04bb0baccab25b78a1',
+    'wine-ntdll-syscall-log.patch': 'cfccacd98a617d3c048b7c917d9e63ce04d4600642198879880478ca58a609fc',
     'wine-win32u-display-log.patch': '80274025293382aef5d3042e11cea71e855a3768589b3ef6f57a9f9a3e026613',
-    'wine-winemac-activation.patch': '2cc17213ca9168a7b5fb890d97c60206443b76d2127fe7a612218198369e22fa',
-    'wine-audio-devices.patch': 'a75446af346c92362afb277cdc8d8a542629c02ad7d7512c7aaa60a42956d225',
-    'wine-coreaudio-headphone-surround.patch': '0f6e4f35d5de83a689125848c14745f1c0ea4f9f583c54bdb80190d47abb4a87',
-    'wine-coreaudio-surround-headphones-only.patch': '98f490ec5e2fd798b7cee3ed5e88fed82eb198fd6d314c194e94ab44b635f1eb',
+    'wine-winemac-activation.patch': 'c86c7c99707cbfba9adf9a8f34a1d9b896dd8ee0b4723a4a3184bee4a39325c5',
+    'wine-audio-devices.patch': 'e806c6a22b73032b964720252c1851f35bf42a39935fcdee8b52757d9acd667b',
     'wine-service-security.patch': '964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25',
-    'wine-winemac-game-shortcuts.patch': 'eb2c666bb28aaf40e5d7829d8429a82c83d75ee05cb506a31aa1c4a418adb887',
-    'wine-winebus-xinput-any-pad.patch': 'b6cf1700cbe8767e5a4bd7370703f8b3c6f0b041108d9b211e1b50c822020f29',
-    'wine-xinput-hotplug-check.patch': 'a1a8541750040ba59a83a0104fdc7ca453d19becae2dfe57323e05b23427b90d',
+    'wine-winebus-xinput-any-pad.patch': '27ea571d0b9c3e1975adf48581265de1cbc4c81340cf8bdb4fed430cc6b32ecb',
+    'wine-xinput-hotplug-check.patch': '939546994c058c04dda412a12f7c4e8e3be9f42e1c0ce270884418d770ef78d6',
 }
 
 
 def apply_once(source, patch):
-    result = subprocess.run(['git', 'apply', '--check', str(patch)], cwd=source,
-                            capture_output=True)
+    # As outside any repository: in an unpacked archive inside a repository's folder (a workspace
+    # under this project's runtime/), git skips every file of a patch and still reports success.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(Path(source).parent))
+    result = subprocess.run(['git', 'apply', '--check', '-v', str(patch)], cwd=source, env=env,
+                            capture_output=True, text=True)
+    if 'Skipped patch' in result.stderr + result.stdout:
+        raise RuntimeError(f'git skipped the files of {patch} in {source}')
     if result.returncode == 0:
-        run(['git', 'apply', patch], cwd=source)
+        run(['git', 'apply', patch], cwd=source, env=env)
     else:
         reverse = subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)],
-                                 cwd=source, capture_output=True)
+                                 cwd=source, env=env, capture_output=True)
         if reverse.returncode == 0:
             return
         # Some pinned Soju patches have overlapping hunk context rejected by
@@ -110,7 +112,7 @@ def build(work, tools, headers, jobs):
     soju = extract(work, 'soju') / ('soju-' + SOJU)
     mono = extract(work, 'mono') / 'wine-mono-10.4.1'
     patch = ROOT / 'patches/wine-v1-canvas.patch'
-    if sha(patch) != '9330cab51c59edbd5b8e992f7ba3b71b2dac7ecd2bd50bc4ad1d9cb629441eb4':
+    if sha(patch) != '33d57c155761838988d98777a7cddb1b2d00417d07b2e19ca9533221aa9b6f65':
         raise RuntimeError('The accepted native driver patch changed')
     apply_once(wine, patch)
     # Mouselook with raw mouse input, accepted after the owner's play-tests on
@@ -136,6 +138,9 @@ def build(work, tools, headers, jobs):
     # WINE_DISPLAY_LOG, WINEMAC_INPUT_STATS) stay off unless set. From 1.6, audio
     # devices connected or removed while a program runs reach it (wine-audio-devices), and
     # services keep their security descriptors (wine-service-security).
+    # From 1.7 (PR #89): third-party pads in Xbox 360 mode reach programs
+    # (wine-winebus-xinput-any-pad) and XInput notices a pad plugged in later
+    # (wine-xinput-hotplug-check).
     for name, expected in V1_PATCHES.items():
         p = ROOT / 'patches' / name
         if sha(p) != expected:

@@ -1,0 +1,88 @@
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -3666,8 +3666,9 @@
+     {
+         int bits = sizeof(pressedKeyCodes[0]) * 8;
+         int index = keyCode / bits;
+-        uint32_t mask = 1 << (keyCode % bits);
+-        return (pressedKeyCodes[index] & mask) != 0;
++        uint32_t mask = 1u << (keyCode % bits);
++        if (index >= (int)(sizeof(pressedKeyCodes) / sizeof(pressedKeyCodes[0]))) return NO;
++        return (__atomic_load_n(&pressedKeyCodes[index], __ATOMIC_RELAXED) & mask) != 0;
+     }
+ 
+     /* Tell Wine that every key we still believe is held has been released.
+@@ -3693,10 +3694,10 @@
+         {
+             macdrv_event* event;
+ 
+-            if (!pressedKeyCodes[i / bits]) { i += bits - 1; continue; }
+-            if (![self isKeyPressed:i]) continue;
+-
+-            [self noteKey:i pressed:FALSE];
++            uint32_t *word = &pressedKeyCodes[i / bits];
++            uint32_t mask = 1u << (i % bits);
++            if (!__atomic_load_n(word, __ATOMIC_RELAXED)) { i += bits - 1; continue; }
++            if (!(__atomic_fetch_and(word, ~mask, __ATOMIC_RELAXED) & mask)) continue;
+ 
+             event = macdrv_create_event(KEY_RELEASE, window);
+             event->key.keycode   = i;
+@@ -3707,15 +3708,18 @@
+         }
+     }
+ 
++    /* Both the direct input queue and AppKit publish key state. Each
++     * operation changes one bit without overwriting another key's update. */
+     - (void) noteKey:(uint16_t)keyCode pressed:(BOOL)pressed
+     {
+         int bits = sizeof(pressedKeyCodes[0]) * 8;
+         int index = keyCode / bits;
+-        uint32_t mask = 1 << (keyCode % bits);
++        uint32_t mask = 1u << (keyCode % bits);
++        if (index >= (int)(sizeof(pressedKeyCodes) / sizeof(pressedKeyCodes[0]))) return;
+         if (pressed)
+-            pressedKeyCodes[index] |= mask;
++            __atomic_fetch_or(&pressedKeyCodes[index], mask, __ATOMIC_RELAXED);
+         else
+-            pressedKeyCodes[index] &= ~mask;
++            __atomic_fetch_and(&pressedKeyCodes[index], ~mask, __ATOMIC_RELAXED);
+     }
+ 
+     - (void) window:(WineWindow*)window isBeingDragged:(BOOL)dragged
+@@ -4364,6 +4368,13 @@
+             ret = TRUE;
+         else if (type == NSEventTypeKeyDown)
+         {
++            /* After focus or layout recovery, an old repeat must not
++             * start movement again. Restrict this to the active game.
++             * A repeat of a key still held takes its usual route. */
++            if (mouselookWindow && [anEvent isARepeat] && ![self isKeyPressed:anEvent.keyCode] &&
++                mouselookWindow == [self mouselookTarget])
++                return TRUE;
++
+             // -[NSApplication sendEvent:] seems to consume presses of the Help
+             // key (Insert key on PC keyboards), so we have to bypass it and
+             // send the event directly to the window.
+@@ -4379,13 +4390,16 @@
+             if ([self isKeyPressed:keyCode])
+             {
+                 WineWindow* window = (WineWindow*)[anEvent window];
+-                [self noteKey:keyCode pressed:FALSE];
+-                /* An event that arrives without a window of ours behind it (a
+-                 * full screen game, a window torn down mid-press) would drop the
+-                 * release and leave the key stuck down in Wine.  Send it to the
+-                 * front window instead. */
++                /* A release can arrive without a Wine window. If window
++                 * enumeration misses the game too, use the existing aim
++                 * target only while it is still the active key window. */
+                 if (![window isKindOfClass:[WineWindow class]])
+                     window = [self frontWineWindow];
++                if (!window && mouselookWindow && mouselookWindow == [self mouselookTarget])
++                    window = mouselookWindow;
++                /* postKey: clears the held bit after queueing a real release.
++                 * An old AppKit copy rejected there must not clear a newer
++                 * HID press. Keep our record too if no window can take it. */
+                 if (window)
+                     [window postKeyEvent:anEvent];
+             }

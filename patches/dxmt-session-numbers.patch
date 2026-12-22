@@ -1,0 +1,279 @@
+diff --git a/src/winemetal/unix/meson.build b/src/winemetal/unix/meson.build
+--- a/src/winemetal/unix/meson.build
++++ b/src/winemetal/unix/meson.build
+@@ -2,6 +2,7 @@
+   'winemetal_unix.c',
+   'cache.c',
+   'display_log.c',
++  'session_numbers.c',
+   'pipeline_recipe.c',
+   'pipeline_cache.c',
+ ]
+diff --git a/src/winemetal/unix/session_numbers.c b/src/winemetal/unix/session_numbers.c
+new file mode 100644
+--- /dev/null
++++ b/src/winemetal/unix/session_numbers.c
+@@ -0,0 +1,225 @@
++/* Session numbers (Recall 2.0 Preview, REC-154): how a whole run of the game performed, in one small
++ * file, on every session, whatever the logging setting.
++ *
++ * DXMT_SESSION_REPORT names a folder; the file is <folder>/frames-<Mac pid>.json. Recall's worker
++ * sets it to the session's log folder and reads the file when the game has closed. It is written
++ * when the first frame is handed over, then every ten seconds from a background queue, and when the
++ * process exits, each time whole (written aside, then renamed): a game that crashes or is ended
++ * still leaves numbers at most ten seconds old. While the game runs but shows nothing new, the file
++ * keeps being rewritten with the same last_frame_unix_ms, which is how a frozen picture is told from
++ * a closed game.
++ *
++ * What it costs: for each frame, one clock reading, a few additions under an uncontended lock and
++ * one handler that Metal calls when the frame is on screen. Nothing is allocated per frame beyond
++ * that handler's block, and nothing is written from the thread that draws. The counts live in fixed
++ * tables, so a long session uses no more memory than a short one.
++ *
++ * What it measures:
++ * - frame intervals: the time between one frame being handed to the display and the next (what the
++ *   game's own frame-rate display counts). A gap of two seconds or more is a pause (the game hidden,
++ *   or a load without a picture), counted apart and left out of the frame rate;
++ * - latency: from a frame being handed over to the time macOS says it was on screen (the drawable's
++ *   presentedTime). A frame macOS never showed counts as dropped.
++ * Only the swap chain that is presenting counts: frames for another layer while it is active are
++ * tallied as other_presents and otherwise ignored. */
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <QuartzCore/QuartzCore.h>
++#include <os/lock.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <sys/time.h>
++#include "session_numbers.h"
++
++/* Frame intervals: 0.25 ms steps to 50 ms, 2 ms steps to 250 ms, 25 ms steps to 2 s. */
++#define INTERVAL_BUCKETS 370
++#define PAUSE_SECONDS 2.0
++/* Latency: 1 ms steps to 250 ms, and one bucket for anything longer. */
++#define LATENCY_BUCKETS 251
++
++static os_unfair_lock numbers_lock = OS_UNFAIR_LOCK_INIT;
++static char report_path[4096];
++static int enabled = -1;
++static struct {
++  uint64_t frames, pauses, dropped, other_presents, latency_frames;
++  uint64_t over_25ms, over_50ms, over_100ms;
++  double active_seconds, pause_seconds, max_interval, latency_sum, max_latency;
++  double last_present;  /* CACurrentMediaTime of the last frame handed over */
++  uint64_t first_frame_unix_ms, last_frame_unix_ms;
++  uint32_t width, height;
++  uint32_t intervals[INTERVAL_BUCKETS];
++  uint32_t latency[LATENCY_BUCKETS];
++} numbers;
++static void *current_layer;
++
++static uint64_t unix_ms(void) {
++  struct timeval now;
++  gettimeofday(&now, NULL);
++  return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_usec / 1000;
++}
++
++static unsigned interval_bucket(double seconds) {
++  double ms = seconds * 1000.0;
++  if (ms < 50.0) return (unsigned)(ms * 4.0);
++  if (ms < 250.0) return 200 + (unsigned)((ms - 50.0) / 2.0);
++  unsigned bucket = 300 + (unsigned)((ms - 250.0) / 25.0);
++  return bucket < INTERVAL_BUCKETS ? bucket : INTERVAL_BUCKETS - 1;
++}
++
++/* The upper edge of an interval bucket, in milliseconds. */
++static double interval_edge(unsigned bucket) {
++  if (bucket < 200) return (bucket + 1) * 0.25;
++  if (bucket < 300) return 50.0 + (bucket - 199) * 2.0;
++  return 250.0 + (bucket - 299) * 25.0;
++}
++
++/* The value below which FRACTION of the counted entries fall, by each bucket's upper edge. */
++static double percentile(const uint32_t *counts, unsigned buckets, uint64_t total, double fraction, int latency) {
++  if (!total) return 0.0;
++  uint64_t wanted = (uint64_t)(fraction * (double)total), seen = 0;
++  if (wanted >= total) wanted = total - 1;
++  for (unsigned i = 0; i < buckets; i++) {
++    seen += counts[i];
++    if (seen > wanted) return latency ? (double)(i + 1) : interval_edge(i);
++  }
++  return latency ? (double)buckets : interval_edge(buckets - 1);
++}
++
++static void append_counts(NSMutableString *json, const uint32_t *counts, unsigned buckets) {
++  /* Runs of empty buckets are common: "index:count" pairs keep the file small. */
++  BOOL first = YES;
++  for (unsigned i = 0; i < buckets; i++) {
++    if (!counts[i]) continue;
++    [json appendFormat:@"%s\"%u\":%u", first ? "" : ",", i, counts[i]];
++    first = NO;
++  }
++}
++
++static void write_report(void) {
++  __typeof__(numbers) now;
++  os_unfair_lock_lock(&numbers_lock);
++  now = numbers;
++  os_unfair_lock_unlock(&numbers_lock);
++  if (!now.first_frame_unix_ms) return;
++  uint64_t intervals = 0;
++  for (unsigned i = 0; i < INTERVAL_BUCKETS; i++) intervals += now.intervals[i];
++  double p99 = percentile(now.intervals, INTERVAL_BUCKETS, intervals, 0.99, 0);
++  NSMutableString *json = [NSMutableString stringWithCapacity:4096];
++  [json appendFormat:@"{\"schema\":1,\"pid\":%d,\"first_frame_unix_ms\":%llu,\"last_frame_unix_ms\":%llu,\"updated_unix_ms\":%llu,",
++        (int)getpid(), now.first_frame_unix_ms, now.last_frame_unix_ms, unix_ms()];
++  [json appendFormat:@"\"frames\":%llu,\"active_seconds\":%.3f,\"pauses\":%llu,\"pause_seconds\":%.3f,\"width\":%u,\"height\":%u,",
++        now.frames, now.active_seconds, now.pauses, now.pause_seconds, now.width, now.height];
++  [json appendFormat:@"\"fps_average\":%.2f,\"fps_1_percent_low\":%.2f,",
++        now.active_seconds > 0 ? (double)intervals / now.active_seconds : 0.0, p99 > 0 ? 1000.0 / p99 : 0.0];
++  [json appendFormat:@"\"interval_ms\":{\"count\":%llu,\"average\":%.3f,\"p50\":%.2f,\"p90\":%.2f,\"p99\":%.2f,\"p999\":%.2f,\"max\":%.2f},",
++        intervals, intervals ? now.active_seconds * 1000.0 / (double)intervals : 0.0,
++        percentile(now.intervals, INTERVAL_BUCKETS, intervals, 0.50, 0), percentile(now.intervals, INTERVAL_BUCKETS, intervals, 0.90, 0),
++        p99, percentile(now.intervals, INTERVAL_BUCKETS, intervals, 0.999, 0), now.max_interval * 1000.0];
++  [json appendFormat:@"\"over_25ms\":%llu,\"over_50ms\":%llu,\"over_100ms\":%llu,", now.over_25ms, now.over_50ms, now.over_100ms];
++  [json appendFormat:@"\"latency_ms\":{\"count\":%llu,\"average\":%.2f,\"p50\":%.0f,\"p90\":%.0f,\"p99\":%.0f,\"max\":%.1f},\"dropped\":%llu,\"other_presents\":%llu,",
++        now.latency_frames, now.latency_frames ? now.latency_sum * 1000.0 / (double)now.latency_frames : 0.0,
++        percentile(now.latency, LATENCY_BUCKETS, now.latency_frames, 0.50, 1), percentile(now.latency, LATENCY_BUCKETS, now.latency_frames, 0.90, 1),
++        percentile(now.latency, LATENCY_BUCKETS, now.latency_frames, 0.99, 1), now.max_latency * 1000.0, now.dropped, now.other_presents];
++  [json appendString:@"\"interval_buckets\":\"0.25 ms to 50 ms, 2 ms to 250 ms, 25 ms to 2000 ms\",\"interval_counts\":{"];
++  append_counts(json, now.intervals, INTERVAL_BUCKETS);
++  [json appendString:@"},\"latency_buckets\":\"1 ms to 250 ms, then longer\",\"latency_counts\":{"];
++  append_counts(json, now.latency, LATENCY_BUCKETS);
++  [json appendString:@"}}\n"];
++  const char *text = json.UTF8String;
++  size_t length = strlen(text), done = 0;
++  char temp[4200];
++  if (snprintf(temp, sizeof(temp), "%s.tmp", report_path) >= (int)sizeof(temp)) return;
++  int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
++  if (fd < 0) return;
++  while (done < length) {
++    ssize_t n = write(fd, text + done, length - done);
++    if (n <= 0) break;
++    done += (size_t)n;
++  }
++  close(fd);
++  if (done != length || rename(temp, report_path)) unlink(temp);
++}
++
++static dispatch_queue_t report_queue;
++static void final_report(void) { write_report(); }
++
++static void start(void) {
++  const char *folder = getenv("DXMT_SESSION_REPORT");
++  if (!folder || folder[0] != '/' ||
++      snprintf(report_path, sizeof(report_path), "%s%sframes-%d.json", folder, folder[strlen(folder) - 1] == '/' ? "" : "/", (int)getpid()) >= (int)sizeof(report_path)) {
++    enabled = 0;
++    return;
++  }
++  report_queue = dispatch_queue_create("recall.session-numbers", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
++  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, report_queue);
++  dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), 10 * NSEC_PER_SEC, NSEC_PER_SEC);
++  dispatch_source_set_event_handler(timer, ^{ write_report(); });
++  dispatch_resume(timer);  /* kept for the life of the process */
++  atexit(final_report);
++  enabled = 1;
++}
++
++void WMTSessionNumbersPresent(id<MTLDrawable> drawable) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{ start(); });
++  if (enabled != 1 || !drawable) return;
++  double now = CACurrentMediaTime();
++  void *layer = [drawable respondsToSelector:@selector(layer)] ? (__bridge void *)[(id<CAMetalDrawable>)drawable layer] : NULL;
++  BOOL first = NO;
++  os_unfair_lock_lock(&numbers_lock);
++  if (layer != current_layer && current_layer && now - numbers.last_present < 1.0) {
++    /* Another swap chain while the one being measured is still presenting. */
++    numbers.other_presents++;
++    os_unfair_lock_unlock(&numbers_lock);
++    return;
++  }
++  BOOL same_layer = layer == current_layer;
++  current_layer = layer;
++  if (numbers.last_present > 0 && same_layer) {
++    double interval = now - numbers.last_present;
++    if (interval >= PAUSE_SECONDS) {
++      numbers.pauses++;
++      numbers.pause_seconds += interval;
++    } else {
++      numbers.intervals[interval_bucket(interval)]++;
++      numbers.active_seconds += interval;
++      if (interval > numbers.max_interval) numbers.max_interval = interval;
++      if (interval > 0.025) numbers.over_25ms++;
++      if (interval > 0.050) numbers.over_50ms++;
++      if (interval > 0.100) numbers.over_100ms++;
++    }
++  }
++  numbers.last_present = now;
++  numbers.frames++;
++  numbers.last_frame_unix_ms = unix_ms();
++  if (!numbers.first_frame_unix_ms) {
++    numbers.first_frame_unix_ms = numbers.last_frame_unix_ms;
++    first = YES;
++  }
++  if ((numbers.frames & 255) == 1 && [drawable respondsToSelector:@selector(texture)]) {
++    id<MTLTexture> texture = [(id<CAMetalDrawable>)drawable texture];
++    numbers.width = (uint32_t)texture.width;
++    numbers.height = (uint32_t)texture.height;
++  }
++  os_unfair_lock_unlock(&numbers_lock);
++  [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++    CFTimeInterval at = shown.presentedTime;
++    os_unfair_lock_lock(&numbers_lock);
++    if (at <= 0.0) {
++      numbers.dropped++;
++    } else {
++      double latency = at - now;
++      if (latency < 0.0) latency = 0.0;
++      unsigned bucket = (unsigned)(latency * 1000.0);
++      numbers.latency[bucket < LATENCY_BUCKETS ? bucket : LATENCY_BUCKETS - 1]++;
++      numbers.latency_frames++;
++      numbers.latency_sum += latency;
++      if (latency > numbers.max_latency) numbers.max_latency = latency;
++    }
++    os_unfair_lock_unlock(&numbers_lock);
++  }];
++  if (first) dispatch_async(report_queue, ^{ write_report(); });
++}
+diff --git a/src/winemetal/unix/session_numbers.h b/src/winemetal/unix/session_numbers.h
+new file mode 100644
+--- /dev/null
++++ b/src/winemetal/unix/session_numbers.h
+@@ -0,0 +1,6 @@
++#pragma once
++#import <Metal/Metal.h>
++
++/* Session numbers (Recall 2.0 Preview, REC-154): see session_numbers.c. Called once for each frame
++ * handed to the display, before it is; does nothing unless DXMT_SESSION_REPORT names a folder. */
++void WMTSessionNumbersPresent(id<MTLDrawable> drawable);
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -17,6 +17,7 @@
+ #include "../winemetal_thunks.h"
+ #include "../airconv_thunks.h"
+ #include "display_log.h"
++#include "session_numbers.h"
+ #include "pipeline_cache.h"
+ #include "pipeline_recipe.h"
+ 
+@@ -1332,6 +1333,7 @@
+ _MTLCommandBuffer_presentDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
+   WMTDisplayLogPresent((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg, 0.0);
++  WMTSessionNumbersPresent((id<MTLDrawable>)params->arg);
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
+   return STATUS_SUCCESS;
+ }
+@@ -1340,6 +1342,7 @@
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
+   WMTDisplayLogPresent((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg0, params->arg1);
++  WMTSessionNumbersPresent((id<MTLDrawable>)params->arg0);
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;

@@ -4,5 +4,7 @@
 *.sh text eol=lf
 # Preserve patch bytes so the recorded build hashes remain meaningful.
 *.patch -text -whitespace
+# Headphone surround's head table is binary data, accepted by hash (scripts/repo_guard.py).
+app/Resources/Surround/kemar.head -text -diff
 # Keep third-party license text byte-for-byte, including upstream whitespace.
 licenses/** -text -whitespace

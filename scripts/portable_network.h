@@ -172,6 +172,40 @@ static BOOL configureBattleNetMemory(NSString *engine) {
     return ok;
 }
 
+/* Overwatch's own web pages (REC-136; GitHub #83). Overwatch shows pages such as Korean accounts'
+ * Events in its own browser, _retail_/BlizzardBrowser/BlizzardBrowser.exe (Chromium). When a page
+ * plays sound, Chromium hands Windows' "Now Playing" controls the page's picture
+ * (system_media_controls_win.cc, SetThumbnail), which needs a Windows stream Wine doesn't have
+ * (Windows.Storage.Streams.InMemoryRandomAccessStream). Chromium checks for it only in its debug
+ * builds, so the browser crashed seconds after the page opened and the Events page never loaded
+ * (the player's log: the missing class, then an access violation in libcef.dll). Wine does have
+ * the "Now Playing" controls themselves (windows.media.mediacontrol), which is why Chromium got
+ * that far. Turned off for BlizzardBrowser.exe alone, Chromium finds no "Now Playing" controls,
+ * as on a Windows without them, and never asks for the picture: probed with a stand-in
+ * BlizzardBrowser.exe, the controls' factory fails (0x8007007E) while every other program keeps
+ * them. Battle.net's own browser runs inside Battle.net.exe and is untouched. Each browser
+ * process reads it as it starts. */
+static NSString *const gameBrowserLibrariesKey=@"Software\\Wine\\AppDefaults\\BlizzardBrowser.exe\\DllOverrides";
+static NSString *const gameBrowserMediaControls=@"windows.media.mediacontrol";
+/* Without ENGINE it only reports whether the value is missing. The registry tool runs only
+ * then. Never fails: setup and launches go on, and the next launch tries again. Reports
+ * game_browser. */
+static BOOL configureGameBrowser(NSString *engine) {
+    NSDictionary *values=userRegistryValues(gameBrowserLibrariesKey);
+    // An empty string is Wine's "disabled" for a library (an absent value is Wine's default).
+    BOOL set=[values[gameBrowserMediaControls] isEqual:@"\"\""],ok=YES;
+    NSMutableDictionary *details=[@{@"media_controls_off":@YES,@"changed":@NO} mutableCopy];
+    if(!values)details[@"registry"]=@"unreadable";
+    if(engine && !set) {
+        ok=registryTool(engine,@[@"add",[@"HKCU\\" stringByAppendingString:gameBrowserLibrariesKey],@"/v",gameBrowserMediaControls,@"/t",@"REG_SZ",@"/d",@"",@"/f"],@"game-browser.log");
+        details[@"changed"]=@(ok);
+        if(!ok)details[@"failed"]=@YES;
+    }
+    else if(!engine)details[@"changed"]=@((BOOL)!set);
+    event(@"game_browser",details);
+    return ok;
+}
+
 /* Links opened from Battle.net or Overwatch (REC-84; GitHub #69). Windows programs open a web or
  * email link through Wine's winebrowser.exe, which runs the Mac command named in WineBrowser's
  * Browsers (Mailers for email) with the link added (programs/winebrowser/main.c; each entry is

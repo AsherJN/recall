@@ -119,14 +119,17 @@ func progress(_ phase: String, _ values: [String: Any] = [:]) {
     guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return }
     print(String(decoding: data, as: UTF8.self)); fflush(stdout)
 }
+// How many of the pipelines handled last the main window lists (cache/preparing.json).
+let recentShown = 12
 // Follows the preparation tool's diagnostic log (DXMT_PIPELINE_CACHE_LOG), which
 // records each pipeline as the tool restores or compiles it, and sends them in
 // batches: a short key, the milliseconds it took, and whether it is new.
 final class PipelineFeed {
     let log: URL, previous: Set<String>
     var offset: UInt64 = 0, pending: [UInt8] = [], batch: [[Any]] = [], sent = Date(), counted = Date.distantPast
-    // New pipelines built so far, passed on at most once a second (the main window's progress).
-    var built = Set<String>(), onBuilt: ((Int) -> Void)?
+    // New pipelines built so far and the dozen handled last, oldest first, passed on at most
+    // once a second (the main window's progress and its list of the shaders just prepared).
+    var built = Set<String>(), recent: [[Any]] = [], onBuilt: ((Int, [[Any]]) -> Void)?
     init(_ log: URL, _ previous: Set<String>) { self.log = log; self.previous = previous }
     func poll(_ tool: Process, _ final: Bool) {
         if let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: "\(log.path)-\(tool.processIdentifier).jsonl")) {
@@ -140,10 +143,12 @@ final class PipelineFeed {
             guard let entry = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], entry["event"] as? String == "prewarm",
                   entry["success"] as? Bool == true, let key = entry["key"] as? String, validKey(key),
                   let us = (entry["duration_us"] as? NSNumber)?.doubleValue, us.isFinite, us >= 0 else { continue }
-            batch.append([String(key.prefix(12)), (min(us, 600000000) / 100).rounded() / 10, !previous.contains(key)])
+            let item: [Any] = [String(key.prefix(12)), (min(us, 600000000) / 100).rounded() / 10, !previous.contains(key)]
+            batch.append(item); recent.append(item)
+            if recent.count > recentShown { recent.removeFirst(recent.count - recentShown) }
             if !previous.contains(key) { built.insert(key) }
         }
-        if final || Date().timeIntervalSince(counted) >= 1 { counted = Date(); onBuilt?(built.count) }
+        if final || Date().timeIntervalSince(counted) >= 1 { counted = Date(); onBuilt?(built.count, recent) }
         guard final || Date().timeIntervalSince(sent) >= 0.25 else { return }
         while !batch.isEmpty { progress("pipelines", ["items": Array(batch.prefix(400))]); batch.removeFirst(min(400, batch.count)) }
         sent = Date()
@@ -319,7 +324,7 @@ func consolidate() throws -> URL {
 // Before a session (launch), once per app, macOS version and GPU and within the launch's
 // budget. After one, every time and every learned pipeline: Metal skips what the cache
 // already holds, so this only adds what it lacks, whatever cleared it.
-func warm(_ folder: URL, _ costs: [String: Double], after: Bool = false) throws -> Int {
+func warm(_ folder: URL, _ costs: [String: Double], after: Bool = false, recent: [[Any]] = [], onRecent: (([[Any]]) -> Void)? = nil) throws -> Int {
     guard let app = gameApp, !costs.isEmpty,
           let identifier = gameIdentifier(app),
           identifier.range(of: "^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$", options: .regularExpression) != nil, !identifier.contains("..") else { return 0 }
@@ -342,6 +347,8 @@ func warm(_ folder: URL, _ costs: [String: Double], after: Bool = false) throws 
     let list = work.appendingPathComponent("warm-selection.json"); try save(selection, list)
     let seconds = after ? 1800 : min(300, remaining - 20)
     let feed = PipelineFeed(work.appendingPathComponent("warm-log"), Set(costs.keys))
+    feed.recent = recent
+    if let onRecent { feed.onBuilt = { _, last in onRecent(last) } }
     defer { for file in (try? fm.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? [] where file.lastPathComponent.hasPrefix("warm-log-") { try? fm.removeItem(at: file) } }
     progress("warming", ["target": selection.count])
     let output = work.appendingPathComponent("warm.json"), code: Int32
@@ -378,8 +385,10 @@ func removeArchiverFolders(since before: Set<String>) {
         try? fm.removeItem(at: folder)
     }
 }
-// While a session's preparation runs: how many pipelines are ready of all learned,
-// for the launcher's main window.
+// While a session's preparation runs: how many pipelines are ready of all learned, and
+// the dozen prepared last (recent, oldest first: each a short key, the milliseconds it
+// took and whether it is new, as the pipelines events carry them), for the launcher's
+// main window. The list carries on from one batch to the next and into the warm-up.
 let preparing = root.appendingPathComponent("cache/preparing.json")
 func prepare() throws {
     let original = try consolidate()
@@ -445,7 +454,9 @@ func prepare() throws {
     for entry in try packEntries(original) where (try? sha(original.appendingPathComponent("archives/\(entry.hash).metallib"))) != entry.hash {
         damaged.insert(entry.hash)
     }
-    try? save(["ready": ready, "learned": costs.count], preparing)
+    var recent: [[Any]] = []
+    func record(_ ready: Int) { try? save(["ready": ready, "learned": costs.count, "recent": recent], preparing) }
+    record(ready)
     defer { try? fm.removeItem(at: preparing) }
     let staging = root.appendingPathComponent("pipeline-staging")
     let clone = staging.appendingPathComponent("cache"), candidate = clone.appendingPathComponent(original.lastPathComponent)
@@ -458,8 +469,9 @@ func prepare() throws {
                    "DXMT_PIPELINE_CACHE_VERIFY_ONLY":mode == "verify" ? "1":"0"]
         let feed = mode == "prepare" ? PipelineFeed(staging.appendingPathComponent("prepare-log"), previous) : nil
         // Progress within the batch, so the main window's ring moves while a batch builds.
-        let fresh = selection.filter { !previous.contains($0) }.count, readyBefore = ready, learned = costs.count
-        feed?.onBuilt = { count in try? save(["ready": readyBefore + min(count, fresh), "learned": learned], preparing) }
+        let fresh = selection.filter { !previous.contains($0) }.count, readyBefore = ready
+        feed?.recent = recent
+        feed?.onBuilt = { count, last in recent = last; record(readyBefore + min(count, fresh)) }
         if let feed { env["DXMT_PIPELINE_CACHE_LOG"] = feed.log.path }
         let output = staging.appendingPathComponent(mode + ".json")
         let before = archiverFolders(); defer { removeArchiverFolders(since: before) }
@@ -535,7 +547,7 @@ func prepare() throws {
         previous = catalog; ready = catalog.count; added += newly
         let earlier = (try? json(report))?["added"] as? Int ?? 0
         try? save(["added": earlier + newly], report)
-        try? save(["ready": ready, "learned": costs.count], preparing)
+        record(ready)
         print("Prepared and verified \(captured.count) learned pipelines; \(ready) of \(costs.count) ready")
         damaged.subtract(rebuilt)
         // Anything selected but not built (it failed, or finished past the deadline)
@@ -546,7 +558,7 @@ func prepare() throws {
         close(lock); lock = open(original.appendingPathComponent("write.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0 else { break }
     }
-    if interrupted == 0 { warmed = try warm(original, costs, after: true) }
+    if interrupted == 0 { warmed = try warm(original, costs, after: true, recent: recent) { last in recent = last; record(ready) } }
     // Recorded after the warm-up, so the launcher's status names the macOS until it's all done.
     if finished && interrupted == 0 { recordOptimized() }
 }

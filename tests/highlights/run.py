@@ -72,7 +72,10 @@ FINISH_LIMIT = 10000                              # ms from Finalize to the fini
 
 
 def pinned_engine():
-    version = json.loads((ROOT/'app/Resources/release.json').read_text())['runtimeVersion']
+    # This fixture drives the Rosetta engine (its layout and its Intel Wine); from the 2.0 Preview the
+    # app also carries a FEX engine, which is the default and so what runtimeVersion names.
+    release = json.loads((ROOT/'app/Resources/release.json').read_text())
+    version = release.get('engines', {}).get('rosetta', {}).get('version') or release['runtimeVersion']
     return ROOT/'runtime/phase-2/artifacts'/version
 
 

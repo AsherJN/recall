@@ -1,0 +1,315 @@
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -30,2 +30,3 @@
+ #include <os/lock.h>
++#include <sys/sysctl.h>
+ #include <mach/mach_time.h>
+@@ -1208,17 +1209,15 @@
+  * keyboard reports F1-F12 whether or not macOS then makes the key brightness or volume, so
+  * reading them here would send the game an F-key with every volume change.
+  *
+- * The two copies of one key are matched by when the keyboard sent it, not by when each arrived:
+- * AppKit's event carries that time and this queue runs within a fraction of a millisecond of
+- * it, while the main thread can be hundreds of milliseconds late.  A copy that arrives after
+- * the key's opposite event has already gone to Wine with a later time is dropped as well: a
+- * press delivered after its own release would leave the key held in the game.
++ * Match both copies by the keyboard's event time. Either callback can run
++ * late. Never replay an old press after the corresponding release.
+  * Needs Input Monitoring, which Recall has for the High-precision mouse. */
++static uint64_t hid_key_tick_rate;
+ static IOHIDManagerRef hid_key_manager;
+ static dispatch_queue_t hid_key_queue;
+ static os_unfair_lock hid_key_lock = OS_UNFAIR_LOCK_INIT;
+ static WineWindow *hid_key_window;          /* key Wine window while active; retained, under hid_key_lock */
+-/* Under hid_key_lock, uptime ns, by Mac key code and direction (0 release, 1 press):
++/* Under hid_key_post_lock, uptime ns, by Mac key code and direction (0 release, 1 press):
+  * a key this queue posted and whose AppKit copy is still to come; a key AppKit posted first;
+  * and the latest one posted to Wine by either path. */
+ static unsigned long long hid_key_hid_ns[128][2], hid_key_appkit_ns[128][2], hid_key_posted_ns[128][2];
+@@ -1258,54 +1257,132 @@
+ }
+ 
+ /* hid-key matching: begin (tests/hid_keys compiles the lines down to "hid-key matching: end") */
+-static inline BOOL hid_key_near(unsigned long long a, unsigned long long b)
+-{
+-    return a && b && (a > b ? a - b : b - a) < hid_key_match_ns;
+-}
+-
+-/* Main thread: AppKit's copy of a key the keyboard sent at STAMP (uptime ns; 0 when unknown).
+- * Returns NO when it must not go to Wine: HID already delivered it, or its opposite event went
+- * to Wine with a later time. */
++static const uint64_t hid_key_clock_slop_ns = 100000;  /* 0.1 ms for clock conversion */
++
++/* A translated process can use nanoseconds for its own Mach clock even when
++ * the device reports use hardware ticks. Choose the representation nearest
++ * this callback. Leave an unknown time to AppKit. A late callback
++ * is not a valid timestamp for deciding whether to post another press.
++ * This clock is used only to pair copies. It never releases a held key. */
++static uint64_t hid_key_stamp_ns(uint64_t ticks, uint64_t now, uint64_t frequency)
++{
++    if (!ticks || !frequency) return 0;
++    if (frequency != 1000000000)
++    {
++        __uint128_t ns = (__uint128_t)ticks * 1000000000 / frequency;
++        if (ns <= UINT64_MAX && (ns > now ? ns - now : now - ns) < (ticks > now ? ticks - now : now - ticks))
++            ticks = ns;
++    }
++    if (ticks > now) return ticks - now <= hid_key_clock_slop_ns ? now : 0;
++    return ticks;
++}
++
++/* A shortcut can leave one edge to AppKit. While that edge is still
++ * pending, sending a newer edge from HID can overtake an entire tap.
++ * Defer only this key. Other keys must still release immediately.
++ * As with the copy timestamps, this is transient driver state, never
++ * part of any report. All access is under hid_key_post_lock. */
++static uint64_t hid_key_appkit_seen_ns, hid_key_deferred_ns[128];
++
++static void hid_key_defer_locked(uint16_t keyCode, uint64_t stamp)
++{
++    if (stamp > hid_key_deferred_ns[keyCode]) hid_key_deferred_ns[keyCode] = stamp;
++}
++
++/* Both queues use the keyboard's event time. If an opposite edge has
++ * already overtaken this copy, do not consume a later tap's pending match.
++ * Conversely a pending copy from before the opposite edge cannot be this
++ * tap, even when two taps are closer than the matching tolerance. */
++static BOOL hid_key_copy_locked(uint16_t keyCode, BOOL pressed, unsigned long long stamp, BOOL from_hid)
++{
++    unsigned long long *hid = &hid_key_hid_ns[keyCode][pressed];
++    unsigned long long *appkit = &hid_key_appkit_ns[keyCode][pressed];
++    unsigned long long *ours = from_hid ? hid : appkit;
++    unsigned long long *other = from_hid ? appkit : hid;
++    unsigned long long opposite = hid_key_posted_ns[keyCode][!pressed];
++
++    if (!from_hid && stamp > hid_key_appkit_seen_ns) hid_key_appkit_seen_ns = stamp;
++    if (from_hid && hid_key_deferred_ns[keyCode] > hid_key_appkit_seen_ns + hid_key_clock_slop_ns)
++    {
++        hid_key_defer_locked(keyCode, stamp);
++        hid_key_refused++;
++        return NO;
++    }
++    if (opposite > stamp)
++    {
++        hid_key_stale_dropped++;
++        return NO;
++    }
++    if (*other && *other >= opposite && (*other > stamp ? *other - stamp : stamp - *other) < hid_key_match_ns)
++    {
++        *other = 0;
++        if (from_hid) hid_key_hid_dropped++;
++        else hid_key_appkit_dropped++;
++        return NO;
++    }
++    /* Even if the other route missed an edge entirely, an older
++     * same-direction event must not wind the last delivery time back. */
++    if (hid_key_posted_ns[keyCode][pressed] > stamp)
++    {
++        hid_key_stale_dropped++;
++        return NO;
++    }
++    *ours = stamp;
++    hid_key_posted_ns[keyCode][pressed] = stamp;
++    return YES;
++}
++
++/* Main thread. AppKit's event timestamp is in seconds of uptime. */
+ static BOOL hid_key_appkit_copy(uint16_t keyCode, BOOL pressed, unsigned long long stamp)
+ {
+-    BOOL deliver = YES;
+     if (!hid_key_manager || keyCode >= 128 || !stamp) return YES;
+-    os_unfair_lock_lock(&hid_key_lock);
+-    if (hid_key_near(hid_key_hid_ns[keyCode][pressed], stamp))
+-    {
+-        deliver = NO;
+-        hid_key_hid_ns[keyCode][pressed] = 0;     /* one copy dropped per HID delivery */
+-        hid_key_appkit_dropped++;
+-    }
+-    else if (hid_key_posted_ns[keyCode][!pressed] > stamp)
+-    {
+-        deliver = NO;
+-        hid_key_stale_dropped++;
+-    }
+-    else
+-    {
+-        hid_key_appkit_ns[keyCode][pressed] = stamp;
+-        hid_key_posted_ns[keyCode][pressed] = stamp;
+-    }
+-    os_unfair_lock_unlock(&hid_key_lock);
++    return hid_key_copy_locked(keyCode, pressed, stamp, NO);
++}
++
++/* HID queue, with hid_key_post_lock held. */
++static BOOL hid_key_hid_copy(uint16_t keyCode, BOOL pressed, unsigned long long stamp)
++{
++    return hid_key_copy_locked(keyCode, pressed, stamp, YES);
++}
++/* hid-key matching: end */
++
++/* Either queue can accept a press, stall and let its release reach Wine
++ * first. Serialize the decision, queue insertion and held-bit update. Never
++ * hold the window/shortcut lock while posting or wait for the main thread.
++ * The OS repeat setting and keyboard layout are both handled outside. */
++static os_unfair_lock hid_key_post_lock = OS_UNFAIR_LOCK_INIT;
++
++static BOOL hid_key_post(WineWindow *window, uint16_t keyCode, BOOL pressed, NSUInteger modifiers,
++                         NSTimeInterval time, uint64_t stamp, BOOL direct, BOOL repeat)
++{
++    WineApplicationController *controller = [WineApplicationController sharedController];
++    macdrv_event *event = NULL;
++    BOOL deliver;
++
++    os_unfair_lock_lock(&hid_key_post_lock);
++    if (repeat)
++    {
++        /* Rosetta can receive an old AppKit repeat after the direct release. */
++        uint64_t released = hid_key_posted_ns[keyCode][NO];
++        deliver = !released || (hid_key_posted_ns[keyCode][YES] > released && (!stamp || stamp > released));
++    }
++    else if (direct) deliver = hid_key_hid_copy(keyCode, pressed, stamp);
++    else deliver = hid_key_appkit_copy(keyCode, pressed, stamp);
++
++    if (deliver)
++    {
++        event = macdrv_create_event(pressed ? KEY_PRESS : KEY_RELEASE, window);
++        event->key.keycode = keyCode;
++        event->key.modifiers = modifiers;
++        event->key.time_ms = [controller ticksForEventTime:time];
++        [window.queue postEvent:event];
++        /* An AppKit-only release may precede the main-queue focus check. */
++        [controller noteKey:keyCode pressed:pressed];
++    }
++    os_unfair_lock_unlock(&hid_key_post_lock);
++    if (event) macdrv_release_event(event);
+     return deliver;
+ }
+-
+-/* HID queue, with hid_key_lock held: this queue's copy of a key, arriving at NOW.  Returns NO
+- * when AppKit's copy of it went to Wine first. */
+-static BOOL hid_key_hid_copy(uint16_t keyCode, BOOL pressed, unsigned long long now)
+-{
+-    if (hid_key_near(hid_key_appkit_ns[keyCode][pressed], now))
+-    {
+-        hid_key_appkit_ns[keyCode][pressed] = 0;  /* AppKit was first this time */
+-        hid_key_hid_dropped++;
+-        return NO;
+-    }
+-    hid_key_hid_ns[keyCode][pressed] = now;
+-    hid_key_posted_ns[keyCode][pressed] = now;
+-    return YES;
+-}
+-/* hid-key matching: end */
+ 
+ static void hid_key_value(void *context, IOReturn result, void *sender, IOHIDValueRef value)
+ {
+@@ -1313,11 +1390,11 @@
+     uint32_t usage = IOHIDElementGetUsage(element);
+     BOOL pressed = IOHIDValueGetIntegerValue(value) != 0;
+     unsigned long long now = hid_key_now();
++    uint64_t stamp = hid_key_stamp_ns(IOHIDValueGetTimeStamp(value), now, hid_key_tick_rate);
+     WineWindow *window;
+     uint16_t keyCode;
+     CGEventFlags flags;
+-    macdrv_event *event;
+-    BOOL refused;
++    BOOL refused, secure;
+     int i;
+ 
+     if (IOHIDElementGetUsagePage(element) != kHIDPage_KeyboardOrKeypad || usage >= sizeof(hid_key_to_mac) ||
+@@ -1325,7 +1402,8 @@
+         return;
+     keyCode = hid_key_to_mac[usage] - 1;
+     flags = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+-    refused = (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn)) || IsSecureEventInputEnabled();
++    secure = IsSecureEventInputEnabled();
++    refused = !stamp || secure || (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn));
+     os_unfair_lock_lock(&hid_key_lock);
+     window = [hid_key_window retain];
+     for (i = 0; !refused && i < hid_key_shortcut_count; i++)
+@@ -1333,33 +1411,30 @@
+     if (!window || refused)
+     {
+         os_unfair_lock_unlock(&hid_key_lock);
++        if (window && !secure)
++        {
++            os_unfair_lock_lock(&hid_key_post_lock);
++            hid_key_defer_locked(keyCode, stamp ? stamp : now);
++            os_unfair_lock_unlock(&hid_key_post_lock);
++        }
+         [window release];
+         hid_key_refused++;
+         return;
+     }
+-    if (!hid_key_hid_copy(keyCode, pressed, now))
+-    {
+-        os_unfair_lock_unlock(&hid_key_lock);
++    os_unfair_lock_unlock(&hid_key_lock);
++
++    if (!hid_key_post(window, keyCode, pressed, adjusted_modifiers_for_settings((NSUInteger)flags),
++                      now / 1e9, stamp, YES, NO))
++    {
+         [window release];
+         return;
+     }
+-    os_unfair_lock_unlock(&hid_key_lock);
+-
+-    event = macdrv_create_event(pressed ? KEY_PRESS : KEY_RELEASE, window);
+-    event->key.keycode = keyCode;
+-    event->key.modifiers = adjusted_modifiers_for_settings((NSUInteger)flags);
+-    event->key.time_ms = [[WineApplicationController sharedController] ticksForEventTime:now / 1e9];
+-    [window.queue postEvent:event];
+-    macdrv_release_event(event);
+     hid_key_delivered++;
+-    if (hid_key_log)
+-        fprintf(stderr, "hid-key %.6f %s 0x%02x\n", CACurrentMediaTime(), pressed ? "down" : "up", keyCode);
+-    dispatch_async(dispatch_get_main_queue(), ^{
+-        WineApplicationController *controller = [WineApplicationController sharedController];
+-        [controller noteKey:keyCode pressed:pressed];
+-        /* The application resigned between this key and now: its release will not come here. */
+-        if (pressed && ![NSApp isActive]) [controller releasePressedKeys];
+-    });
++    /* Only a press can need recovery if the application just resigned. */
++    if (pressed)
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if (![NSApp isActive]) [[WineApplicationController sharedController] releasePressedKeys];
++        });
+     [window release];
+ }
+ 
+@@ -1442,6 +1517,16 @@
+     {
+         fprintf(stderr, "winemac: WINEMAC_KEY_SOURCE=hid needs Input Monitoring; keys stay with AppKit\n");
+         return;
++    }
++    /* hw.tbfrequency is the hardware clock rate even under Rosetta.
++     * Fall back to the process Mach timebase if the query is unavailable. */
++    size_t size = sizeof(hid_key_tick_rate);
++    if (sysctlbyname("hw.tbfrequency", &hid_key_tick_rate, &size, NULL, 0) || !hid_key_tick_rate)
++    {
++        mach_timebase_info_data_t info;
++        hid_key_tick_rate = 0;
++        if (mach_timebase_info(&info) == KERN_SUCCESS && info.numer)
++            hid_key_tick_rate = 1000000000ULL * info.denom / info.numer;
+     }
+     hid_key_log = getenv("WINEMAC_KEY_LOG") != NULL;
+     hid_key_queue = dispatch_queue_create("org.winehq.wine.winemac.hid-keys",
+@@ -2788,6 +2873,7 @@
+         /* The same key already went from IOHIDManager (WINEMAC_KEY_SOURCE=hid), or would arrive after its
+-           own opposite: drop this copy.  Only first key downs and key ups are matched: repeats stay
+-           here, and flagsChanged: (Shift, Control, Option, Caps Lock) comes here too. */
+-        if (([theEvent type] == NSEventTypeKeyDown || [theEvent type] == NSEventTypeKeyUp) && ![theEvent isARepeat] &&
+-            !hid_key_appkit_copy(keyCode, pressed, (unsigned long long)([theEvent timestamp] * 1e9)))
++           own opposite: check and queue it in one step. Modifiers stay with flagsChanged: and
++           AppKit-only sessions keep their existing path. */
++        if (hid_key_manager && keyCode < 128 &&
++            ([theEvent type] == NSEventTypeKeyDown || [theEvent type] == NSEventTypeKeyUp) &&
++            keyCode == [theEvent keyCode])
+         {
+@@ -2795,3 +2881,5 @@
+                 controller.keyboardType = CGEventGetIntegerValueField(cgevent, kCGKeyboardEventKeyboardType);
+-            return;     /* the HID delivery notes the key; a stale copy says nothing about it */
++            hid_key_post(self, keyCode, pressed, modifiers, [theEvent timestamp],
++                         (uint64_t)([theEvent timestamp] * 1e9), NO, [theEvent isARepeat]);
++            return;
+         }

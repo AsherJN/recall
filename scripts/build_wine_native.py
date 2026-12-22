@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the native Wine components that v1.0 changes in the Phase 2 runtime.
 
-  build_wine_native.py wineserver|ntdll|win32u|winemac|winebus|mmdevapi|winecoreaudio|...|media [--base]
+  build_wine_native.py wineserver|ntdll|win32u|winemac|winebus|mmdevapi|winecoreaudio|...|media|xinput [--base]
 
 Developer tool only. Compiles a component from its experiment tree with the exact
 compiler and linker commands recorded in the Phase 2 Wine Makefile, applies the
@@ -37,14 +37,32 @@ Experiments (each tree is a git repository whose first commit is the unmodified 
               was never released. Wine's DirectWrite keeps such ids for fonts a program
               loads from memory; Battle.net froze on every game's Install (#80, #81;
               tests/font_handles/run.py).
-  winebus     The Phase 2 tree's dlls/winebus.sys, unmodified, compiled with SDL2 (1.2).
-              Wine's configure did not find SDL2's headers, so the shipped controller bus
-              has no SDL support: winebus passes PlayStation pads through as raw HID and
-              leaves every other pad to SDL, so Xbox pads gave no input at all. bus_sdl.c
-              gets the defines configure would have written (HAVE_SDL_H, SONAME_LIBSDL2 as
-              @rpath/libSDL2-2.0.0.dylib) and the headers of the SDL2 that
-              build_portable_dependencies.py builds; the manifest records that SDL2
-              library, which the runtime must ship beside this file.
+  winebus     runtime/source/wine-controllers (the Phase 2 tree's dlls/winebus.sys and the XInput
+              DLLs), compiled with SDL2 (1.2). Wine's configure did not find SDL2's headers,
+              so the shipped controller bus has no SDL support: winebus passes PlayStation
+              pads through as raw HID and leaves every other pad to SDL, so Xbox pads gave no
+              input at all. bus_sdl.c gets the defines configure would have written
+              (HAVE_SDL_H, SONAME_LIBSDL2 as @rpath/libSDL2-2.0.0.dylib) and the headers of
+              the SDL2 that build_portable_dependencies.py builds; the manifest records that
+              SDL2 library, which the runtime must ship beside this file. Through 1.6 the
+              sources were unmodified. From 1.7 (PR #89, @Seglats) CrossOver's Xbox 360 bus
+              (bus_xbox360.c), which switched itself off on macOS 15 and later, runs there too
+              and takes any pad with an Xbox 360 wired interface (USB class 255, subclass 93,
+              protocol 1), not only Microsoft's: third-party pads in XInput mode (8BitDo's and
+              many others) are not HID devices, so neither macOS nor SDL sees them. Microsoft's
+              own pads stay with SDL. The pad is a standard winebus gamepad, as bus_sdl.c's
+              controllers are; only its input reports reach the game; its interrupt pipes are
+              looked up. The bus watches for that interface, not for every USB device (it asked
+              each device on the Mac for three string descriptors before looking for a pad), and
+              starting a pad cannot hold the thread that starts every device.
+  xinput      runtime/source/wine-controllers' dlls/xinput1_3/main.c, which xinput1_1, 1_2, 1_3,
+              1_4 and xinputuap all compile; "xinput" builds the five DLLs in both
+              architectures (xinput9_1_0, the one Overwatch names, forwards to xinput1_4).
+              A game that asks about an empty slot now has XInput look for a new controller
+              when the device classes changed since it last looked (PR #89, @Seglats, 1.7):
+              Wine's XInput learns of one from a device notification that arrives just after
+              the WM_DEVICECHANGE broadcast games react to, so a game that checks empty slots
+              once per broadcast missed a controller switched on while it ran.
   winemac     runtime/source/wine-winemac (the shipped mouselook driver, i.e.
               runtime/source/wine-mouselook). macOS re-announces the game as active on
               every left click; the driver re-synchronised Wine's display list each
@@ -96,6 +114,21 @@ Experiments (each tree is a git repository whose first commit is the unmodified 
               first mode at once instead of reporting success and waiting for the first
               click, which shrank or cropped its 4K picture (PR #79, @keeneye7, 1.6.5).
               After its first activation it defers background requests as before.
+              PR #89 (@Seglats, 1.7): a screen-parameter notice that changes nothing Wine's
+              display list holds (a MacBook display's EDR headroom steps 10-20 times a second
+              while its brightness adapts) no longer rebuilds the display devices; the
+              presentation options are left alone while the application is inactive (changing
+              them from the background brought the game to the front again 20-30 ms after a
+              Cmd-Tab). WINEMAC_KEY_SOURCE=hid (Recall's Faster key response, with Input
+              Monitoring) reads keys from IOHIDManager on its own queue and drops AppKit's copy
+              of each; the two copies are paired by when the keyboard sent the key, and the top
+              row, a key with fn or Command held and a key macOS has as an enabled shortcut stay
+              with AppKit (tests/test_hid_keys.py). WINEMAC_GAME_SHORTCUTS="ctrl+space,ctrl+up"
+              (Recall's Key combos) switches the macOS shortcuts with those combinations off in
+              WindowServer while a Wine program is frontmost and back on when it resigns; what a
+              process switched off is recorded under WINEMAC_GAME_SHORTCUTS_RECORD, and the next
+              Wine process to become active, or the worker, switches back on what a gone process
+              left off.
   mmdevapi    runtime/source/wine-audio (the Phase 2 tree's dlls/mmdevapi and
   winecoreaudio dlls/winecoreaudio.drv; one patch for both, 1.6). Wine listed the Mac's sound
               devices once, when a program started, so headphones connected later never
@@ -106,6 +139,19 @@ Experiments (each tree is a git repository whose first commit is the unmodified 
               (portable_voice.h's launch rule, kept during play). mmdevapi.dll is a PE file:
               built with the Makefile's LLVM-MinGW commands and stripped of debug information
               as the assembler strips it, not signed.
+              Headphone surround (PR #89, @Seglats, 1.7): with WINE_HEADPHONE_SURROUND=1 a
+              stereo output that is headphones (marked in WINE_HEADPHONE_OUTPUTS, or detected
+              from macOS) is offered as 7.1, and the driver renders each speaker channel for
+              the two ears through the filters in WINE_HEADPHONE_SURROUND_FILTERS (MIT's KEMAR
+              head responses, baked by scripts/surround_preview.c) with a short reverb tail;
+              without a readable, in-range filter file it stays off. A device with more than
+              two channels is a surround setup only when macOS names its speakers: eight
+              unnamed channels were offered as 7.1, so a studio interface's line outputs got
+              the game's centre, bass and surround channels (#91); such a device is now offered
+              as stereo, which the output unit plays on its preferred stereo pair.
+              WINE_SPEAKER_SETUP=stereo offers stereo everywhere and turns headphone surround
+              off; =surround counts unnamed channels as speakers, as before
+              (tests/audio_devices/run.py, --loopback for where the sound lands).
   media       runtime/source/wine-media (the Phase 2 tree's dlls/mfreadwrite, dlls/mfh264enc and
               loader/wine.inf.in, plus the new dlls/winemacmf; one patch, 1.6.4). Programs save
               MP4 files through Media Foundation's sink writer, which needs an H.264 encoder, an AAC
@@ -154,10 +200,11 @@ COMPONENTS = {
                     source=ROOT / 'runtime/source/wine-winemac', archived='lib/wine/x86_64-unix/winemac.so',
                     rpaths=['@loader_path', '@loader_path/../..'],
                     patch=ROOT / 'patches/wine-winemac-activation.patch'),
-    # No source change: the same files, built with SDL2 (see SDL2 below).
+    # Built with SDL2 (see SDL2 below); --base builds the shipped 1.0 file, which had none.
     'winebus': dict(rule='dlls/winebus.sys/winebus.so', directory='dlls/winebus.sys', pristine=BASE,
-                    source=BASE, archived='lib/wine/x86_64-unix/winebus.so',
-                    rpaths=['@loader_path', '@loader_path/../..'], patch=None, sdl2=True),
+                    source=ROOT / 'runtime/source/wine-controllers', archived='lib/wine/x86_64-unix/winebus.so',
+                    rpaths=['@loader_path', '@loader_path/../..'],
+                    patch=ROOT / 'patches/wine-winebus-xinput-any-pad.patch', sdl2=True),
     # One experiment, two files: mmdevapi.dll talks to the driver through mmdevapi/unixlib.h.
     'mmdevapi': dict(rule='dlls/mmdevapi/x86_64-windows/mmdevapi.dll', directory='dlls/mmdevapi', pristine=BASE,
                      source=ROOT / 'runtime/source/wine-audio', archived='lib/wine/x86_64-windows/mmdevapi.dll',
@@ -205,6 +252,18 @@ COMPONENTS.update({
                      archived='share/wine/wine.inf', patch=MEDIA_PATCH, patch_directories=MEDIA_DIRECTORIES),
 })
 MEDIA_COMPONENTS = ['mfreadwrite', 'mfh264enc', 'winemacmf', 'winemacmf-unix', 'wine-inf']
+# One source file, five DLLs, two architectures: each compiles dlls/xinput1_3/main.c (PARENTSRC).
+XINPUT_MODULES = ['xinput1_1', 'xinput1_2', 'xinput1_3', 'xinput1_4', 'xinputuap']
+XINPUT_DIRECTORIES = ['dlls/' + module for module in XINPUT_MODULES]
+COMPONENTS.update({
+    module + suffix: dict(rule=f'dlls/{module}/{arch}-windows/{module}.dll', directory='dlls/' + module,
+                          parent='dlls/xinput1_3', pristine=BASE, source=ROOT / 'runtime/source/wine-controllers',
+                          archived=f'lib/wine/{arch}-windows/{module}.dll', pe=True,
+                          patch=ROOT / 'patches/wine-xinput-hotplug-check.patch',
+                          patch_directories=XINPUT_DIRECTORIES)
+    for module in XINPUT_MODULES for arch, suffix in (('x86_64', ''), ('i386', '-32'))})
+XINPUT_COMPONENTS = [module + suffix for module in XINPUT_MODULES for suffix in ('', '-32')]
+GROUPS = {'media': MEDIA_COMPONENTS, 'xinput': XINPUT_COMPONENTS}
 WINEMACMF_PE_SOURCES = ['aac_encoder', 'h264_encoder', 'main', 'mpeg4_sink']
 WINEMACMF_UNIX_SOURCES = ['unixlib.c', 'mp4_writer.c', 'macmf_cocoa.m']
 WINEMACMF_FRAMEWORKS = ['AudioToolbox', 'CoreMedia', 'CoreVideo', 'VideoToolbox', 'Foundation',
@@ -303,8 +362,10 @@ def compile_component(component, source, out, sdl2=False):
         target = objdir / (name + '.o')
         target.parent.mkdir(parents=True, exist_ok=True)
         command = expand_braces(expand(expand_cross(recipe(makefile, name + '.o'), makefile), target, makefile), makefile)
-        command = command.replace(str(BASE / directory) + '/', str(source / directory) + '/')
-        command = command.replace('-I' + str(BASE / directory) + ' ', '-I' + str(source / directory) + ' ')
+        # A module whose sources are another's (PARENTSRC) compiles them from that directory.
+        for part in filter(None, (directory, component.get('parent'))):
+            command = command.replace(str(BASE / part) + '/', str(source / part) + '/')
+            command = command.replace('-I' + str(BASE / part) + ' ', '-I' + str(source / part) + ' ')
         if sdl2 and name == directory + '/bus_sdl':
             command += SDL2['flags'] + ' -I' + str(SDL2['headers'])
         result = subprocess.run(command + prefix_map, shell=True, cwd=TREE, env=ENV, capture_output=True, text=True)
@@ -451,14 +512,14 @@ def write_patch(component):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('component', choices=sorted([*COMPONENTS, 'media']))
+    parser.add_argument('component', choices=sorted([*COMPONENTS, *GROUPS]))
     parser.add_argument('--base', action='store_true', help='Reproduce the shipped file from unmodified sources')
     args = parser.parse_args()
-    if args.component == 'media':
-        if args.base:
+    if args.component in GROUPS:
+        if args.base and args.component == 'media':
             parser.error('media has no --base: winemacmf is new')
-        for name in MEDIA_COMPONENTS:
-            build_one(parser, name, False)
+        for name in GROUPS[args.component]:
+            build_one(parser, name, args.base)
         return
     build_one(parser, args.component, args.base)
 

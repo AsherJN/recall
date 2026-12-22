@@ -1,0 +1,30 @@
+--- a/src/replay/selftest.cpp
++++ b/src/replay/selftest.cpp
+@@ -8,6 +8,7 @@
+ //
+ // Run it with DXMT_RECORD_DIR, DXMT_RECORD_START_FRAME and DXMT_RECORD_FRAMES.
+ 
++#include <cstdlib>
+ #include "d3d11_4.h"
+ #include "d3dcompiler.h"
+ #include <windows.h>
+--- a/src/winemetal/meson.build
++++ b/src/winemetal/meson.build
+@@ -34,9 +34,16 @@
+   error('One of the options -Dwine_build_path or -Dwine_install_path is required')
+ endif
+ 
++winemetal_deps = [ lib_winecrt0, lib_ntdll, lib_dbghelp, airconv_forward_dep ]
++if cpu_family == 'aarch64'
++  # ARM64EC: LLVM-MinGW's libmingwex and Wine's winecrt0 both define __icall_helper_arm64ec. With
++  # libmingwex first the linker takes one definition instead of failing on two.
++  winemetal_deps = [ cc.find_library('mingwex') ] + winemetal_deps
++endif
++
+ winemetal_dll = shared_library('winemetal', winemetal_src,
+   name_prefix         : '',
+-  dependencies        : [ lib_winecrt0, lib_ntdll, lib_dbghelp, airconv_forward_dep ],
++  dependencies        : winemetal_deps,
+   include_directories : dxmt_include_path,
+   install             : true,
+   install_dir         : windows_builtin_install_dir,

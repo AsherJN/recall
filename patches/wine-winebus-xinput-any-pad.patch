@@ -1,5 +1,5 @@
 diff --git a/dlls/winebus.sys/bus_xbox360.c b/dlls/winebus.sys/bus_xbox360.c
-index 36363a3..71c43f6 100644
+index 36363a3..d8f9d01 100644
 --- a/dlls/winebus.sys/bus_xbox360.c
 +++ b/dlls/winebus.sys/bus_xbox360.c
 @@ -25,6 +25,7 @@
@@ -196,14 +196,16 @@ index 36363a3..71c43f6 100644
  };
  
  typedef struct _HEADER {
-@@ -287,105 +260,99 @@ static void ReadCompletion(void *refCon, IOReturn result, void *arg0)
+@@ -287,105 +260,104 @@ static void ReadCompletion(void *refCon, IOReturn result, void *arg0)
      struct unix_device *device = (struct unix_device *)refCon;
      struct xbox_device *private = impl_from_unix_device(device);
      IN_REPORT *report = (IN_REPORT*)private->buffer;
 +    struct hid_device_state *state = &device->hid_device_state;
      UInt32 numBytesRead = (UINT_PTR)arg0;
 -    int hatswitch;
--
++    unsigned int i;
++    WORD xusb;
+ 
 -    /* Invert Y axis */
 -    if (report->hat_left_y < -32767)
 -        report->hat_left_y = 32767;
@@ -220,9 +222,6 @@ index 36363a3..71c43f6 100644
 -     * 6 5 4
 -     */
 -    switch (report->buttons & 0xF)
-+    unsigned int i;
-+    WORD xusb;
-+
 +    /* An error (unplugged, aborted by stop) ends the read loop; re-queuing would spin. */
 +    if (result != kIOReturnSuccess)
      {
@@ -274,6 +273,11 @@ index 36363a3..71c43f6 100644
                              private->buffer, numBytesRead, ReadCompletion,
                              device);
 +    if (result != kIOReturnSuccess) WARN("ReadPipeAsync failed %#x, stopping input from this pad\n", result);
++}
++
++static void WriteCompletion(void *refCon, IOReturn result, void *arg0)
++{
++    if (result != kIOReturnSuccess && result != kIOReturnAborted) TRACE("write failed %#x\n", result);
  }
  
  /* Handlers */
@@ -358,7 +362,7 @@ index 36363a3..71c43f6 100644
      IOReturn ret;
      SInt32 score;
  
-@@ -394,37 +361,9 @@ static NTSTATUS xbox_device_start(struct unix_device *iface)
+@@ -394,37 +366,9 @@ static NTSTATUS xbox_device_start(struct unix_device *iface)
      if (private->interface != NULL)
          return STATUS_SUCCESS;
  
@@ -399,7 +403,7 @@ index 36363a3..71c43f6 100644
          return STATUS_UNSUCCESSFUL;
  
      ret = IOCreatePlugInInterfaceForService(usbInterface,
-@@ -446,7 +385,57 @@ static NTSTATUS xbox_device_start(struct unix_device *iface)
+@@ -446,26 +390,93 @@ static NTSTATUS xbox_device_start(struct unix_device *iface)
  
      ret = (*private->interface)->USBInterfaceOpen(private->interface);
      if (ret != kIOReturnSuccess)
@@ -409,7 +413,7 @@ index 36363a3..71c43f6 100644
 +             ret == kIOReturnExclusiveAccess ? ": another program holds it (Steam's controller support?)" : "");
 +        (*private->interface)->Release(private->interface);
 +        private->interface = NULL;
-+        return STATUS_UNSUCCESSFUL;
+         return STATUS_UNSUCCESSFUL;
 +    }
 +
 +    /* The interrupt pipes, rather than assuming the IN pipe is 1. */
@@ -432,33 +436,40 @@ index 36363a3..71c43f6 100644
 +    if (!private->in_pipe)
 +    {
 +        WARN("no interrupt IN pipe on the pad's Xbox 360 interface\n");
-         return STATUS_UNSUCCESSFUL;
-+    }
-+
-+    /* What Windows' XUSB driver and Linux's xpad send first: a vendor control read many
-+     * non-Microsoft pads wait for before they send input, then the player-1 LED command. */
-+    {
-+        UInt8 data[20];
-+        IOUSBDevRequest request =
-+        {
-+            .bmRequestType = USBmakebmRequestType(kUSBIn, kUSBVendor, kUSBInterface),
-+            .bRequest = 0x01, .wValue = 0x0100, .wIndex = 0, .wLength = sizeof(data), .pData = data,
-+        };
-+        static UInt8 led[3] = {0x01, 0x03, 0x02};
-+
-+        ret = (*private->interface)->ControlRequest(private->interface, 0, &request);
-+        TRACE("start-up control read %#x, %u bytes\n", ret, (unsigned)request.wLenDone);
-+        if (private->out_pipe)
-+        {
-+            ret = (*private->interface)->WritePipe(private->interface, private->out_pipe, led, sizeof(led));
-+            TRACE("player LED %#x\n", ret);
-+        }
++        goto failed;
 +    }
  
      ret = (*private->interface)->CreateInterfaceAsyncEventSource(private->interface, &private->source);
      if (ret != kIOReturnSuccess)
-@@ -456,7 +445,7 @@ static NTSTATUS xbox_device_start(struct unix_device *iface)
+-        return STATUS_UNSUCCESSFUL;
++        goto failed;
  
+     CFRunLoopAddSource(run_loop, private->source, kCFRunLoopCommonModes);
+ 
++    /* What Windows' XUSB driver and Linux's xpad send first: a vendor control read many
++     * non-Microsoft pads wait for before they send input, then the player-1 LED command.
++     * Neither may hold this thread, which starts every device: the read gives up after a
++     * second, and the LED command is queued (an interrupt pipe takes no timeout). */
++    {
++        UInt8 data[20];
++        IOUSBDevRequestTO request =
++        {
++            .bmRequestType = USBmakebmRequestType(kUSBIn, kUSBVendor, kUSBInterface),
++            .bRequest = 0x01, .wValue = 0x0100, .wIndex = 0, .wLength = sizeof(data), .pData = data,
++            .noDataTimeout = 1000, .completionTimeout = 1000,
++        };
++        static UInt8 led[3] = {0x01, 0x03, 0x02};
++
++        ret = (*private->interface)->ControlRequestTO(private->interface, 0, &request);
++        TRACE("start-up control read %#x, %u bytes\n", ret, (unsigned)request.wLenDone);
++        if (private->out_pipe)
++        {
++            ret = (*private->interface)->WritePipeAsync(private->interface, private->out_pipe, led, sizeof(led),
++                                                        WriteCompletion, NULL);
++            TRACE("player LED queued %#x\n", ret);
++        }
++    }
++
      /* Start event queue */
      numBytesRead = sizeof(private->buffer) - 1;
 -    ret = (*private->interface)->ReadPipeAsync(private->interface, 1,
@@ -466,7 +477,30 @@ index 36363a3..71c43f6 100644
                              private->buffer, numBytesRead, ReadCompletion,
                              iface);
      if (ret != kIOReturnSuccess)
-@@ -490,15 +479,17 @@ static void xbox_device_stop(struct unix_device *iface)
+     {
+         ERR("Failed Start Device Read Loop\n");
+-        return STATUS_UNSUCCESSFUL;
++        goto failed;
+     }
+ 
+     return STATUS_SUCCESS;
++
++failed:
++    /* Leave nothing half open: a later start would take a set interface for a running pad. */
++    if (private->source)
++    {
++        CFRunLoopRemoveSource(run_loop, private->source, kCFRunLoopCommonModes);
++        CFRelease(private->source);
++        private->source = NULL;
++    }
++    (*private->interface)->USBInterfaceClose(private->interface);
++    (*private->interface)->Release(private->interface);
++    private->interface = NULL;
++    return STATUS_UNSUCCESSFUL;
+ }
+ 
+ static void xbox_device_stop(struct unix_device *iface)
+@@ -490,17 +501,23 @@ static void xbox_device_stop(struct unix_device *iface)
      pthread_mutex_unlock(&xbox_cs);
  }
  
@@ -488,53 +522,112 @@ index 36363a3..71c43f6 100644
 +    xbox_device_physical_effect_update,
  };
  
++/* OBJECT is a USB device with an Xbox 360 wired interface (handle_IOServiceMatchingCallback):
++ * any such pad, not only Microsoft's. Third-party pads in XInput mode (8BitDo's "normal" mode,
++ * and many others) are not HID, so neither macOS nor SDL sees them and this bus is their only
++ * way in. Takes over the caller's reference to OBJECT. */
  static void process_IOService_Device(io_object_t object)
-@@ -516,6 +507,7 @@ static void process_IOService_Device(io_object_t object)
-     SInt32 score;
-     HRESULT res;
-     WORD vid, pid, rel;
-+    io_service_t xinput_intf;
-     UInt32 uid;
-     UInt8 idx;
+ {
+     struct device_desc desc =
+@@ -546,6 +563,14 @@ static void process_IOService_Device(io_object_t object)
+     (*dev)->GetDeviceReleaseNumber(dev, &rel);
+     desc.version = rel;
  
-@@ -555,13 +547,33 @@ static void process_IOService_Device(io_object_t object)
++    /* Microsoft's own wired 360 pads are left to SDL, as before this bus ran on macOS 15 and
++     * later (on those, macOS drives them; taking them here as well could list them twice). */
++    if (sequoia_or_later() && is_xbox_gamepad(vid, pid))
++    {
++        TRACE("Microsoft pad %04x:%04x, left to SDL\n", vid, pid);
++        goto failed;
++    }
++
+     (*dev)->USBGetProductStringIndex(dev, &idx);
+     get_device_string(dev, idx, desc.product, MAX_PATH);
+     (*dev)->USBGetManufacturerStringIndex(dev, &idx);
+@@ -555,13 +580,16 @@ static void process_IOService_Device(io_object_t object)
  
      TRACE("object %#x, dev %p, desc %s.\n", object, dev, debugstr_device_desc(&desc));
  
 -    if (!is_xbox_gamepad(vid, pid))
-+    /* Any pad with an Xbox 360 wired interface, not only Microsoft's: third-party pads in XInput
-+     * mode (8BitDo's "normal" mode, and many others) are not HID, so neither macOS nor SDL sees
-+     * them and this bus is their only way in. On macOS 15 and later GameController.framework
-+     * drives Microsoft's own wired 360 pads, which then reach Wine through SDL; taking those
-+     * here as well would list them twice. */
-+    if (!(xinput_intf = find_xinput_interface(object)))
-+    {
-+        TRACE("no Xbox 360 wired interface\n");
-+        goto failed;
-+    }
-+    IOObjectRelease(xinput_intf);
-+    if (sequoia_or_later() && is_xbox_gamepad(vid, pid))
-     {
--        TRACE("Not an xbox gamepad\n");
-+        TRACE("Microsoft pad, left to GameController.framework\n");
-         goto failed;
-     }
- 
--    if (!(impl = raw_device_create(&xbox_device_vtbl, sizeof(struct xbox_device)))) goto failed;
 +    if (!(impl = hid_device_create(&xbox_device_vtbl, sizeof(struct xbox_device)))) goto failed;
 +    if (!hid_device_begin_report_descriptor(&impl->unix_device, &gamepad_usage) ||
 +        !hid_device_add_gamepad(&impl->unix_device) ||
 +        !hid_device_end_report_descriptor(&impl->unix_device))
-+    {
+     {
+-        TRACE("Not an xbox gamepad\n");
 +        ERR("could not build the gamepad report descriptor\n");
 +        impl->unix_device.vtbl->destroy(&impl->unix_device);
 +        free(impl);
-+        goto failed;
-+    }
+         goto failed;
+     }
+-
+-    if (!(impl = raw_device_create(&xbox_device_vtbl, sizeof(struct xbox_device)))) goto failed;
      list_add_tail(&device_list, &impl->unix_device.entry);
      impl->object = object;
      impl->dev = dev;
-@@ -623,13 +635,8 @@ NTSTATUS xbox_bus_init(void *args)
+@@ -576,13 +604,49 @@ failed:
+     return;
+ }
+ 
++/* ITER lists Xbox 360 wired interfaces (xinput_interface_matching), so no other USB device is
++ * opened or asked for anything: the bus used to request three string descriptors from every USB
++ * device on the Mac, disks and audio interfaces included, before it looked for a pad. An
++ * interface also appears after its device does, so a pad plugged in later is not looked at
++ * before its interfaces exist. */
+ static void handle_IOServiceMatchingCallback(void *refcon, io_iterator_t iter)
+ {
+-    io_object_t object;
++    io_object_t interface, device;
+ 
+     TRACE("Insertion detected\n");
+-    while ((object = IOIteratorNext(iter)))
+-        process_IOService_Device(object);
++    while ((interface = IOIteratorNext(iter)))
++    {
++        if (IORegistryEntryGetParentEntry(interface, kIOServicePlane, &device) != KERN_SUCCESS)
++            WARN("no device for interface %#x\n", interface);
++        else if (find_device_from_io_object(device))
++            IOObjectRelease(device);
++        else
++            process_IOService_Device(device);
++        IOObjectRelease(interface);
++    }
++}
++
++/* Matches USB interfaces of class 255 (vendor), subclass 93, protocol 1: Xbox 360 wired. */
++static CFMutableDictionaryRef xinput_interface_matching(void)
++{
++    static const char *keys[3] = {"bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"};
++    static const int want[3] = {255, 93, 1};
++    CFMutableDictionaryRef dict, properties;
++    int i;
++
++    if (!(dict = IOServiceMatching("IOUSBHostInterface"))) return NULL;
++    properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    for (i = 0; i < 3; i++)
++    {
++        CFStringRef key = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
++        CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &want[i]);
++        CFDictionarySetValue(properties, key, number);
++        CFRelease(key);
++        CFRelease(number);
++    }
++    CFDictionarySetValue(dict, CFSTR(kIOPropertyMatchKey), properties);
++    CFRelease(properties);
++    return dict;
+ }
+ 
+ static void handle_IOServiceTerminatedCallback(void *refcon, io_iterator_t iter)
+@@ -595,7 +659,7 @@ static void handle_IOServiceTerminatedCallback(void *refcon, io_iterator_t iter)
+     {
+         impl = find_device_from_io_object(object);
+         if (impl) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
+-        else WARN("failed to find device for io_object %#x\n", object);
++        else TRACE("io_object %#x is not one of this bus's pads\n", object);
+         IOObjectRelease(object);
+     }
+ }
+@@ -623,31 +687,26 @@ NTSTATUS xbox_bus_init(void *args)
  
      TRACE("args %p\n", args);
  
@@ -545,12 +638,39 @@ index 36363a3..71c43f6 100644
 -        return STATUS_SUCCESS;
 -    }
 -
-+    /* Runs on macOS 15 and later too, for the pads GameController.framework does not drive
-+     * (process_IOService_Device leaves Microsoft's own to it). */
++    /* Runs on macOS 15 and later too, for the pads macOS does not drive
++     * (process_IOService_Device leaves Microsoft's own to SDL). */
      options = *(struct xbox_bus_options *)args;
  
      run_loop = CFRunLoopGetCurrent();
-@@ -666,13 +673,6 @@ NTSTATUS xbox_bus_wait(void *args)
+ 
+-    dict = IOServiceMatching("IOUSBDevice");
+-
+     notificationObject = IONotificationPortCreate(kIOMasterPortDefault);
+     notificationRunLoopSource = IONotificationPortGetRunLoopSource(notificationObject);
+     CFRunLoopAddSource(run_loop, notificationRunLoopSource, kCFRunLoopDefaultMode);
+ 
+-    CFRetain(dict);
+-    CFRetain(dict);
+-
+-    IOServiceAddMatchingNotification(notificationObject, kIOMatchedNotification, dict, handle_IOServiceMatchingCallback, NULL, &myIterator);
+-
+-    while ((object = IOIteratorNext(myIterator)))
+-        process_IOService_Device(object);
++    /* Each notification takes over one reference to its matching dictionary. */
++    if ((dict = xinput_interface_matching()) &&
++        IOServiceAddMatchingNotification(notificationObject, kIOMatchedNotification, dict,
++                                         handle_IOServiceMatchingCallback, NULL, &myIterator) == KERN_SUCCESS)
++        handle_IOServiceMatchingCallback(NULL, myIterator);
++    else
++        ERR("cannot watch for Xbox 360 wired interfaces\n");
+ 
++    /* Removal is the device's: it only looks the device up in this bus's list. */
++    dict = IOServiceMatching("IOUSBDevice");
+     IOServiceAddMatchingNotification(notificationObject, kIOTerminatedNotification, dict, handle_IOServiceTerminatedCallback, NULL, &myIterator);
+     while ((object = IOIteratorNext(myIterator)))
+     {
+@@ -666,13 +725,6 @@ NTSTATUS xbox_bus_wait(void *args)
      /* cleanup previously returned event */
      bus_event_cleanup(result);
  

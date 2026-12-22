@@ -39,8 +39,11 @@ IMAGE_SUFFIXES = ('.png', '.icns', '.jpg', '.jpeg')
 IMAGE_LIMIT = 4 * 1024 * 1024
 
 
-# Headphone surround's head table (scripts/surround/README.md): binary data, by its SHA-256.
-REVIEWED_DATA = {'scripts/surround/kemar.head': {'5ec16ad52405189ad9b803bb26bf96be3bdd2384c39ff9052598d245dcf9cd75'}}
+# Headphone surround's head table (app/Resources/Surround/README.md): binary data, by its SHA-256.
+# The public repository's history also holds it at scripts/surround/ (PR #89's squash, a464847),
+# and the pre-push scan covers whole history, so that path stays listed.
+KEMAR_HEAD = {'5ec16ad52405189ad9b803bb26bf96be3bdd2384c39ff9052598d245dcf9cd75'}
+REVIEWED_DATA = {'app/Resources/Surround/kemar.head': KEMAR_HEAD, 'scripts/surround/kemar.head': KEMAR_HEAD}
 
 
 def is_image_asset(name, data):

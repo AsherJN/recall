@@ -1,0 +1,47 @@
+static inline BOOL hid_key_near(unsigned long long a, unsigned long long b)
+{
+    return a && b && (a > b ? a - b : b - a) < hid_key_match_ns;
+}
+
+/* Main thread: AppKit's copy of a key the keyboard sent at STAMP (uptime ns; 0 when unknown).
+ * Returns NO when it must not go to Wine: HID already delivered it, or its opposite event went
+ * to Wine with a later time. */
+static BOOL hid_key_appkit_copy(uint16_t keyCode, BOOL pressed, unsigned long long stamp)
+{
+    BOOL deliver = YES;
+    if (!hid_key_manager || keyCode >= 128 || !stamp) return YES;
+    os_unfair_lock_lock(&hid_key_lock);
+    if (hid_key_near(hid_key_hid_ns[keyCode][pressed], stamp))
+    {
+        deliver = NO;
+        hid_key_hid_ns[keyCode][pressed] = 0;     /* one copy dropped per HID delivery */
+        hid_key_appkit_dropped++;
+    }
+    else if (hid_key_posted_ns[keyCode][!pressed] > stamp)
+    {
+        deliver = NO;
+        hid_key_stale_dropped++;
+    }
+    else
+    {
+        hid_key_appkit_ns[keyCode][pressed] = stamp;
+        hid_key_posted_ns[keyCode][pressed] = stamp;
+    }
+    os_unfair_lock_unlock(&hid_key_lock);
+    return deliver;
+}
+
+/* HID queue, with hid_key_lock held: this queue's copy of a key, arriving at NOW.  Returns NO
+ * when AppKit's copy of it went to Wine first. */
+static BOOL hid_key_hid_copy(uint16_t keyCode, BOOL pressed, unsigned long long now)
+{
+    if (hid_key_near(hid_key_appkit_ns[keyCode][pressed], now))
+    {
+        hid_key_appkit_ns[keyCode][pressed] = 0;  /* AppKit was first this time */
+        hid_key_hid_dropped++;
+        return NO;
+    }
+    hid_key_hid_ns[keyCode][pressed] = now;
+    hid_key_posted_ns[keyCode][pressed] = now;
+    return YES;
+}

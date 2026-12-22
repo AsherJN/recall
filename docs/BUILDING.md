@@ -25,14 +25,16 @@ Initialize DXMT at its exact commit and initialize the pinned DirectX and NVAPI
 headers submodules. Apply, once each and in this order, `patches/dxmt-v1-private.patch`,
 `patches/dxmt-v1-performance.patch`, `patches/dxmt-portable-metal.patch`,
 `patches/dxmt-metalfx-upscaling.patch`, `patches/dxmt-shader-pack.patch`,
-`patches/dxmt-gpu-errors.patch` and `patches/dxmt-stream-output.patch`.
+`patches/dxmt-gpu-errors.patch`, `patches/dxmt-stream-output.patch` and
+`patches/dxmt-session-numbers.patch`.
 Extract the Wine source and apply, once each and in this order,
 `patches/wine-v1-canvas.patch`, `patches/wine-mouselook.patch`,
 `patches/wine-portable-directory-boolean.patch`, Soju's
 `ncrypt-persisted-keys.patch`, `patches/wine-server-registry-save.patch`,
 `patches/wine-ntdll-syscall-log.patch`, `patches/wine-win32u-display-log.patch`,
-`patches/wine-winemac-activation.patch`, `patches/wine-audio-devices.patch` and
-`patches/wine-service-security.patch`. `build_portable_dxmt.py` and
+`patches/wine-winemac-activation.patch`, `patches/wine-audio-devices.patch`,
+`patches/wine-service-security.patch`, `patches/wine-winebus-xinput-any-pad.patch` and
+`patches/wine-xinput-hotplug-check.patch`. `build_portable_dxmt.py` and
 `build_portable_runtime.py` apply them for you and check each one's SHA-256.
 The two `v1` filenames identify the complete integration patches; do not layer
 older candidate patches on them.
@@ -55,6 +57,43 @@ From each clean source directory, use `git apply --check` before applying the
 corresponding patch. Absolute patch paths are supported. The publisher's source
 preview verification checks the patches against their recorded bases. Patch
 application is source reconstruction evidence, not a clean full-runtime build.
+
+## The FEX engine
+
+The 2.0 Preview's second engine runs without Rosetta: Wine 12 for Apple silicon,
+FEX for the game's Intel code, and DXMT. `docs/fex-engine-inputs.json` pins its
+inputs: the Wine 12.0-rc1 archive, FEX at the tag `FEX-2612` with eight of its
+submodules, DXMT at the commit above, the libraries Wine loads (GMP, Nettle,
+GnuTLS, FreeType, libinotify and SDL2), LLVM-MinGW 20261117 and LLVM 15.0.7 for
+arm64. `patches/wine12-mac-port.patch` and `patches/fex-mac-port.patch` are
+Alexander Theißen's Mac ports of Wine 12 and FEX. The FEX build then applies
+`fex-recall.patch`, `fex-buffer-recheck.patch` and `fex-cache-full.patch`, in that order.
+
+```sh
+python3 scripts/build_fex_engine.py all --workspace <folder> \
+    --llvm-mingw <llvm-mingw-20261117-ucrt-macos-universal> \
+    --llvm15 <clang+llvm-15.0.7-arm64-apple-darwin22.0> \
+    --tools <a folder with cmake, ninja, meson and bison> \
+    --identity "Developer ID Application: ..." --profile <provisioning profile>
+python3 scripts/assemble_fex_runtime.py --version fex-YYYYMMDD.N --output <folder> ...
+```
+
+`build_fex_engine.py` downloads and checks the source archives, applies the patches
+and builds the libraries, Wine (for arm64ec, aarch64 and i386), FEX and DXMT with
+the Command Line Tools and the macOS 26.5 SDK, for macOS 26.0. It prints the
+`assemble_fex_runtime.py` command, which packs the engine, bundles the libraries,
+signs every file and checks that no file names the build machine.
+
+Wine's loader needs Apple's `com.apple.developer.cross-architecture-support`
+entitlement, which lets one process run Intel code beside native code. Apple grants
+it to a developer team, with a provisioning profile; without it macOS does not start
+the loader. DXMT's Metal shaders need Xcode's Metal toolchain, or `--metal-cache`
+with shaders compiled before.
+
+`tests/engines/run.py` checks both engines on one installation without a game: a new
+installation on one engine, a switch to the other and back, and after each step
+small Windows programs, the record a program leaves as it ends, and DLSS on MetalFX
+off-screen.
 
 ## Existing development layout
 
@@ -267,6 +306,34 @@ then `scripts/derive_runtime.py --native win32u`): win32u refuses a font's insta
 is freed, so a program that keeps one (Battle.net, through Wine's DirectWrite) no longer leaves
 win32u's font lock held and freezes. `tests/font_handles/run.py` checks it against the engine, with
 `phase2-20261119.2` as the control.
+
+Runtime `phase2-20261208.1` is `phase2-20261122.1` with the Mac driver `winemac.so`, the Mac sound
+driver `winecoreaudio.so`, the controller bus `winebus.so` and the ten XInput libraries
+(`xinput1_1`–`xinput1_4` and `xinputuap`, 64-bit and 32-bit) replaced: `scripts/build_wine_native.py
+winemac`, `winecoreaudio`, `winebus` and `xinput`, then `scripts/derive_runtime.py --native` with
+those thirteen names. The drivers are built with the updated `patches/wine-winemac-activation.patch`
+and `patches/wine-audio-devices.patch`, the bus with `patches/wine-winebus-xinput-any-pad.patch`
+(and SDL2, as before) and XInput with `patches/wine-xinput-hotplug-check.patch`.
+`tests/test_hid_keys.py` checks how the driver pairs a key read from the keyboard with AppKit's copy
+of it, `tests/audio_devices/run.py` checks the speaker setups and headphone surround against the
+engine (`--loopback` also records where the sound lands), and `tests/controllers/run.py` lists the
+controllers Wine presents.
+
+Runtime `phase2-20261213.1` is `phase2-20261208.1` with DXMT built with
+`patches/dxmt-session-numbers.patch` on top of the other DXMT patches (`scripts/build_portable_dxmt.py`,
+then `scripts/derive_runtime.py --session-numbers <DXMT workspace>`): only `winemetal.so` is replaced.
+Runtime `phase2-20261213.2` is `phase2-20261213.1` with only `ntdll.so` replaced, built with the
+updated `patches/wine-ntdll-syscall-log.patch` (`scripts/build_wine_native.py ntdll`, then
+`scripts/derive_runtime.py --native ntdll`): the game leaves a record of how it ended.
+Runtime `phase2-20261215.1` is `phase2-20261213.2` with only the Mac driver replaced, built with
+the updated `patches/wine-winemac-activation.patch` (`scripts/build_wine_native.py winemac`, then
+`scripts/derive_runtime.py --native winemac`): a key's release keeps its held record until Wine has
+it, the keyboard's two routes are matched by the keyboard's own event time and queued in one step,
+and the input report counts keys at each step of their way (how many, never which).
+Runtime `phase2-20261215.2` is `phase2-20261215.1` with DXMT built with the updated
+`patches/dxmt-shader-pack.patch` (`scripts/build_portable_dxmt.py`, then
+`scripts/derive_runtime.py --session-numbers <DXMT workspace>`): only `winemetal.so` is replaced,
+and a pipeline lookup that finds the cache busy still uses the prepared archives.
 
 Runtime `phase2-20261007.2` is `phase2-20261007.1` with only the Mac driver
 replaced (`scripts/build_wine_native.py winemac`, then `scripts/derive_runtime.py

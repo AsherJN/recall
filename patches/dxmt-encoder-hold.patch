@@ -1,0 +1,69 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -49,6 +49,18 @@
+   }
+ }
+ 
++// An encoder belongs to the autorelease pool of the thread that makes it. A thread that Wine
++// ends while a pass is open (the game is quitting, or Recall stops it) drains that pool as it
++// exits, and Metal aborts the process when an encoder is deallocated before endEncoding: macOS
++// then says that Overwatch quit unexpectedly (seen once in about forty stops on December 18,
++// 2026, in the thread that was uploading textures). Each encoder is held once more from its
++// creation to its endEncoding, so a pool that drains early cannot deallocate it. An encoder
++// that is never ended is never deallocated, which only happens to a process that is ending.
++static obj_handle_t
++open_encoder(id encoder) {
++  return (obj_handle_t)[encoder retain];
++}
++
+ // The window driver's helpers are found by name once per call site: dlsym(RTLD_DEFAULT) searches every
+ // loaded image (about 0.4 ms in Overwatch), and the game asks for the fullscreen state every frame.
+ // A name that is not there yet is looked for again.
+@@ -442,15 +454,15 @@
+ static NTSTATUS
+ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoder];
++  params->ret = open_encoder([(id<MTLCommandBuffer>)params->handle blitCommandEncoder]);
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
+-      computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
++  params->ret = open_encoder([(id<MTLCommandBuffer>)params->handle
++      computeCommandEncoderWithDispatchType:params->arg ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial]);
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -507,7 +519,7 @@
+     descriptor.tileHeight = info->tile_height;
+   }
+ 
+-  params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
++  params->ret = open_encoder([(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor]);
+ 
+   [descriptor release];
+   return STATUS_SUCCESS;
+@@ -516,7 +528,9 @@
+ static NTSTATUS
+ _MTLCommandEncoder_endEncoding(void *obj) {
+   struct unixcall_generic_obj_noret *params = obj;
+-  [(id<MTLCommandEncoder>)params->handle endEncoding];
++  id<MTLCommandEncoder> encoder = (id<MTLCommandEncoder>)params->handle;
++  [encoder endEncoding];
++  [encoder release]; // open_encoder's
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -3058,7 +3072,7 @@
+     desc.endOfEncoderSampleIndex = attachments[i].end_of_encoder_sample_index;
+   }
+ 
+-  params->ret = (obj_handle_t)[cmdbuf blitCommandEncoderWithDescriptor:blit_desc];
++  params->ret = open_encoder([cmdbuf blitCommandEncoderWithDescriptor:blit_desc]);
+ 
+   [blit_desc release];
+   return STATUS_SUCCESS;

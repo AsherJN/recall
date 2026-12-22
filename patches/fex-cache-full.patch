@@ -1,0 +1,38 @@
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 3757c7bcb..520f3a3c0 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -1034,6 +1034,13 @@ namespace DiskCache {
+     if (!IsWritingDiskCache() || Paused.load(std::memory_order_acquire)) {
+       return false;
+     }
++    // The database takes no more blocks once it has reached its size limit (DiskCacheMaxFileSize). Without a memory
++    // cache (DiskCacheMemorySize, off by default) the copy made below was then only handed to the writer to drop:
++    // one work item and one index entry with nothing behind it for every block compiled, on a writer of idle
++    // priority that shares the index lock and the queue's lock with the guest's threads.
++    if (MemoryLRUMaxSize == 0 && RWCacheDB->Full()) {
++      return false;
++    }
+     if (!DecodedBlockInfo) {
+       return false;
+     }
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index c6a5f1ee0..fbd39a133 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -173,11 +173,14 @@ namespace DiskCache {
+     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
+     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
+                         MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);
++    // Full, or so close to the size limit that only a few more blocks would fit. A database that is opened full has
++    // MaxSizeReached clear until the writer has had a block refused, which can be long after the first compile.
+     bool Full() const {
+-      return MaxSizeReached;
++      return MaxSizeReached || CacheFileSize.load(std::memory_order_relaxed) + NEARLY_FULL_BYTES >= MaxFileSize();
+     }
+ 
+   private:
++    static constexpr uint64_t NEARLY_FULL_BYTES = 64 * 1024;
+     // stores run on the Writer, so returning quick isn't as important
+     static constexpr uint32_t STORE_LOCK_TIMEOUT_MS = 1000;
+     static constexpr uint64_t BIG_MAPPING_SIZE = 1ULL << 33;

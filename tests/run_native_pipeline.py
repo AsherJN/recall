@@ -5,7 +5,10 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser();p.add_argument('--app',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
 # The pipeline cache source the app's tools were built from (build_native_app.py --workspace).
-p.add_argument('--workspace',type=Path,default=ROOT/'runtime/phase-2');a=p.parse_args()
+p.add_argument('--workspace',type=Path,default=ROOT/'runtime/phase-2')
+# The stand-in for the game is built as the engine runs it: Intel on the Rosetta engine, native on the
+# FEX engine (2.0 Preview). The app's helpers are native either way and must serve both.
+p.add_argument('--game-arch',choices=('x86_64','arm64'),default='x86_64');a=p.parse_args()
 out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
 helpers=a.app.resolve()/'Contents/Helpers'
 native=a.workspace.resolve()/'dxmt-source/src/winemetal/unix'
@@ -20,8 +23,8 @@ fragment float4 fragment_{nonce}{suffix}() {{ return float4({red/255:.10f},{gree
 ''')
     commands.extend([['xcrun','metal','-std=metal3.1','-c',str(metal),'-o',str(out/(stem+'.air'))],['xcrun','metallib',str(out/(stem+'.air')),'-o',str(out/(stem+'.metallib'))]])
 lib=out/'libfixture.dylib'
-commands.append(['/usr/bin/clang','-arch','x86_64','-x','objective-c','-fblocks','-fno-objc-arc','-O2','-dynamiclib',str(native/'pipeline_recipe.c'),str(native/'pipeline_cache.c'),'-framework','Foundation','-framework','Metal','-framework','QuartzCore','-install_name',str(lib),'-o',str(lib)])
-commands.append(['/usr/bin/clang','-arch','x86_64','-x','objective-c','-fblocks','-fobjc-arc','-O2','-I',str(native),str(ROOT/'tests/pipeline_cache/manager_render_probe.m'),'-x','none',str(lib),'-framework','Foundation','-framework','Metal','-o',str(out/'fixture')])
+commands.append(['/usr/bin/clang','-arch',a.game_arch,'-x','objective-c','-fblocks','-fno-objc-arc','-O2','-dynamiclib',str(native/'pipeline_recipe.c'),str(native/'pipeline_cache.c'),'-framework','Foundation','-framework','Metal','-framework','QuartzCore','-install_name',str(lib),'-o',str(lib)])
+commands.append(['/usr/bin/clang','-arch',a.game_arch,'-x','objective-c','-fblocks','-fobjc-arc','-O2','-I',str(native),str(ROOT/'tests/pipeline_cache/manager_render_probe.m'),'-x','none',str(lib),'-framework','Foundation','-framework','Metal','-o',str(out/'fixture')])
 with (out/'build.log').open('w') as log:
     for cmd in commands:subprocess.run(cmd,check=True,stdout=log,stderr=subprocess.STDOUT)
 root=out/'User Directory With Spaces';cache=root/'cache/pipelines';cache.mkdir(parents=True)
