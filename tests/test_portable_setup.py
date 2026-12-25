@@ -354,24 +354,51 @@ class NativeSetup(unittest.TestCase):
         finally:
             subprocess.run(['hdiutil','detach',str(mount)],check=True,capture_output=True)
 
-    def test_real_two_gigabyte_filesystem_installs_and_verifies(self):
-        # Through 1.6.7 an engine install asked for 6 GiB free; an engine unpacks to about 0.65 GiB.
-        image=self.base/'roomy.sparseimage';mount=self.base/'roomy-volume'
-        subprocess.run(['hdiutil','create','-size','2g','-fs','APFS','-type','SPARSE',
-                        '-volname','OW2 Setup Room Test',str(image)],check=True,capture_output=True)
-        subprocess.run(['hdiutil','attach','-nobrowse','-mountpoint',str(mount),str(image)],check=True,capture_output=True)
-        try:
-            free=os.statvfs(mount);free=free.f_bavail*free.f_frsize
-            self.assertTrue(1<<30 < free < 3<<30,free)
-            self.root=mount/'Overwatch2Mac'
-            archive,digest=self.archive()
-            self.call('install-runtime','--archive',archive,'--sha256',digest,'--version','v1');self.call('verify')
-        finally:
-            subprocess.run(['hdiutil','detach',str(mount)],check=True,capture_output=True)
+    def test_an_engine_needs_two_and_a_half_gigabytes_and_the_other_steps_one(self):
+        # Through 1.6.7 an engine install asked for 6 GiB free, then for 1 GiB. The FEX engine unpacks to
+        # 1.05 GB and its environment takes 0.71 GB more, so a Mac with 1.1 GB free was filled up.
+        def free(mount):
+            volume=os.statvfs(mount);return volume.f_bavail*volume.f_frsize
+        archive,digest=self.archive();install=('install-runtime','--archive',archive,'--sha256',digest,'--version','v1')
+        tight=self.volume('APFS','Tight','2400m');self.root=tight/'Overwatch2Mac'
+        self.assertTrue(2_000_000_000 < free(tight) < 2_500_000_000,free(tight))
+        self.assertEqual(self.call(*install,success=False)[-1]['code'],'insufficient_disk_space')
+        state=self.root/'state.json'
+        self.assertNotIn('installing_runtime',state.read_text() if state.exists() else '')  # refused before anything began
+        self.assertFalse((self.root/'incoming-runtime').exists())
+        # An engine already there is only checked, so it needs no more than any other step.
+        shutil.copytree(self.installed(archive,digest),self.root/'runtimes'/'v1',symlinks=True)
+        self.call(*install);self.call('verify')
+        roomy=self.volume('APFS','Roomy','2600m');self.root=roomy/'Overwatch2Mac'
+        self.assertTrue(2_500_000_000 < free(roomy) < 2_800_000_000,free(roomy))
+        self.call(*install);self.call('verify')
 
-    def volume(self,filesystem,name):
+    def installed(self,archive,digest):
+        """The fixture engine as an installation on this Mac's own disk unpacked it."""
+        root,self.root=self.root,self.base/'Elsewhere'/'Overwatch2Mac';self.root.parent.mkdir()
+        try:self.call('install-runtime','--archive',archive,'--sha256',digest,'--version','v1');return self.root/'runtimes/v1'
+        finally:self.root=root
+
+    def test_a_disk_that_fills_while_an_engine_unpacks_is_named_and_left_as_it_was(self):
+        # It used to say archive_write_failed and keep the part, up to 1 GB, on the full disk.
+        binary=Path(self.build_temp.name)/'small-limits'/'ow2-setup'
+        if not binary.exists():build(binary,ROOT/'runtime/toolchains/libarchive-3.7.7',defines=['STEP_FREE_BYTES=1000','ENGINE_FREE_BYTES=1000'])
+        mount=self.volume('APFS','Filling');self.root=mount/'Overwatch2Mac';self.binary=binary
+        small,small_digest=self.archive('v1');self.call('install-runtime','--archive',small,'--sha256',small_digest,'--version','v1')
+        before=json.loads((self.root/'state.json').read_text())
+        large,digest=self.archive('v2',extra=[('lib/large','file',os.urandom(1<<20)*200)])
+        result=self.call('install-runtime','--archive',large,'--sha256',digest,'--version','v2',success=False)
+        self.assertEqual(result[-1]['code'],'insufficient_disk_space')
+        self.assertFalse((self.root/'incoming-runtime').exists());self.assertEqual(os.listdir(self.root/'runtimes'),['v1'])
+        self.assertEqual(json.loads((self.root/'state.json').read_text())['active_runtime'],before['active_runtime']);self.call('verify')
+        # Stopped for another reason, the part goes too.
+        broken,digest=self.archive('v3',corrupt=True)
+        self.assertEqual(self.call('install-runtime','--archive',broken,'--sha256',digest,'--version','v3',success=False)[-1]['code'],'runtime_file_hash_mismatch')
+        self.assertFalse((self.root/'incoming-runtime').exists())
+
+    def volume(self,filesystem,name,size='128m'):
         image=self.base/(name+'.sparseimage');mount=self.base/name
-        subprocess.run(['hdiutil','create','-size','128m','-fs',filesystem,'-type','SPARSE',
+        subprocess.run(['hdiutil','create','-size',size,'-fs',filesystem,'-type','SPARSE',
                         '-volname','OW2 '+name,str(image)],check=True,capture_output=True)
         subprocess.run(['hdiutil','attach','-nobrowse','-mountpoint',str(mount),str(image)],check=True,capture_output=True)
         self.addCleanup(subprocess.run,['hdiutil','detach','-force',str(mount)],check=True,capture_output=True)

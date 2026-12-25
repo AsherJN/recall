@@ -50,9 +50,14 @@ static void event(NSString *stage, NSDictionary *details) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:value options:NSJSONWritingSortedKeys error:nil];
     fwrite(data.bytes, 1, data.length, stdout); fputc('\n', stdout); fflush(stdout);
 }
+// A write that failed, as errno says: a disk that filled up is named as that, never as CODE.
+static void failWrite(NSString *code, int error) { fail(error==ENOSPC || error==EDQUOT ? @"insufficient_disk_space" : code); }
 static void mkdirs(NSString *path) {
-    if (![fm createDirectoryAtPath:path withIntermediateDirectories:YES
-                       attributes:@{NSFilePosixPermissions:@0700} error:nil]) fail(@"directory_creation_failed");
+    NSError *error;
+    if ([fm createDirectoryAtPath:path withIntermediateDirectories:YES
+                       attributes:@{NSFilePosixPermissions:@0700} error:&error]) return;
+    if([error.domain isEqual:NSCocoaErrorDomain] && error.code==NSFileWriteOutOfSpaceError)fail(@"insufficient_disk_space");
+    fail(@"directory_creation_failed");
 }
 static void writeJSON(id object, NSString *path) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:object options:NSJSONWritingSortedKeys error:nil];
@@ -95,11 +100,23 @@ static uint64_t freeBytes(void) {
     return [[fm attributesOfFileSystemForPath:root error:nil][NSFileSystemFreeSize] unsignedLongLongValue];
 }
 // Every step that writes stops below this much free space, so a step never half-writes a full
-// disk. It covers the largest single write with room to spare: a new engine unpacks to about
-// 0.65 GiB and a new environment to about 0.4 GiB (measured December 8). It was 6 GiB for an
-// engine and 3 GiB for the other steps, which kept players with enough room from updating.
-static const uint64_t STEP_FREE_BYTES=1ULL<<30;
-static void space(void) { if (freeBytes() < STEP_FREE_BYTES) fail(@"insufficient_disk_space"); }
+// disk. A new environment takes 0.45 GB on the Rosetta engine and 1.03 GB on the FEX one (measured
+// December 25). It was 6 GiB for an engine and 3 GiB for the other steps, which kept players with
+// enough room from updating.
+#ifndef STEP_FREE_BYTES  // Tests fill a small disk.
+#define STEP_FREE_BYTES (1ULL<<30)
+#endif
+// Unpacking an engine asks for more. Through build 112 it asked for 1 GiB too, set when the largest
+// engine was the Rosetta one (0.7 GB). The FEX engine unpacks to 1.05 GB, and moving an environment
+// to it from the Rosetta engine takes 0.71 GB more: an update that began with 1.1 GB free left 52 MB,
+// with nothing for macOS's own swap, and stopped halfway (the owner's Mac, then a test disk, December
+// 25, 2026). At 2 GB the move ended with 0.26 GB free, and an update from one FEX engine to the next
+// still stopped at the next step's own check. In the decimal bytes Finder shows, as the app names it.
+#ifndef ENGINE_FREE_BYTES
+#define ENGINE_FREE_BYTES 2500000000ULL
+#endif
+static void spaceFor(uint64_t bytes) { if (freeBytes() < bytes) fail(@"insufficient_disk_space"); }
+static void space(void) { spaceFor(STEP_FREE_BYTES); }
 static void supportedVolume(NSString *path) {
     // Wine needs POSIX symlinks and Windows games expect case-insensitive
     // names: only APFS or Mac OS Extended, never case-sensitive or read-only.
@@ -223,11 +240,11 @@ static NSTask *task(NSString *executable, NSArray *args, NSDictionary *env, NSSt
     if(![p launchAndReturnError:nil]) fail(@"process_launch_failed");
     return p;
 }
-// tick, if any, runs while the task does and once after it exits.
-static int waitTaskTicking(NSTask *p, double seconds, void (^tick)(void)) {
+// stop, if any, is asked while the task runs: YES ends the task now, as running out of time does (124).
+static int waitTaskUntil(NSTask *p, double seconds, BOOL (^stop)(void)) {
     childPID=p.processIdentifier;
     NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:seconds];
-    while(p.running && deadline.timeIntervalSinceNow>0 && !cancelRequested) {[NSThread sleepForTimeInterval:0.05];if(tick)tick();}
+    while(p.running && deadline.timeIntervalSinceNow>0 && !cancelRequested) {[NSThread sleepForTimeInterval:0.05];if(stop && stop())break;}
     if(p.running) {
         kill(p.processIdentifier,SIGTERM);
         NSDate *grace=[NSDate dateWithTimeIntervalSinceNow:2];
@@ -235,16 +252,53 @@ static int waitTaskTicking(NSTask *p, double seconds, void (^tick)(void)) {
         if(p.running)kill(p.processIdentifier,SIGKILL);
         [p waitUntilExit];childPID=0;if(cancelRequested)fail(@"cancelled");return 124;
     }
-    [p waitUntilExit];childPID=0;if(tick)tick();if(cancelRequested)fail(@"cancelled");return p.terminationStatus;
+    [p waitUntilExit];childPID=0;if(stop)stop();if(cancelRequested)fail(@"cancelled");return p.terminationStatus;
 }
-static int waitTask(NSTask *p, double seconds) { return waitTaskTicking(p,seconds,nil); }
+static int waitTask(NSTask *p, double seconds) { return waitTaskUntil(p,seconds,nil); }
+// tick runs while the task does and once after it exits.
+static int waitTaskTicking(NSTask *p, double seconds, void (^tick)(void)) { return waitTaskUntil(p,seconds,^BOOL{if(tick)tick();return NO;}); }
+// Whether a Wine server of this installation's runs, besides the program ASKING. macOS names each
+// program's own file, so no engine has to start to answer.
+static BOOL serverRunning(pid_t asking) {
+    char real[PATH_MAX];
+    if(!realpath(join(root,@"runtimes").fileSystemRepresentation,real))return NO;
+    NSString *engines=[@(real) stringByAppendingString:@"/"];
+    int room=proc_listallpids(NULL,0)+64;  // a few may start before the second call
+    if(room<=64)return NO;
+    pid_t *pids=calloc((size_t)room,sizeof(pid_t));
+    if(!pids)return NO;
+    int count=proc_listallpids(pids,room*(int)sizeof(pid_t));BOOL found=NO;
+    for(int i=0;i<count && i<room && !found;i++) {
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        if(pids[i]<=0 || pids[i]==asking || proc_pidpath(pids[i],path,sizeof(path))<=0)continue;
+        NSString *program=[fm stringWithFileSystemRepresentation:path length:strlen(path)];
+        found=[program hasPrefix:engines] && [program hasSuffix:@"/bin/wineserver"];
+    }
+    free(pids);return found;
+}
+/* Whether Battle.net, Overwatch or something they left runs in the environment: "wineserver -w" ends
+ * at once when no Wine server does, and waits for one that does. It used to be asked for 5 seconds,
+ * and any longer was taken for a game. But the first start of a new engine can take longer by itself:
+ * macOS checks a new program before letting it run, and Rosetta translates one. On the owner's Mac the
+ * check took 14 seconds, 18 minutes after a restart, and an update stopped with "Close Overwatch and
+ * Battle.net" though neither was open (December 25, 2026). So after 5 seconds the answer is yes only
+ * if there is a server to wait for; without one the program gets the time it needs. */
+#ifndef SERVER_START_SECONDS
+#define SERVER_START_SECONDS 120
+#endif
 static BOOL busy(NSString *engine) {
     if(![fm fileExistsAtPath:join(root,@"environment")]) return NO;
     NSTask *p=task(join(engine,@"bin/wineserver"),@[@"-w"],wineEnv(engine),@"server-check.log");
-    // A newly signed x86_64 server may need first-launch Rosetta translation.
-    // A subsecond deadline falsely classified that startup as a running game.
-    int result=waitTask(p,5);
-    if(result!=0 && result!=124)fail(@"server_check_failed");
+    pid_t asking=p.processIdentifier;
+    __block NSDate *look=[NSDate dateWithTimeIntervalSinceNow:5];__block BOOL open=NO;
+    int result=waitTaskUntil(p,SERVER_START_SECONDS,^BOOL{
+        if(open || look.timeIntervalSinceNow>0)return open;
+        look=[NSDate dateWithTimeIntervalSinceNow:1];
+        return open=serverRunning(asking);
+    });
+    if(result && result!=124)fail(@"server_check_failed");
+    // No server to be seen, and still no answer: say that the check failed, not that a game is open.
+    if(result && !open)fail(@"session_check_failed");
     return result==124;
 }
 #include "portable_logs.h"
@@ -363,11 +417,11 @@ static void extract(NSString *archivePath, NSString *destination, void (^progres
             total+=(uint64_t)length;
             int fd=open(dest.fileSystemRepresentation,O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW,
                         archive_entry_perm(entry)&0111 ? 0755:0644);
-            if(fd<0)fail(@"archive_file_creation_failed");
+            if(fd<0)failWrite(@"archive_file_creation_failed",errno);
             char buffer[131072];la_ssize_t n;uint64_t wrote=0;
             while((n=archive_read_data(a,buffer,sizeof(buffer)))>0) {
                 ssize_t offset=0;
-                while(offset<n) {ssize_t count=write(fd,buffer+offset,(size_t)(n-offset));if(count<=0){close(fd);fail(@"archive_write_failed");}offset+=count;}
+                while(offset<n) {ssize_t count=write(fd,buffer+offset,(size_t)(n-offset));if(count<=0){int error=errno;close(fd);failWrite(@"archive_write_failed",error);}offset+=count;}
                 wrote+=(uint64_t)n;
             }
             close(fd);if(n<0 || wrote!=(uint64_t)length)fail(@"archive_truncated");
@@ -386,7 +440,7 @@ static void extract(NSString *archivePath, NSString *destination, void (^progres
                 if(!lstat(cursor.fileSystemRepresentation,&st) && !S_ISDIR(st.st_mode))fail(@"archive_symlink_parent_rejected");
                 mkdirs(cursor);
             }
-            if(symlink([link[1] fileSystemRepresentation],[link[0] fileSystemRepresentation]))fail(@"archive_symlink_failed");
+            if(symlink([link[1] fileSystemRepresentation],[link[0] fileSystemRepresentation]))failWrite(@"archive_symlink_failed",errno);
         }
         for(NSArray *link in links) {
             NSString *resolved=[link[0] stringByResolvingSymlinksInPath];
@@ -440,6 +494,10 @@ static void pruneRuntimes(NSString *active, NSString *previous) {
         [fm removeItemAtPath:path error:nil];
     }
 }
+// Room for placeRuntime: an engine already there is only checked, not unpacked.
+static void spaceForEngine(NSString *version, BOOL repair) {
+    spaceFor([fm fileExistsAtPath:join(join(root,@"runtimes"),version)] && !repair ? STEP_FREE_BYTES : ENGINE_FREE_BYTES);
+}
 // The engine VERSION in runtimes/, from the app's archive (its hash already checked) unless a
 // verified copy is already there. Nothing else changes: the engine in use stays in use.
 static NSString *placeRuntime(NSString *archivePath, NSString *version, BOOL repair, void (^progress)(long long done, long long total)) {
@@ -449,7 +507,10 @@ static NSString *placeRuntime(NSString *archivePath, NSString *version, BOOL rep
         // Repair extracts a fresh copy from the app's archive and swaps it in;
         // the replaced copy is removed only after the new one verified.
         if([fm fileExistsAtPath:stage] && ![fm removeItemAtPath:stage error:nil])fail(@"staging_cleanup_failed");
-        mkdirs(stage);extract(archivePath,stage,progress);verifyRuntime(stage,version);
+        // An engine that couldn't be unpacked whole is removed at once: it used to wait for the next
+        // try, up to 1 GB of it, on a Mac that may have stopped because it was full.
+        @try { mkdirs(stage);extract(archivePath,stage,progress);verifyRuntime(stage,version); }
+        @catch(NSException *stopped) { [fm removeItemAtPath:stage error:nil];@throw; }
         NSString *replaced=join(root,@"replaced-runtime");
         if([fm fileExistsAtPath:replaced] && ![fm removeItemAtPath:replaced error:nil])fail(@"staging_cleanup_failed");
         if([fm fileExistsAtPath:target] && ![fm moveItemAtPath:target toPath:replaced error:nil])fail(@"runtime_commit_failed");
@@ -471,7 +532,7 @@ static void installRuntime(NSString *archivePath, NSString *expected, NSString *
     if(state()[@"active_runtime"] && busy(runtime()))fail(@"close_game_before_maintenance");
     if(state()[@"active_runtime"]) {endControllerCheck();removeControllerCheck();}  // its Wine is the engine about to be replaced
     if(![hashFile(archivePath) isEqual:expected])fail(@"archive_hash_mismatch");
-    space();
+    spaceForEngine(version,repair);
     saveStage(@"installing_runtime");
     placeRuntime(archivePath,version,repair,nil);
     NSMutableDictionary *s=state();
@@ -1186,7 +1247,7 @@ static void switchEngine(NSString *to, NSString *archivePath, NSString *expected
     event(@"engine_switch_started",@{@"from":from,@"to":to,@"steps":@(steps)});
     switchStep(@"checking",++index,steps,YES);
     if(![hashFile(archivePath) isEqual:expected])fail(@"archive_hash_mismatch");
-    space();
+    spaceForEngine(version,NO);
     if(!installed)switchStep(@"installing",++index,steps,YES);
     placeRuntime(archivePath,version,NO,^(long long done, long long total) {
         event(@"engine_switch_progress",@{@"done_bytes":@(done),@"total_bytes":@(total)});

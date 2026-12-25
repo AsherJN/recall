@@ -1,6 +1,9 @@
 """Run the real setup worker with a fixture registry tool; never launch a game."""
 import json
+import shutil
+import subprocess
 import sys
+import time
 import unittest
 import test_portable_setup as setup
 
@@ -21,7 +24,15 @@ class RetinaSetup(unittest.TestCase):
         self.registry.parent.mkdir()
         self.registry.write_text(registry)
         server = engine/'wineserver'
-        server.write_text('#!/bin/sh\n' + ('exec /bin/sleep 30\n' if busy else 'exit 0\n'))
+        if busy:
+            # A Wine server that runs, and "wineserver -w" waiting for it: the same program twice, as
+            # with a real engine. macOS names a program by its own file, which a script isn't.
+            source = self.base/'server.c'
+            source.write_text('#include <unistd.h>\nint main(void){sleep(60);return 0;}\n')
+            subprocess.run(['clang', '-o', str(server), str(source)], check=True)
+            running = subprocess.Popen([str(server)])
+            self.addCleanup(lambda: (running.kill(), running.wait()))
+        else: server.write_text('#!/bin/sh\nexit 0\n')
         server.chmod(0o755)
         wine = engine/'wine'
         wine.write_text(f'#!{sys.executable}\n' + '''import os, sys
@@ -65,6 +76,25 @@ p.write_text(text)
         self.assertEqual(self.call('repair-retina',success=False)[-1]['code'],'close_game_before_setup')
         self.assertEqual(self.registry.read_text(),original)
         self.assertFalse((self.root/'settings-backup').exists())
+
+    def test_an_engine_slow_to_start_is_not_an_open_game(self):
+        # macOS checks a new engine before it runs: 14 seconds on the owner's Mac, where an update then
+        # said to close Battle.net and Overwatch with neither open (December 25, 2026).
+        self.fixture('WINE REGISTRY Version 2\n')
+        (self.root/'runtimes/v1/bin/wineserver').write_text('#!/bin/sh\n[ "$1" = -w ] && sleep 7\nexit 0\n')
+        # Another program's Wine server says nothing about this installation.
+        other = self.base/'CrossOver/bin/wineserver'; other.parent.mkdir(parents=True); shutil.copy('/bin/sleep', other)
+        bystander = subprocess.Popen([str(other), '60']); self.addCleanup(lambda: (bystander.kill(), bystander.wait()))
+        self.assertEqual(self.call('repair-retina')[-1]['stage'], 'retina_configured')
+
+    def test_no_answer_and_no_server_is_a_failed_check(self):
+        self.fixture('WINE REGISTRY Version 2\n')
+        (self.root/'runtimes/v1/bin/wineserver').write_text('#!/bin/sh\nexec /bin/sleep 60\n')
+        self.binary = self.base/'impatient'/'ow2-setup'
+        setup.build(self.binary, setup.ROOT/'runtime/toolchains/libarchive-3.7.7', defines=['SERVER_START_SECONDS=7'])
+        began = time.monotonic()
+        self.assertEqual(self.call('repair-retina', success=False)[-1]['code'], 'session_check_failed')
+        self.assertLess(time.monotonic()-began, 20)
 
     def test_failed_registry_tool_keeps_backup_and_can_retry(self):
         original='WINE REGISTRY Version 2\n'
