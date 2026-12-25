@@ -89,7 +89,7 @@ CrossOver 是在 Mac 上玩 Windows 游戏最流行的方式，所以它是最�
 | macOS | macOS Tahoe 26.5 或更高版本 |
 | 内存 | 建议 16 GB |
 | 储存空间 | 85–95 GB 可用空间，可在 Mac 或外置固态硬盘上 |
-| 另外 | 免费的暴雪账号（国服战网需要网易账号）、互联网连接，以及 Rosetta（Recall 会在设置时检查） |
+| 另外 | 免费的暴雪账号（国服战网需要网易账号）和互联网连接。无需 Rosetta。 |
 
 [安装指南](docs/INSTALLATION.md)（英文）有更多细节，包括如何把游戏安装到外置磁盘。
 
@@ -173,7 +173,7 @@ Josh
 <details>
 <summary><b>如何卸载？</b></summary>
 
-选择“设置 › 卸载 Recall”。它会把 Recall 和它管理的游戏安装移到废纸篓。你的账号不受影响。详情请参阅[卸载](docs/SUPPORT.md#uninstalling)（英文）。如果你是用 Homebrew 安装的 Recall，请改为运行 `brew uninstall --zap --cask recall`。
+选择“设置 › 通用”末尾的“卸载 Recall”。它会把 Recall 和它管理的游戏安装移到废纸篓。你的账号不受影响。详情请参阅[卸载](docs/SUPPORT.md#uninstalling)（英文）。如果你是用 Homebrew 安装的 Recall，请改为运行 `brew uninstall --zap --cask recall`。
 </details>
 
 ## 帮助与贡献

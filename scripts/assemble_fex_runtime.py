@@ -10,7 +10,8 @@ it installs it. The manifest says "engine": "fex" (scripts/portable_engine.h).
 What it does, in order:
 - installs Wine's libraries from its build tree, without the developer files (import libraries,
   manual pages, the extra programs in bin);
-- adds FEX's two translators with their Mac-side helpers, and DXMT's libraries;
+- adds FEX's two translators with their Mac-side helpers, DXMT's libraries, and the program that
+  speaks for Wine's voice engine (speech_helper.py);
 - strips debugging data from the Windows files and marks them as Wine's own (winebuild --builtin);
 - puts Recall's own arm64 FreeType, GnuTLS (with nettle, hogweed, gmp), libinotify and SDL2 beside
   Wine's Mac libraries, which load them as @rpath/..., so nothing comes from the player's Mac;
@@ -40,6 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import fex_game_app
 import sign_pe
+import speech_helper
 
 ROOT = Path(__file__).resolve().parents[1]
 IDENTITY = 'Developer ID Application: Joshua Nelson (NC3HTYU4R5)'
@@ -59,6 +61,7 @@ DXMT_WINDOWS = ['d3d11.dll', 'dxgi.dll', 'd3d10core.dll', 'winemetal.dll', 'nvap
 # Pieces only the patched Wine, FEX and DXMT bring; the worker asks for some of them too (verifyRuntime).
 REQUIRED = [NATIVE + '/wine.app/Contents/MacOS/wine', NATIVE + '/ntdll.so', NATIVE + '/winemac.so', NATIVE + '/winemetal.so',
             NATIVE + '/winemacmf.so', NATIVE + '/libarm64ecfex.so', NATIVE + '/libwow64fex.so', NATIVE + '/' + REUSE,
+            NATIVE + '/msttsengine.so', NATIVE + '/' + speech_helper.NAME,
             WINDOWS + '/winemacmf.dll', WINDOWS + '/libarm64ecfex.dll', WINDOWS + '/libwow64fex.dll', WINDOWS32 + '/winemacmf.dll',
             *(WINDOWS + '/' + name for name in DXMT_WINDOWS)]
 # What the hardened runtime must allow an emulator: FEX's and Wine's generated and loaded code.
@@ -252,6 +255,7 @@ def assemble(args):
     for name in FEX_NATIVE:
         shutil.copy2(args.fex_unixlib/name, dest/NATIVE/name)
     shutil.copy2(args.wine_build/'loader'/REUSE, dest/NATIVE/REUSE)
+    shutil.copy2(args.wine_build/'dlls/msttsengine'/speech_helper.NAME, dest/NATIVE/speech_helper.NAME)
     for name in DXMT_WINDOWS:
         shutil.copy2(args.dxmt/'aarch64-windows'/name, dest/WINDOWS/name)
         builtin(dest/WINDOWS/name, args.toolchain, winebuild, strip=False)

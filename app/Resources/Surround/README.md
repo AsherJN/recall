@@ -18,4 +18,4 @@ Headphone surround (Settings, Sound) came from SteamDriver by @Seglats, in pull 
 
 `scripts/surround_preview.c` plays the model and bakes the filters; `scripts/surround_model.h` is
 the model; `scripts/surround_signal.h` is the test, a short knock made in code and repeated around
-the listener.
+the listener, each time from one of the seven speakers.

@@ -478,12 +478,12 @@ class Audio(unittest.TestCase):
         self.assertFalse((self.artifacts / 'next').exists())
 
 
-class Media(unittest.TestCase):
-    """1.6.4 (REC-53): build_wine_native.py media's five files, from wine-media-foundation.patch: three
-    replace the base's, winemacmf.dll and winemacmf.so are added (the library signed with its siblings'
-    rpaths); later builds of the patch replace all five."""
+class Group(unittest.TestCase):
+    """Files build_wine_native.py builds as one group: a base runtime without them, and a build of each."""
+    REPLACED, ADDED, PATCHES = {}, {}, {}  # PATCHES: a component's patch, or the group's under ''
+
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix='ow2-media-')
+        temp = tempfile.TemporaryDirectory(prefix='ow2-group-')
         self.addCleanup(temp.cleanup)
         folder = Path(temp.name)
         for name, value in (('ARTIFACTS', folder / 'artifacts'), ('NATIVE', folder / 'native')):
@@ -500,7 +500,7 @@ class Media(unittest.TestCase):
             return path
         base = folder / 'artifacts/base'
         library(base / derive_runtime.UNIX_LIBRARY_REFERENCE, 'winedmo.so')
-        for relative in derive_runtime.MEDIA_REPLACED.values():
+        for relative in self.REPLACED.values():
             (base / relative).parent.mkdir(parents=True, exist_ok=True)
             (base / relative).write_bytes(b'MZ base ' + relative.encode())
         (base / 'bin').mkdir(parents=True)
@@ -509,12 +509,16 @@ class Media(unittest.TestCase):
         (base / 'runtime.json').write_text(json.dumps({'version': 'base', 'minimum_macos': '15.0', 'files': files}))
         write_archive(base)
         (folder / 'artifacts/base.tar.json').write_text(json.dumps({'version': 'base', 'signed_native_components': 1}))
-        self.patch = 'patches/wine-media-foundation.patch'
         self.builds = {}
-        for component, relative in derive_runtime.MEDIA_FILES.items():
+        for component, relative in {**self.REPLACED, **self.ADDED}.items():
             built = folder / 'native' / component / 'current' / Path(relative).name
             if relative.endswith('.so'):
-                library(built, 'winemacmf.so')
+                library(built, built.name)
+            elif component == 'recall-speech':  # a Mac program, for Apple silicon in both engines
+                built.parent.mkdir(parents=True)
+                program = folder / 'program.c'
+                program.write_text('int main(void) { return 0; }\n')
+                subprocess.run(['/usr/bin/clang', '-arch', 'arm64', '-mmacosx-version-min=26.0', program, '-o', built], check=True)
             else:
                 built.parent.mkdir(parents=True)
                 built.write_bytes(b'MZ built ' + component.encode())
@@ -523,11 +527,19 @@ class Media(unittest.TestCase):
         self.artifacts = folder / 'artifacts'
 
     def record(self, component, base_sha256, patch=None):
-        patch = patch or self.patch
+        patch = patch or self.PATCHES.get(component, self.PATCHES[''])
         built = self.builds[component]
         (built.parent / 'manifest.json').write_text(json.dumps(
             {'component': component, 'sha256': derive_runtime.sha(built), 'base_sha256': base_sha256,
              'patch': patch, 'patch_sha256': derive_runtime.sha(derive_runtime.ROOT / patch)}))
+
+
+class Media(Group):
+    """1.6.4 (REC-53): build_wine_native.py media's five files, from wine-media-foundation.patch: three
+    replace the base's, winemacmf.dll and winemacmf.so are added (the library signed with its siblings'
+    rpaths); later builds of the patch replace all five."""
+    REPLACED, ADDED = derive_runtime.MEDIA_REPLACED, derive_runtime.MEDIA_ADDED
+    PATCHES = {'': 'patches/wine-media-foundation.patch'}
 
     def test_three_files_are_replaced_and_winemacmf_is_added(self):
         derive_runtime.derive_media('base', 'next', '-')
@@ -571,6 +583,52 @@ class Media(unittest.TestCase):
         self.record('mfreadwrite', '0' * 64)
         with self.assertRaises(ValueError):
             derive_runtime.derive_media('base', 'next', '-')
+
+
+class Speech(Group):
+    """2.0 (REC-178): build_wine_native.py speech's five files, from two patches: winmm.dll, sapi.dll and
+    msttsengine.dll replace the base's, msttsengine.so and the program that speaks for it are added."""
+    REPLACED, ADDED = derive_runtime.SPEECH_REPLACED, derive_runtime.SPEECH_ADDED
+    PATCHES = {'': 'patches/wine-text-to-speech.patch', 'winmm': 'patches/wine-speech-status.patch'}
+
+    def test_three_files_are_replaced_and_two_are_added(self):
+        derive_runtime.derive_speech('base', 'next', '-')
+        manifest = check_archive(self.artifacts / 'next.tar.gz')
+        next_ = self.artifacts / 'next'
+        self.assertEqual({relative: record['patch'] for relative, record in manifest['derived_from']['replaced'].items()},
+                         {'lib/wine/x86_64-windows/winmm.dll': 'patches/wine-speech-status.patch',
+                          'lib/wine/x86_64-windows/sapi.dll': 'patches/wine-text-to-speech.patch',
+                          'lib/wine/x86_64-windows/msttsengine.dll': 'patches/wine-text-to-speech.patch'})
+        self.assertEqual(sorted(manifest['derived_from']['added']),
+                         ['lib/wine/x86_64-unix/msttsengine.so', 'lib/wine/x86_64-unix/recall-speech'])
+        self.assertEqual((next_ / 'lib/wine/x86_64-windows/sapi.dll').read_bytes(), b'MZ built sapi')
+        for relative, architecture in ((derive_runtime.SPEECH_ADDED['msttsengine-unix'], 'x86_64'), (derive_runtime.SPEECH_ADDED['recall-speech'], 'arm64')):
+            added = next_ / relative
+            subprocess.run(['codesign', '--verify', '--strict', added], check=True)
+            self.assertIn('runtime', subprocess.run(['codesign', '-dv', added], capture_output=True, text=True).stderr.split('flags=')[1].split()[0])
+            self.assertEqual(subprocess.check_output(['lipo', '-archs', added], text=True).strip(), architecture)
+            self.assertEqual((file_minimum(added)[1], oct(added.stat().st_mode & 0o777)), (parse_macos('15.0'), '0o755'))
+        self.assertEqual(subprocess.run([next_ / derive_runtime.SPEECH_ADDED['recall-speech']]).returncode, 0)
+        with tarfile.open(self.artifacts / 'next.tar.gz') as tar:
+            self.assertEqual(oct(tar.getmember('lib/wine/x86_64-unix/recall-speech').mode & 0o777), '0o755')
+        proof = json.loads((self.artifacts / 'next.tar.json').read_text())
+        self.assertEqual((proof['signed_native_components'], sorted(proof['added'])), (3, sorted(derive_runtime.SPEECH_ADDED.values())))
+
+    def test_a_later_build_replaces_only_what_changed(self):
+        derive_runtime.derive_speech('base', 'next', '-')
+        self.builds['msttsengine'].write_bytes(b'MZ rebuilt msttsengine')
+        self.record('msttsengine', derive_runtime.sha(self.artifacts / 'base' / self.REPLACED['msttsengine']))
+        derive_runtime.derive_speech('next', 'again', '-')
+        again = check_archive(self.artifacts / 'again.tar.gz')
+        self.assertEqual(list(again['derived_from']['replaced']), [self.REPLACED['msttsengine']])
+        self.assertNotIn('added', again['derived_from'])
+
+    def test_a_build_of_an_older_patch_is_refused(self):
+        manifest = json.loads((self.builds['recall-speech'].parent / 'manifest.json').read_text())
+        (self.builds['recall-speech'].parent / 'manifest.json').write_text(json.dumps({**manifest, 'patch_sha256': '0' * 64}))
+        with self.assertRaisesRegex(ValueError, 'Rebuild recall-speech'):
+            derive_runtime.derive_speech('base', 'next', '-')
+        self.assertFalse((self.artifacts / 'next').exists())
 
 
 class Services(unittest.TestCase):

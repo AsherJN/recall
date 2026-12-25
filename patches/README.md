@@ -40,7 +40,7 @@ player chose less), and keeps loading past its startup deadline; only the
 preparation tool adds to the pack. When another thread holds the cache's lock, a
 lookup still gives Metal the archives startup loaded instead of skipping them, so
 a busy moment can still use prepared shaders; a pipeline the archives don't have
-is built as before (2.0 Preview, contributed by @jxyz2298).
+is built as before (2.0, contributed by @jxyz2298).
 
 `dxmt-metalfx-upscaling.patch` is MetalFX upscaling (1.3): with Recall's
 MetalFX upscaling setting on, Overwatch offers NVIDIA DLSS, which runs on
@@ -102,7 +102,7 @@ reflection), a draw whose only output is stream output gets a pass without
 attachments, and point draws append instance after instance and draw after draw,
 as D3D does.
 
-`dxmt-session-numbers.patch` (2.0 Preview) keeps a few numbers about each run of
+`dxmt-session-numbers.patch` (2.0) keeps a few numbers about each run of
 the game: frames shown, the frame rate, the longest waits between frames, and the
 time from a frame being handed to macOS until macOS says it was on screen. When
 `DXMT_SESSION_REPORT` names a folder, DXMT writes them to `frames-<pid>.json`
@@ -145,7 +145,7 @@ longer closed as if it were a file descriptor when the thread exits: that closed
 whichever file the process had under the same number, often one of Overwatch's
 game archives, whose next read then failed and crashed the game (issues #40 and
 #50). `WINE_SYSCALL_LOG` and `WINE_IO_ERROR_LOG` are developer diagnostics (off
-unless set). From the 2.0 Preview, a program named in `WINE_EXIT_REPORT_APPS`
+unless set). From 2.0, a program named in `WINE_EXIT_REPORT_APPS`
 (Recall names `Overwatch.exe`) leaves `exit-<pid>.json` in the folder
 `WINE_EXIT_REPORT` names as it ends: its exit status and, after an unhandled
 exception, the code of the last exception with the module's file name and the
@@ -292,8 +292,8 @@ patches above:
     pointer's scale, so it can aim too.
 
   Without the variable, input behaves as in 1.4.
-- with `WINEMAC_INPUT_VARIANT=classic`, which the app sets for its Classic mouse
-  from 1.6, clicks and timing are as in 1.4, and pointer events stand in while the
+- with `WINEMAC_INPUT_VARIANT=classic`, which the app set for its Classic mouse
+  from 1.6 until 2.0 removed that choice, clicks and timing are as in 1.4, and pointer events stand in while the
   Game Controller mouse input is quiet, as with `precise`;
 - with `WINEMAC_RAW_SOURCE=hid`, which the app sets for its High-precision mouse
   from 1.6, the mouse's movement and buttons come from its own reports through
@@ -404,15 +404,53 @@ this build doesn't include. The patch:
   and others trim the encoder's priming alike and the sound starts with the picture in both.
 Saving as WebM, which the game encodes itself, is unchanged.
 
-## The FEX engine (2.0 Preview)
+`wine-text-to-speech.patch` (2.0, both engines) gives Windows programs the Mac's own voices, so
+Overwatch can read chat aloud (Options › Accessibility › Text to Speech). Wine's voice engine,
+`msttsengine`, made no sound, and its one voice had no name, so the game's Voice menu offered only
+"Disabled". The patch:
+- lets that engine speak with a voice of macOS, at the speed, pitch and volume the program asks for,
+  and hands over the sound while it is being made, in the program's own format. Its new Unix library is
+  `msttsengine.so`;
+- adds `recall_speech.m`, which becomes `recall-speech`, a small Mac program beside that library
+  (`scripts/speech_helper.py` builds it). macOS delivers speech on a program's main thread, about 300
+  pieces for a line of chat, and a game's main thread is the one that takes the mouse and keyboard. So
+  the speaking happens in this program, which starts with the first line and ends with the game. It
+  only makes the sound: it plays nothing itself and sends nothing anywhere;
+- keeps speech from costing frames. macOS computes the sound in processes of its own, on several cores
+  and at a priority above any game's: each line of chat held up a busy thread for up to 20 ms on an M1
+  Pro. `recall-speech` keeps the ones macOS starts for it on the efficiency cores, and nothing is held
+  up any more (`tests/engines/speech.c`, `smooth`, measures it). When those cores are full too and a
+  line would come more than a second late, it gets macOS's usual priority back;
+- chooses the voices to offer (`recall-speech --voices`). Overwatch lists every voice it finds, starts
+  with the first one and seems to remember a choice by its place in the list. So there are only a few, in
+  an order that stays the same: the player's language first, then their other languages, a few of
+  macOS's joke voices, and the voices they downloaded themselves. `scripts/portable_speech.h`
+  registers them at each launch;
+- lets a program that asks for its voice's status without a pause wait for the answer, until the voice is
+  done or for 10 ms (`sapi`). While more lines wait to be read, Overwatch asks that way, over a hundred
+  thousand times a second, and it kept a whole processor core busy until the last one began. A program
+  that pauses between its questions is answered at once, as before (`tests/engines/speech.c`, `ask`).
 
-The 2.0 Preview carries a second engine that needs no Rosetta. Its Wine is Wine 12
+Both parts of Wine are the same here in CrossOver 26.3 and in Wine 12, so one patch serves both engines.
+`tests/test_speech_voices.py` checks the choice of voices and the program, and `tests/engines/run.py`
+speaks through both engines, into memory.
+
+`wine-speech-status.patch` (2.0, the Rosetta engine) brings three changes from upstream Wine to the
+older one. Two are Bohdan Tkachenko's, to `sapi`: `ISpVoice::SetPriority` and `GetPriority`, without
+which Overwatch gives a voice up before it speaks, and `ISpVoice::GetStatus`, which tells it when a line
+has been spoken. The third is Giovanni Mascellani's, to `winmm`: the list of formats a sound output takes
+is fixed. Before, the first use of an output tried 20 formats on every sound device of the Mac, and the
+first line of a session waited 4 to 5 seconds for it. The FEX engine's Wine 12 has all three.
+
+## The FEX engine (2.0)
+
+Recall 2.0's default engine needs no Rosetta. Its Wine is Wine 12
 built for Apple silicon, FEX translates the game's Intel code, and DXMT is the same
 DXMT as above. `docs/fex-engine-inputs.json` pins every input, and
 `scripts/build_fex_engine.py` builds it.
 
 `wine12-mac-port.patch` is Alexander Theißen's ([@athei](https://github.com/athei))
-Mac port of Wine 12 for Apple silicon, taken unchanged from his `arm64-patched`
+Mac port of Wine 12 for Apple silicon, taken unchanged from the `arm64-patched`
 branch: 67 commits on Wine 12.0-rc1 (LGPL-2.1-or-later). It makes Wine load and run
 ARM64EC and 32-bit x86 programs through FEX on macOS, adds CodeWeavers' msync, and
 gives DXMT the Mac driver functions it calls. Recall's FEX engine exists because of
@@ -459,6 +497,8 @@ does:
   - a window's drawing buffers are made when something first draws to it, not when
     the window is created.
 
+`wine-text-to-speech.patch`, described above, applies after it.
+
 `fex-mac-port.patch` is Alexander Theißen's macOS port of FEX, from his
 `macos-patched` branch: 62 commits on FEX-2612 (MIT). The unit-test data under
 `unittests/` is left out, because the build does not read it. `fex-recall.patch`
@@ -485,7 +525,7 @@ only. It lets DXMT link as ARM64EC libraries with LLVM-MinGW 20261117. It change
 no behaviour.
 
 `dxmt-shader-list-growth.patch` applies after it, also for this engine only (the
-Rosetta engine in the Preview was built before it). DXMT reads a shader's
+Rosetta engine was built before it). DXMT reads a shader's
 instructions into a packed list that grew by a fixed 1 KB step and copied the
 whole list each time, so a large shader was copied many times over: reading
 shaders spent three quarters of its time copying. The list now grows by half.

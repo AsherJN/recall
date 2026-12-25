@@ -9,8 +9,9 @@ command is printed at the end). Steps, each resumable, in this order (or `all`):
   deps   Recall's arm64 copies of the libraries Wine loads: GMP, Nettle, GnuTLS, FreeType, libinotify
          and SDL2, at the versions and options of today's engine, loaded by @rpath from beside Wine.
   wine   Wine 12.0-rc1 + patches/wine12-mac-port.patch (Alexander Theißen's Mac port, LGPL) +
-         patches/wine12-recall.patch (Recall's changes, with pieces of CrossOver 26.3), configured for
-         arm64ec, aarch64 and i386.
+         patches/wine12-recall.patch (Recall's changes, with pieces of CrossOver 26.3) +
+         patches/wine-text-to-speech.patch (the Mac's voices for Windows programs; the Rosetta engine
+         takes the same patch), configured for arm64ec, aarch64 and i386.
   fex    FEX-2612 + patches/fex-mac-port.patch (Alexander Theißen's macOS port, MIT) +
          patches/fex-recall.patch + patches/fex-buffer-recheck.patch + patches/fex-cache-full.patch.
          Builds libarm64ecfex.dll, libwow64fex.dll and their Mac-side helper.
@@ -41,6 +42,7 @@ import tempfile
 
 import build_portable_dependencies as dependencies
 import build_portable_dxmt as dxmt_build
+import speech_helper
 
 ROOT = Path(__file__).resolve().parents[1]
 INPUTS = {
@@ -53,6 +55,7 @@ INPUTS = {
 PATCHES = {
     'wine12-mac-port.patch': 'faf3e6fed2f4800322f933b2dcd8df3324685c0bdfd1c4f0980d05f244512430',
     'wine12-recall.patch': '9ba72741527a998bb0b493b963d6751e0a3af25ef096ea8b80cd8205da2a0b47',
+    'wine-text-to-speech.patch': '31e32b40cb2adf1f96c832bff6ceda257fc886589f23992005cf430786073616',
     'fex-mac-port.patch': '9e93ad967fc93b53f5a23396828c1321ed53083cd62dbdbb4eb2cfd0548a09cd',
     'fex-recall.patch': '0b165f2307402341cf7f0332f25caaad312e5a4f776609365589f8762a959155',
     'fex-buffer-recheck.patch': 'c93521e6cbe9684854e18a5c2ec57e9ba7c4acce414a04dbf866677f82785cc0',
@@ -197,6 +200,14 @@ class Build:
         return {'PATH': ':'.join(path), 'HOME': os.environ.get('HOME', '/'), 'LANG': 'C', 'TMPDIR': os.environ.get('TMPDIR', '/tmp'),
                 'DEVELOPER_DIR': '/Library/Developer/CommandLineTools', 'SDKROOT': SDK, 'MACOSX_DEPLOYMENT_TARGET': '26.0'}
 
+    def drop_copied(self, build, record, source):
+        """A build folder that came with a copy of another workspace still names that one. It would build
+        the other's sources, and DXMT's would install over the other's files; the engine would then hold
+        something else than its record says (December 22, 2026). Such a folder is made again."""
+        if (build / record).exists() and str(source) not in (build / record).read_text(errors='replace'):
+            print(f'{build} was configured for another workspace; it is made again', flush=True)
+            shutil.rmtree(build)
+
     # deps -----------------------------------------------------------------------------------
     def deps(self):
         source = self.work / 'deps/src'
@@ -249,8 +260,8 @@ class Build:
         if not self.identity or not self.profile:
             raise ValueError('The Wine step signs the loader as it builds: give --identity and --profile (see --help).')
         source = self.work / 'wine/source'
-        names = ('wine12-mac-port.patch', 'wine12-recall.patch')
-        # The source is the archive plus exactly these two patches. A tree that holds both cannot
+        names = ('wine12-mac-port.patch', 'wine12-recall.patch', 'wine-text-to-speech.patch')
+        # The source is the archive plus exactly these patches. A tree that holds them cannot
         # be checked patch by patch (the second changes what the first wrote), so a record beside
         # it says which patches it was made from; when a patch has changed since, or there is no
         # record, the source is unpacked again and Wine builds from it.
@@ -272,6 +283,7 @@ class Build:
             for name in names:
                 apply_once(source, name)
             stamp.write_text(wanted)
+        self.drop_copied(build, 'Makefile', source)
         build.mkdir(exist_ok=True)
         env = self.environment(self.mingw / 'bin')
         log = self.logs / 'wine.log'
@@ -302,6 +314,8 @@ class Build:
         run(['/usr/bin/clang', '-O2', self.map, '-Wall', '-Werror', '-dynamiclib', '-install_name', '@rpath/libwinereuse.dylib',
              '-o', reuse, source / 'loader/reuse_mac.c'], env=self.environment(), log=log)
         run(['make', f'-j{self.jobs}'], cwd=build, env=self.environment(self.mingw / 'bin'), log=log)
+        # The program that speaks for msttsengine.so (scripts/speech_helper.py), beside it.
+        speech_helper.build(source, build / 'dlls/msttsengine' / speech_helper.NAME, '26.0', self.map, self.environment())
         # make links the loader again only when its objects change, not when its link line does: a
         # tree built before the library existed keeps a loader without it.
         loader = build / 'loader/wine.app/Contents/MacOS/wine'
@@ -347,6 +361,7 @@ class Build:
             build = fex / ('build-' + triple)
             env = self.environment(self.mingw / 'bin')
             log = self.logs / f'fex-{triple}.log'
+            self.drop_copied(build, 'CMakeCache.txt', source)
             if not (build / 'build.ninja').exists():
                 run(['cmake', '-S', source, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
                      f'-DCMAKE_TOOLCHAIN_FILE={source}/Data/CMake/toolchain_mingw.cmake', f'-DMINGW_TRIPLE={triple}-w64-mingw32',
@@ -356,6 +371,7 @@ class Build:
             run(['cmake', '--build', build, f'-j{self.jobs}'], env=env, log=log)
         # The Mac-side helper of both translators: one C++ file, built with Apple's compiler.
         build = fex / 'build-unixlib'
+        self.drop_copied(build, 'CMakeCache.txt', source)
         env = self.environment()
         log = self.logs / 'fex-unixlib.log'
         run(['cmake', '-S', source / 'Source/Windows/UnixLib', '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
@@ -397,6 +413,7 @@ class Build:
         if self.metal_cache:
             env['DXMT_METAL_CACHE'] = str(self.metal_cache)
         log = self.logs / 'dxmt.log'
+        self.drop_copied(build, 'build.ninja', source)
         if not (build / 'build.ninja').exists():
             run(['meson', 'setup', build, source, '--cross-file', source / 'build-arm64ec.txt', '--buildtype=release', '--prefix', install,
                  '--strip', f'-Dnative_llvm_path={self.llvm15}', f'-Dwine_build_path={self.work}/wine/build', '-Denable_tests=false',

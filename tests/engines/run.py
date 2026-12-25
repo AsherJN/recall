@@ -12,6 +12,9 @@ nothing run in between, as a player who changes their mind does, and runs the pr
 - endings: quit, an exit code, TerminateProcess and an access violation, each checked against the
   record the engine's ntdll leaves (WINE_EXIT_REPORT); and, kept running under the name
   Overwatch.exe, whether the worker sees a game in progress and can stop it;
+- speech: Overwatch's text to speech (REC-178). The worker registers the Mac's voices, as each launch
+  does, and the program speaks with them as the game does. The sound goes to memory and is measured,
+  or to the Mac's output at volume 0: nothing is heard;
 - with --dlss-probe (DXMT's dxmt-nvngx-probe.exe, built by scripts/build_portable_dxmt.py), DLSS on
   MetalFX off-screen with the launch's MetalFX environment.
 
@@ -26,6 +29,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -37,7 +41,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from build_portable_setup import build as build_worker  # noqa: E402
 
 MINGW = ROOT / 'runtime/toolchains/llvm-mingw-20251216-ucrt-macos-universal/bin'
-PROGRAMS = {'hello': [], 'https': ['-lwinhttp'], 'endings': []}
+PROGRAMS = {'hello': [], 'https': ['-lwinhttp'], 'endings': [], 'speech': ['-lole32', '-luuid', '-lsapi', '-lwinmm']}
 CONTRACT = json.loads((ROOT / 'docs/candidate-parity-contract.json').read_text())
 MACHINE = {'rosetta': '0x8664', 'fex': '0xaa64'}
 ACCESS_VIOLATION = 0xC0000005
@@ -187,6 +191,56 @@ class Check:
         shutil.rmtree(game.parent)
         time.sleep(1)
 
+    def speech(self, engine, new, whole):
+        """The first time (NEW) the worker registers the voices; they then stay through every switch. WHOLE
+        tries everything the game asks of a voice, otherwise one line is spoken."""
+        kind, program = engine['kind'], self.programs / 'speech-x64.exe'
+        line = 'Reinhardt, please swap. We need more healing on the point.'
+        self.stop(engine)  # Wine saves its registry as its server ends, and the worker reads the file
+        code, events = self.setup('speech', '--apply', 1)
+        result = events[-1] if events else {}
+        voices = result.get('voices', [])
+        self.note(code == 0 and len(voices) > 2 and result.get('changed') is new and not {'failed', 'unavailable', 'registry'} & set(result),
+                  f'{kind}: the worker {"registers" if new else "finds"} the Mac\'s voices', json.dumps(result))
+
+        def say(place, speed=1, volume=100, rate=22050):
+            code, out = self.wine(engine, [program, 'say', place, speed, volume, rate, line])
+            found = re.search(r'sound ([\d.]+) s, peak ([\d.]+)', out)
+            return (code == 0 and 'priority 0, result 0' in out and found is not None, *(map(float, found.groups()) if found else (0, 0)), out.strip()[-200:])
+        ok, seconds, peak, out = say(0)
+        self.note(ok and 1.5 < seconds < 6 and 0.2 < peak <= 1, f'{kind}: a line of chat is spoken', out)
+        if whole and ok:
+            code, out = self.wine(engine, [program, 'list'])
+            names = [entry.split(' ', 1)[1] for entry in out.splitlines() if ' ' in entry]
+            self.note(code == 0 and names[:len(voices)] == voices, f'{kind}: Windows programs find the voices in their order', out.strip()[-300:])
+            fast, soft, last = say(0, speed=10), say(0, volume=50), say(len(voices) - 1, rate=48000)
+            self.note(fast[0] and 2.4 < seconds / fast[1] < 3.6, f'{kind}: at speed 10 it takes a third of the time', fast[3])
+            self.note(soft[0] and 0.4 < soft[2] / peak < 0.6, f'{kind}: at volume 50 it is half as loud', soft[3])
+            self.note(last[0] and last[1] > 1 and last[2] > 0.2, f'{kind}: the last voice speaks, at 48,000 Hz', last[3])
+            # Two lines each: the first also loads Windows' sound system, which the game has long done.
+            code, out = self.wine(engine, [program, 'device', 2, 0, 1, line])
+            done = re.findall(r'done in (\d+) ms', out)
+            self.note(code == 0 and len(done) == 2 and seconds - 0.5 < int(done[1]) / 1000 < seconds + 1, f'{kind}: a line plays on the Mac\'s output for as long as it is', out.strip()[-300:])
+            # What speech costs a busy thread of the same program: shown, not judged, as other programs on the Mac count too.
+            code, out = self.wine(engine, [program, 'smooth', 2, 0, line])
+            print('      longest hold-up of a busy thread: ' + ', '.join(f'{phase} {worst} ms' for phase, worst in
+                  re.findall(r'^([\w ]+): .*?longest hold-up ([\d.]+) ms', out, re.M)), flush=True)
+            # Overwatch asks for the status without a pause while more lines wait: that kept a processor busy.
+            code, out = self.wine(engine, [program, 'ask', 0, line])
+            listed = re.search(r'listed in (\d+) ms', out)
+            asked = {int(pause): (int(ms), int(rate), float(answer)) for pause, ms, rate, answer in
+                     re.findall(r'^pause (\d+) ms: asked \d+ times in (\d+) ms, (\d+) a second, an answer took ([\d.]+) ms', out, re.M)}
+            self.note(code == 0 and listed is not None and int(listed[1]) < 2000, f'{kind}: the first use of a sound output is quick', out.strip()[-400:])
+            self.note(code == 0 and 0 in asked and asked[0][1] < 200 and asked[0][0] < asked[50][0] + 150,
+                      f'{kind}: a program that asks without a pause keeps no processor busy, and hears the end in time', out.strip()[-400:])
+            self.note(code == 0 and 50 in asked and asked[50][2] < 1, f'{kind}: a program that pauses gets its answers at once', out.strip()[-400:])
+            code, out = self.wine(engine, [program, 'stop', 2, 0, (line + ' ') * 40])
+            stopped = re.findall(r'stopped in (\d+) ms: 0, then priority 0, result 0, ready in \d+ ms, done in (\d+) ms', out)
+            self.note(code == 0 and len(stopped) == 2 and int(stopped[1][0]) < 500 and int(stopped[1][1]) < 4000, f'{kind}: a long text stops at once, and the voice speaks again', out.strip()[-300:])
+        self.stop(engine)
+        left = [row for row in subprocess.check_output(['/bin/ps', '-axo', 'comm='], text=True).splitlines() if row.startswith(str(self.root)) and row.endswith('/recall-speech')]
+        self.note(not left, f'{kind}: the speaking program ends with the program it speaks for', str(left))
+
     def dlss(self, engine, probe):
         kind = engine['kind']
         code, events = self.setup('metalfx', '--enabled', 1, '--apply', 1)
@@ -269,6 +323,7 @@ def main():
                 break
         check.kept(engine, step)
         check.programs_run(engine, args.offline)
+        check.speech(engine, step == 'new installation', step != 'switch back')
         if args.dlss_probe:
             check.dlss(engine, args.dlss_probe.resolve())
     # A Windows program run after a switch applies what the update queued, so the steps above can't show what a

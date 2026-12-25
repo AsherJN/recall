@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import tarfile
 
+import speech_helper
+
 ROOT = Path(__file__).resolve().parents[1]
 SOJU = '3a350b32bf906dd2a509b18c642a5a2676de022a'
 INPUTS = {
@@ -80,6 +82,8 @@ V1_PATCHES = {
     'wine-service-security.patch': '964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25',
     'wine-winebus-xinput-any-pad.patch': '27ea571d0b9c3e1975adf48581265de1cbc4c81340cf8bdb4fed430cc6b32ecb',
     'wine-xinput-hotplug-check.patch': '939546994c058c04dda412a12f7c4e8e3be9f42e1c0ce270884418d770ef78d6',
+    'wine-speech-status.patch': 'b4cc8e0235b3ab0b5281839f6980d782c21d45860c309f78b8fbff095e472cc5',
+    'wine-text-to-speech.patch': '31e32b40cb2adf1f96c832bff6ceda257fc886589f23992005cf430786073616',
 }
 
 
@@ -140,7 +144,8 @@ def build(work, tools, headers, jobs):
     # services keep their security descriptors (wine-service-security).
     # From 1.7 (PR #89): third-party pads in Xbox 360 mode reach programs
     # (wine-winebus-xinput-any-pad) and XInput notices a pad plugged in later
-    # (wine-xinput-hotplug-check).
+    # (wine-xinput-hotplug-check). From 2.0 (REC-178) programs can speak with the Mac's
+    # voices (wine-text-to-speech); wine-speech-status is what Overwatch needs of Wine's sapi first.
     for name, expected in V1_PATCHES.items():
         p = ROOT / 'patches' / name
         if sha(p) != expected:
@@ -248,6 +253,9 @@ def build(work, tools, headers, jobs):
             env=env, stdout=log, stderr=subprocess.STDOUT)
     installed = work / 'install/usr/local'
     shutil.copytree(mono, installed / 'share/wine/mono/wine-mono-10.4.1', dirs_exist_ok=True)
+    # The program that speaks for Wine's voice engine, beside its Unix library.
+    speech_helper.build(wine, installed / 'lib/wine/x86_64-unix' / speech_helper.NAME, '26.0',
+                        '-ffile-prefix-map=' + str(work) + '=/build/overwatch-2-mac', env)
     record = {'inputs': {n: {'url': v[0], 'sha256': v[1]} for n,v in INPUTS.items()},
               'wine_patch_sha256': sha(patch), 'mouselook_patch_sha256': sha(mouselook),
               'soju_compatibility_patches': PATCHES,

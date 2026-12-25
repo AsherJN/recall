@@ -255,6 +255,7 @@ static BOOL busy(NSString *engine) {
 #include "portable_network.h"
 #include "portable_region.h"
 #include "portable_korea.h"
+#include "portable_speech.h"
 #include "portable_metalfx.h"
 #include "portable_renderer.h"
 #include "portable_diagnostics.h"
@@ -1080,6 +1081,7 @@ static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL 
     configureBrowserLinks(engine);
     if(koreanSupportChosen() && !configureKoreanCertificate(engine,YES,YES))fail(@"korean_support_failed");
     if(cjkFontsChosen())configureFonts(engine,YES);
+    configureSpeech(engine,YES);
     configureVoiceMicrophone(engine,nil,YES,YES);
     if(displays) {NSMutableDictionary *s=state();s[@"session_displays"]=displays;writeJSON(s,join(root,@"state.json"));}
     NSMutableDictionary *env=clientEnvironment(diagnostic?diagnosticEnvironment(engine):wineEnv(engine),sized,hud,gameMode,metalfx);
@@ -1429,6 +1431,13 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         // and whether it turns on the mouse report.
         else if([command isEqual:@"logging"])event(@"logging",@{@"setting":loggingName(loggingChoice(options[@"setting"])),
             @"environment":loggingEnvironment(options[@"setting"] ?: @"off",options[@"custom"]),@"mouse_report":@(loggingMouse(options[@"setting"]))});
+        // Support and tests: the voices a launch registers for Overwatch's text to speech (portable_speech.h);
+        // --apply 1 registers them.
+        else if([command isEqual:@"speech"]) {
+            BOOL apply=[options[@"apply"] isEqual:@"1"];
+            if(apply && sessionProcesses().count)fail(@"close_game_before_maintenance");
+            configureSpeech(runtime(),apply);
+        }
         // Support and tests: each Battle.net start's logs (logs/sessions), oldest first. --prune 1 removes
         // the oldest while the logs would take more room than the disk has left, as each launch does.
         else if([command isEqual:@"session-logs"]) {

@@ -11,8 +11,7 @@ GitHub issue, so they can be tracked and fixed.
 [Open an issue](https://github.com/AsherJN/recall/issues), or choose Help › Report a Problem
 in the app. Include:
 
-- App version and build (Recall › About Recall, or the line above the
-  buttons at the bottom of the app window)
+- App version and build (Recall › About Recall)
 - Mac chip and memory
 - macOS version
 - Game resolution
@@ -24,6 +23,7 @@ Remove account names and personal file paths before posting.
 choose Save Logs… in Settings › Advanced (or Help › Support) and add the file to the
 issue. It holds your recent sessions' logs from Recall, Battle.net and Overwatch, with
 personal details removed (see [Privacy](#privacy)), and a short summary of what happened.
+If Overwatch crashed or froze, Recall says so on its home screen the next time you open it.
 For more detail, turn on Settings › Advanced › Logging before you play again and choose
 the kind of problem: Crashes and freezes, Graphics or Battle.net. Custom takes Wine's own
 `WINEDEBUG` settings, as you'd type them in Terminal. Logging can lower your FPS, so the
@@ -31,6 +31,11 @@ app shows a reminder on its home screen while it's on; turn it off when you're d
 
 ## If something goes wrong
 
+- <a id="id-engines"></a>**Something isn't right on FEX.** From 2.0, Overwatch runs on FEX, which doesn't
+  need Rosetta. To try Apple's Rosetta instead, close Battle.net and choose Rosetta in
+  Settings › Advanced › Engine. It takes about a minute; Overwatch, your settings and your
+  shaders stay as they are, and Battle.net may ask you to sign in again. Please report what
+  went wrong on FEX.
 - **The game stops responding.** In the app, choose Settings › Advanced › Force Quit
   (or right-click the app in the Dock), then open Overwatch again.
 - **Overwatch won't start, or setup reports damaged files.** Choose Settings › Advanced ›
@@ -38,7 +43,7 @@ app shows a reminder on its home screen while it's on; turn it off when you're d
   the app adds and refreshes the Windows environment; Overwatch, its settings
   and your Battle.net sign-in are kept.
 - **Overwatch crashes or shows graphics glitches.** Quit Overwatch and close
-  Battle.net, then choose Settings › Graphics › Clear Shader Cache. Your next few
+  Battle.net, then choose Settings › Graphics › Saved shaders › Clear…. Your next few
   matches stutter again while your Mac relearns your shaders; your game files
   and settings stay as they are.
 - <a id="id-external-monitor"></a>**Playing on an external monitor.** Overwatch opens on your main display, the
@@ -67,15 +72,15 @@ app shows a reminder on its home screen while it's on; turn it off when you're d
   work), and the NVIDIA Reflex option has no effect. See
   [how MetalFX upscaling works](METALFX.md).
 - <a id="id-high-precision"></a>**Allowing Input Monitoring for your mouse.** Recall reads your mouse
-  directly, which needs macOS's Input Monitoring permission. Choose Turn On… on the Play
-  screen's card (or Settings › General › Mouse › High-precision), then Turn On. When macOS
+  directly, which needs macOS's Input Monitoring permission. Choose High-precision in
+  Settings › Controls › Mouse and follow the steps. When macOS
   asks, choose Open System Settings and switch on Recall, then choose Quit & Reopen if macOS
   offers it.
-- **My team can't hear me.** Open Settings › Audio in the app. If the microphone
+- **My team can't hear me.** Open Settings › Sound in the app. If the microphone
   is off, choose Turn On…, switch on Recall in System Settings, then open Recall
   again. Then check the voice chat settings in Overwatch's Sound options.
 - **I don't want Battle.net to open with Recall.** Choose Cancel while it opens,
-  or turn off Settings › General › Open Battle.net when Recall opens; then start it with
+  or set Settings › General › Battle.net opens to "when you open it"; then start it with
   Open Battle.net.
 - <a id="id-battlenet-update"></a>**Battle.net shows Update, Queued or Initializing for a long time.**
   Battle.net updates itself before it updates or starts Overwatch, so Overwatch
@@ -97,8 +102,8 @@ app shows a reminder on its home screen while it's on; turn it off when you're d
 - **"No compatible graphics hardware was found."** This can follow connecting
   or unplugging a display while Battle.net was open. Open Battle.net from the
   app rather than from the Dock: the app reopens it for your current displays.
-- **Recall asks to install Rosetta after a macOS upgrade.** An upgrade to
-  macOS 27 can remove Rosetta, which Battle.net and Overwatch need. Choose
+- **Recall asks to install Rosetta after a macOS upgrade.** This happens only if you
+  chose the Rosetta engine: an upgrade to macOS 27 can remove Rosetta. Choose
   Install Rosetta, follow Apple's steps, then choose Check Again.
 - <a id="id-folder-access"></a>**Recall says it can't use its folder.** macOS isn't letting Recall
   create or change its `Overwatch2Mac` folder, which is inside Application Support
@@ -112,7 +117,7 @@ app shows a reminder on its home screen while it's on; turn it off when you're d
   in Terminal, then choose Try Again.
 - **Battle.net can't connect on a work or school network.** Some of these
   networks set up their proxy automatically. Close Battle.net, turn on
-  Settings › Advanced › Detect network proxy automatically, then open
+  Settings › Advanced › Network proxy detection, then open
   Battle.net again from the app.
 - <a id="id-korean-accounts"></a>**Overwatch closes as it starts on a Korean account (linked to Nexon).**
   Close Battle.net, choose Korea in Settings › General › Battle.net region, then
@@ -142,7 +147,7 @@ it. See [Installation](INSTALLATION.md#updating).
 
 ## Uninstalling
 
-Choose Settings › Uninstall Recall…, or Uninstall Recall… in the Recall menu,
+Choose Uninstall Recall… at the end of Settings › General, or in the Recall menu,
 and confirm. Quit Overwatch first; the app closes Battle.net for you. It
 moves its own data folder, which holds the game and the Battle.net client it
 set up, to the Trash, then moves itself to the Trash and quits. Nothing is
@@ -166,11 +171,14 @@ where you choose. Before saving, it removes your Mac's user and computer names,
 people's names (such as in a device's name), Battle.net account numbers and
 sign-in codes, Windows user IDs, IPv6 addresses, hardware addresses, email
 addresses and BattleTags, and it never includes Overwatch's crash dumps. Logging
-(Settings › Advanced) is off unless you turn it on.
-To read your mouse directly, Recall uses macOS's Input Monitoring permission, which
-only you can allow, in System Settings. macOS describes it as receiving keystrokes
-because one permission covers both mice and keyboards; Recall opens only mice and
-reads only their movement and buttons, never your keyboard.
+(Settings › Advanced) is off unless you turn it on. Recall always keeps a short summary of
+each session on your Mac, such as its FPS and how it ended, and Save Logs includes it.
+To read your mouse and keyboard directly, Recall uses macOS's Input Monitoring permission,
+which only you can allow, in System Settings. macOS describes it as receiving keystrokes
+because one permission covers both. With it, Recall reads your mouse's movement and
+buttons and, so your keys reach Overwatch sooner, the keys you press while the game's
+window is in front. It passes them to the game and keeps no record of which keys you press.
+Overwatch's text to speech uses your Mac's own voices, on your Mac.
 Nothing is uploaded automatically, there is no project login, and the app does
 not inventory other apps. Battle.net and Apple handle their own sign-in and
 privacy.

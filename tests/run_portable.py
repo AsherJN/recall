@@ -16,7 +16,7 @@ PORTABLE_MODULES = (
     'test_summarize_frames', 'test_process_probe', 'test_summarize_display',
     'test_v1_finish', 'test_derive_runtime', 'test_pipeline_helper',
     'test_eager_initial_mode', 'test_hid_keys', 'test_keyboard_evidence', 'test_keyboard_session',
-    'test_fex_engine_inputs',
+    'test_fex_engine_inputs', 'test_speech_voices',
 )
 # These read the app's own files; each runs in a checkout that has it.
 APP_MODULES = ('test_localization', 'test_app_settings', 'test_app_engines', 'test_app_preferences')

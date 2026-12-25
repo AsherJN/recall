@@ -88,7 +88,7 @@ Windows 게임을 많이 한다면 CrossOver가 적합합니다. 오버워치를
 | macOS | macOS Tahoe 26.5 이상 |
 | 메모리 | 16GB 권장 |
 | 저장 공간 | Mac 또는 외장 SSD에 85~95GB의 여유 공간 |
-| 기타 | 무료 블리자드 계정(한국은 넥슨 연동 계정), 인터넷 연결, Rosetta(Recall이 설정 중에 확인합니다) |
+| 기타 | 무료 블리자드 계정(한국은 넥슨 연동 계정), 인터넷 연결. Rosetta는 필요 없습니다. |
 
 [설치 가이드](docs/INSTALLATION.md)(영어)에 외장 드라이브에 게임을 설치하는 방법 등 더 자세한 내용이 있습니다.
 
@@ -172,7 +172,7 @@ Josh
 <details>
 <summary><b>어떻게 제거하나요?</b></summary>
 
-설정 › Recall 제거를 선택하세요. Recall과 Recall이 관리하는 게임 설치가 휴지통으로 이동합니다. 계정에는 영향이 없습니다. 자세한 내용은 [제거하기](docs/SUPPORT.md#uninstalling)(영어)를 참고하세요. Homebrew로 Recall을 설치했다면 대신 `brew uninstall --zap --cask recall`을 실행하세요.
+설정 › 일반 맨 아래의 Recall 제거를 선택하세요. Recall과 Recall이 관리하는 게임 설치가 휴지통으로 이동합니다. 계정에는 영향이 없습니다. 자세한 내용은 [제거하기](docs/SUPPORT.md#uninstalling)(영어)를 참고하세요. Homebrew로 Recall을 설치했다면 대신 `brew uninstall --zap --cask recall`을 실행하세요.
 </details>
 
 ## 도움말 및 기여

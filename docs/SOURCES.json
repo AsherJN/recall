@@ -93,6 +93,14 @@
     {
      "patch": "patches/wine-xinput-hotplug-check.patch",
      "sha256": "939546994c058c04dda412a12f7c4e8e3be9f42e1c0ce270884418d770ef78d6"
+    },
+    {
+     "patch": "patches/wine-speech-status.patch",
+     "sha256": "b4cc8e0235b3ab0b5281839f6980d782c21d45860c309f78b8fbff095e472cc5"
+    },
+    {
+     "patch": "patches/wine-text-to-speech.patch",
+     "sha256": "31e32b40cb2adf1f96c832bff6ceda257fc886589f23992005cf430786073616"
     }
    ],
    "v1_patches_apply_after": "patches/wine-portable-directory-boolean.patch and Soju's ncrypt-persisted-keys.patch"
@@ -225,6 +233,14 @@
   {
    "path": "patches/wine-xinput-hotplug-check.patch",
    "sha256": "939546994c058c04dda412a12f7c4e8e3be9f42e1c0ce270884418d770ef78d6"
+  },
+  {
+   "path": "patches/wine-speech-status.patch",
+   "sha256": "b4cc8e0235b3ab0b5281839f6980d782c21d45860c309f78b8fbff095e472cc5"
+  },
+  {
+   "path": "patches/wine-text-to-speech.patch",
+   "sha256": "31e32b40cb2adf1f96c832bff6ceda257fc886589f23992005cf430786073616"
   }
  ],
  "fex_engine": {
@@ -234,6 +250,7 @@
   "patches": [
    "patches/wine12-mac-port.patch",
    "patches/wine12-recall.patch",
+   "patches/wine-text-to-speech.patch",
    "patches/fex-mac-port.patch",
    "patches/fex-recall.patch",
    "patches/fex-buffer-recheck.patch",

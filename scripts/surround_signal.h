@@ -1,7 +1,8 @@
 /* The headphone surround test, from SteamDriver by @Seglats (Recall PR #89): one short knock
  * (surround_preview.c, test_sound) repeated at different spots around the listener, in five
  * patterns with a short pause between them. Each hit is panned to its direction between the two
- * nearest 7.1 speakers with equal power, as a game's audio engine pans a sound. Plain C.
+ * nearest 7.1 speakers with equal power, as a game's audio engine pans a sound. In the test every hit
+ * is at a speaker itself, so the app's dot lands on that speaker's circle (Recall, REC-180). Plain C.
  *
  * 7.1 channel order (Windows, mask 0x63F): FL FR FC LFE BL BR SL SR. */
 #ifndef SURROUND_SIGNAL_H
@@ -25,6 +26,9 @@ static const struct { float az; int channel; } sig_ring[] = {
     {0, 2}, {30, 1}, {90, 7}, {150, 5}, {210, 4}, {270, 6}, {330, 0},
 };
 
+/* The speakers of sig_ring in order, any number of steps either way from the front. */
+static float sig_spot(int step) { return sig_ring[((step % 7) + 7) % 7].az; }
+
 struct sig_hit { double t; float az; int pass; };
 
 struct sig
@@ -47,16 +51,16 @@ static void sig_init(struct sig *s, const float *clip, unsigned long long clip_f
     int i, j;
     memset(s, 0, sizeof(*s));
     s->rate = rate; s->clip = clip; s->clip_frames = clip_frames;
-    for (i = 0; i < 16; i++, t += 0.40) sig_add(s, t, 22.5f * i, 0);            /* slow lap clockwise */
+    for (i = 0; i < 8; i++, t += 0.80) sig_add(s, t, sig_spot(i), 0);           /* slow lap clockwise, front to front */
     t += SIG_PAUSE;
-    for (i = 0; i < 24; i++, t += 0.20) sig_add(s, t, -30.0f * i, 1);           /* two fast laps counterclockwise */
+    for (i = 0; i < 15; i++, t += 0.32) sig_add(s, t, sig_spot(-i), 1);         /* two fast laps counterclockwise */
     t += SIG_PAUSE;
-    for (i = 0; i < 8; i++, t += 0.45)                                           /* jumps: 8 spots, 3 hits each */
-        for (j = 0; j < 3; j++, t += 0.25) sig_add(s, t, 45.0f * i, 2);
+    for (i = 0; i < 7; i++, t += 0.45)                                           /* jumps: 7 spots, 3 hits each */
+        for (j = 0; j < 3; j++, t += 0.25) sig_add(s, t, sig_spot(i), 2);
     t += SIG_PAUSE;
-    for (i = 0; i < 12; i++, t += 0.50) sig_add(s, t, i % 2 ? 180.0f : 0.0f, 3); /* front, back */
+    for (i = 0; i < 12; i++, t += 0.50) sig_add(s, t, sig_spot(i % 4 == 1 ? 3 : i % 4 == 3 ? 4 : 0), 3); /* front, back right, front, back left */
     t += SIG_PAUSE;
-    for (i = 0; i < 12; i++, t += 0.50) sig_add(s, t, i % 2 ? 270.0f : 90.0f, 4);/* right, left */
+    for (i = 0; i < 12; i++, t += 0.50) sig_add(s, t, sig_spot(i % 2 ? 5 : 2), 4); /* right, left */
     s->total = (unsigned long long)((t + 0.5) * rate);
 }
 

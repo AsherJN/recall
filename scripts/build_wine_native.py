@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the native Wine components that v1.0 changes in the Phase 2 runtime.
 
-  build_wine_native.py wineserver|ntdll|win32u|winemac|winebus|mmdevapi|winecoreaudio|...|media|xinput [--base]
+  build_wine_native.py wineserver|ntdll|win32u|winemac|winebus|mmdevapi|winecoreaudio|...|media|speech|xinput [--base]
 
 Developer tool only. Compiles a component from its experiment tree with the exact
 compiler and linker commands recorded in the Phase 2 Wine Makefile, applies the
@@ -166,6 +166,23 @@ Experiments (each tree is a git repository whose first commit is the unmodified 
               winemacmf is not in the Phase 2 Makefile: its commands are those of mfh264enc (PE)
               and winedmo and winemac.drv (Unix library), pointed at its sources. "media" builds
               all five files (mfreadwrite, mfh264enc, winemacmf, winemacmf-unix, wine-inf).
+  speech      runtime/source/wine-speech (the Phase 2 tree's dlls/msttsengine, dlls/sapi and
+              dlls/winmm; two patches, 2.0). Overwatch reads chat aloud through Windows' speech system, but Wine
+              has no voice, so its Voice menu offered only "Disabled" (#97, REC-178). msttsengine
+              now speaks with the Mac's own voices: its Unix library hands the text to
+              recall-speech, a program beside it, because macOS's speech code would otherwise run
+              on the game's main thread (scripts/speech_helper.py builds it). Recall registers
+              the voices (scripts/portable_speech.h). While more lines wait to be spoken the game
+              asks for the voice's status without a pause, which kept a processor busy; sapi now
+              lets such a program wait for its answer. Both engines take that patch
+              (wine-text-to-speech). wine-speech-status is what later Wine has and this one lacks:
+              the two sapi fixes Overwatch needs (Bohdan Tkachenko, Wine 11.10; the game gives a
+              voice up when SetPriority fails, and learns from GetStatus that a line has been
+              spoken), and winmm's fixed list of sound formats (Giovanni Mascellani, Wine 11.5): the first
+              line of a session waited 4 to 5 s while 20 formats were tried on every sound device.
+              In the experiment's history the tag "unmodified" is Wine as it was and "upstream" is
+              sapi with only Wine's own fixes. "speech" builds all five files (sapi, winmm,
+              msttsengine, msttsengine-unix, recall-speech).
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -178,6 +195,7 @@ import subprocess
 
 from build_mouselook_driver import (BASE, ENV, LDFLAGS, PHASE2, PRISTINE, ROOT, TREE, expand, links, recipe,
                                     rpaths, run, sha, unsigned_copy, variable, without_linkedit_vmsize)
+import speech_helper
 
 ARTIFACT = PHASE2 / 'artifacts/phase2-20260927.1'
 COMPONENTS = {
@@ -263,7 +281,31 @@ COMPONENTS.update({
                           patch_directories=XINPUT_DIRECTORIES)
     for module in XINPUT_MODULES for arch, suffix in (('x86_64', ''), ('i386', '-32'))})
 XINPUT_COMPONENTS = [module + suffix for module in XINPUT_MODULES for suffix in ('', '-32')]
-GROUPS = {'media': MEDIA_COMPONENTS, 'xinput': XINPUT_COMPONENTS}
+# Text to speech: 64-bit only, as Overwatch is. Later Wine's own fixes are one patch (this engine only), Recall's
+# changes the other (both engines). sapi has some of each: patch_parts names what a patch holds, by directory and
+# the tags its changes lie between in the experiment's history (the last None: up to the tree as it is).
+SPEECH_SOURCE = ROOT / 'runtime/source/wine-speech'
+SPEECH = dict(pristine=BASE, source=SPEECH_SOURCE, patch=ROOT / 'patches/wine-text-to-speech.patch',
+              patch_directories=['dlls/msttsengine', 'dlls/sapi'],
+              patch_parts=[('dlls/msttsengine', 'unmodified', None), ('dlls/sapi', 'upstream', None)])
+SPEECH_UPSTREAM = dict(patch=ROOT / 'patches/wine-speech-status.patch', patch_directories=['dlls/sapi', 'dlls/winmm'],
+                       patch_parts=[('dlls/sapi', 'unmodified', 'upstream'), ('dlls/winmm', 'unmodified', None)])
+COMPONENTS.update({
+    'winmm': dict({**SPEECH, **SPEECH_UPSTREAM}, rule='dlls/winmm/x86_64-windows/winmm.dll', directory='dlls/winmm',
+                  archived='lib/wine/x86_64-windows/winmm.dll', pe=True),
+    'sapi': dict(SPEECH, rule='dlls/sapi/x86_64-windows/sapi.dll', directory='dlls/sapi',
+                 archived='lib/wine/x86_64-windows/sapi.dll', pe=True),
+    'msttsengine': dict(SPEECH, rule='dlls/msttsengine/x86_64-windows/msttsengine.dll', directory='dlls/msttsengine',
+                        archived='lib/wine/x86_64-windows/msttsengine.dll', pe=True),
+    # New files, as winemacmf's Unix library is.
+    'msttsengine-unix': dict(SPEECH, synthesized='unix', name='msttsengine.so', directory='dlls/msttsengine',
+                             archived=None, rpaths=['@loader_path', '@loader_path/../..'],
+                             unix_sources=['unixlib.c'], frameworks=[]),
+    'recall-speech': dict(SPEECH, synthesized='helper', name=speech_helper.NAME, directory='dlls/msttsengine',
+                          archived=None, rpaths=[]),
+})
+SPEECH_COMPONENTS = ['winmm', 'sapi', 'msttsengine', 'msttsengine-unix', 'recall-speech']
+GROUPS = {'media': MEDIA_COMPONENTS, 'speech': SPEECH_COMPONENTS, 'xinput': XINPUT_COMPONENTS}
 WINEMACMF_PE_SOURCES = ['aac_encoder', 'h264_encoder', 'main', 'mpeg4_sink']
 WINEMACMF_UNIX_SOURCES = ['unixlib.c', 'mp4_writer.c', 'macmf_cocoa.m']
 WINEMACMF_FRAMEWORKS = ['AudioToolbox', 'CoreMedia', 'CoreVideo', 'VideoToolbox', 'Foundation',
@@ -412,6 +454,8 @@ def synthesize(component, source, out):
 
     kind = component['synthesized']
     raw = out / (component['name'] + '.raw')
+    if kind == 'helper':
+        return speech_helper.build(source, raw, ENV['MACOSX_DEPLOYMENT_TARGET'], prefix_map.strip(), ENV)
     if kind == 'inf':
         command = expand_braces(recipe(makefile, 'loader/wine.inf'), makefile)
         command = command.replace(str(BASE / 'loader/wine.inf.in'), str(source / 'loader/wine.inf.in'))
@@ -443,7 +487,7 @@ def synthesize(component, source, out):
         return raw
 
     objects = []
-    for file in WINEMACMF_UNIX_SOURCES:
+    for file in component.get('unix_sources', WINEMACMF_UNIX_SOURCES):
         name, suffix = file.rsplit('.', 1)
         template, sample = ('dlls/winemac.drv', 'cocoa_app') if suffix == 'm' else ('dlls/winedmo', 'unixlib')
         target = objdir / (name + '.o')
@@ -456,12 +500,12 @@ def synthesize(component, source, out):
         shell(command + prefix_map, file)
         objects.append(str(target))
     link = expand(recipe(makefile, 'dlls/winedmo/winedmo.so'), raw, makefile)
-    link = link.replace('@rpath/winedmo.so', '@rpath/winemacmf.so')
+    link = link.replace('@rpath/winedmo.so', '@rpath/' + component['name'])
     link = re.sub(r'dlls/winedmo/\w+\.o(?: dlls/winedmo/\w+\.o)*', ' '.join(objects), link, count=1)
     if 'dlls/winedmo/' in link:
-        raise RuntimeError('winedmo objects remain in the winemacmf link: ' + link)
-    link += ''.join(' -framework ' + name for name in WINEMACMF_FRAMEWORKS)
-    shell(link, 'winemacmf.so')
+        raise RuntimeError(f"winedmo objects remain in {component['name']}'s link: " + link)
+    link += ''.join(' -framework ' + name for name in component.get('frameworks', WINEMACMF_FRAMEWORKS))
+    shell(link, component['name'])
     return raw
 
 
@@ -503,11 +547,15 @@ def package(component, raw, final):
 
 def write_patch(component):
     source = component['source']
-    first = subprocess.check_output(['git', '-C', str(source), 'rev-list', '--max-parents=0', 'HEAD'], text=True).strip()
-    diff = subprocess.run(['git', '-C', str(source), 'diff', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', first,
-                           '--', *component.get('patch_directories', [component['directory']])],
-                          capture_output=True, text=True, check=True).stdout
-    component['patch'].write_text(diff)
+    def diff(directories, *between):
+        return subprocess.run(['git', '-C', str(source), 'diff', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', *between,
+                               '--', *directories], capture_output=True, text=True, check=True).stdout
+    if 'patch_parts' in component:
+        text = ''.join(diff([directory], *filter(None, between)) for directory, *between in component['patch_parts'])
+    else:
+        first = subprocess.check_output(['git', '-C', str(source), 'rev-list', '--max-parents=0', 'HEAD'], text=True).strip()
+        text = diff(component.get('patch_directories', [component['directory']]), first)
+    component['patch'].write_text(text)
 
 
 def main():
@@ -516,8 +564,8 @@ def main():
     parser.add_argument('--base', action='store_true', help='Reproduce the shipped file from unmodified sources')
     args = parser.parse_args()
     if args.component in GROUPS:
-        if args.base and args.component == 'media':
-            parser.error('media has no --base: winemacmf is new')
+        if args.base and args.component in ('media', 'speech'):
+            parser.error(args.component + ' has no --base: some of its files are new')
         for name in GROUPS[args.component]:
             build_one(parser, name, args.base)
         return

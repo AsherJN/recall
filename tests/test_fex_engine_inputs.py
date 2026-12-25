@@ -70,6 +70,23 @@ class FexEngineInputs(unittest.TestCase):
             self.assertLess((ROOT / 'patches' / name).stat().st_size, 2 << 20, name)
 
 
+class CopiedWorkspace(unittest.TestCase):
+    """A copy of a workspace brings build folders that name the first one (absolute paths in Wine's Makefile,
+    CMake's cache and Ninja's file). One of them built the other workspace's renderer into an engine."""
+
+    def test_a_build_folder_of_another_workspace_is_made_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first, copy = Path(folder) / 'runtime/fex-engine', Path(folder) / 'runtime/worktrees/branch/runtime/fex-engine'
+            build = build_fex_engine.Build.__new__(build_fex_engine.Build)
+            for named, kept in ((copy, True), (first, False)):
+                made = copy / 'dxmt/build'
+                made.mkdir(parents=True, exist_ok=True)
+                (made / 'build.ninja').write_text(f'build d3d11.o: cc {named}/dxmt/dxmt-source/src/d3d11/d3d11.cpp\n')
+                build.drop_copied(made, 'build.ninja', copy / 'dxmt/dxmt-source')
+                self.assertEqual(made.exists(), kept, named)
+            build.drop_copied(copy / 'dxmt/build', 'build.ninja', copy / 'dxmt/dxmt-source')  # none yet: nothing to do
+
+
 class Patching(unittest.TestCase):
     """An unpacked archive inside a repository's folder: git skips every file of a patch there and
     reports success, which once built a Wine without any of its patches."""

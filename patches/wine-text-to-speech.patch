@@ -1,0 +1,1470 @@
+diff --git a/dlls/msttsengine/Makefile.in b/dlls/msttsengine/Makefile.in
+index 9a1fc96..b6c9b9d 100644
+--- a/dlls/msttsengine/Makefile.in
++++ b/dlls/msttsengine/Makefile.in
+@@ -1,7 +1,9 @@
+ MODULE      = msttsengine.dll
++UNIXLIB     = msttsengine.so
+ IMPORTS     = ole32
+ 
+ SOURCES = \
+ 	main.c \
+ 	tts.c \
+-	ttseng_classes.idl
++	ttseng_classes.idl \
++	unixlib.c
+diff --git a/dlls/msttsengine/main.c b/dlls/msttsengine/main.c
+index bb8ddae..1d15cf1 100644
+--- a/dlls/msttsengine/main.c
++++ b/dlls/msttsengine/main.c
+@@ -23,22 +23,29 @@
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "winternl.h"
+ #include "initguid.h"
+ #include "objbase.h"
+ #include "sapiddk.h"
+ 
+ #include "wine/debug.h"
++#include "wine/unixlib.h"
+ 
+ #include "ttseng_classes.h"
+ #include "ttseng_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(msttsengine);
+ 
++DEFINE_GUID(SPDFID_WaveFormatEx, 0xc31adbae, 0x527f, 0x4ff5, 0xa2, 0x30, 0xf6, 0x2b, 0xb6, 0x1f, 0xf7, 0x0c);
++
+ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
+ {
+     if (reason == DLL_PROCESS_ATTACH)
+     {
+         DisableThreadLibraryCalls(instance);
++        /* Without its Unix library the engine has no voices, and says so when it is given one. */
++        if (__wine_init_unix_call())
++            WARN("no Unix library.\n");
+     }
+     return TRUE;
+ }
+diff --git a/dlls/msttsengine/recall_speech.m b/dlls/msttsengine/recall_speech.m
+new file mode 100644
+index 0000000..a0c11ee
+--- /dev/null
++++ b/dlls/msttsengine/recall_speech.m
+@@ -0,0 +1,584 @@
++/* recall-speech: the Mac's voices for Windows programs.
++ *
++ * Copyright 2026 The Recall project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A Mac program of its own, not part of Wine's build (the engine's build scripts compile it):
++ *
++ *   recall-speech --voices <language>...   the voices to offer a player who uses these languages, the
++ *                                          first one being theirs, as JSON; Recall registers them
++ *   recall-speech --speak                  speaks what msttsengine.so sends over standard input
++ *                                          (speech_protocol.h), into memory: it plays nothing
++ *
++ * It uses the voices macOS has, on this Mac, and sends nothing anywhere. */
++
++#import <AVFAudio/AVFAudio.h>
++#include <libproc.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <sys/resource.h>
++#include <unistd.h>
++
++#include "speech_protocol.h"
++
++/* ---- Which voices ---------------------------------------------------------------------------- */
++
++/* What the choice below needs to know of a voice, so the tests can hand it other Macs' voices. */
++static NSDictionary *describe( AVSpeechSynthesisVoice *voice )
++{
++    AVSpeechSynthesisVoiceTraits traits = voice.voiceTraits;
++
++    return @{ @"id": voice.identifier, @"name": voice.name, @"language": voice.language,
++              @"quality": @(voice.quality), @"gender": @(voice.gender),
++              @"novelty": @((traits & AVSpeechSynthesisVoiceTraitIsNoveltyVoice) != 0),
++              @"personal": @((traits & AVSpeechSynthesisVoiceTraitIsPersonalVoice) != 0) };
++}
++
++static NSArray<NSDictionary *> *installed_voices( void )
++{
++    NSMutableArray *voices = [NSMutableArray array];
++
++#ifdef SPEECH_TEST_VOICES
++    /* The tests' own list of voices (tests/test_speech_voices.py). */
++    const char *path = getenv( "RECALL_SPEECH_TEST_VOICES" );
++    if (path) return [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:@(path)] options:0 error:nil];
++#endif
++    for (AVSpeechSynthesisVoice *voice in [AVSpeechSynthesisVoice speechVoices]) [voices addObject:describe( voice )];
++    return voices;
++}
++
++static BOOL is_eloquence( NSDictionary *voice ) { return [voice[@"id"] hasPrefix:@"com.apple.eloquence."]; }
++/* macOS's oldest voices, from before 2000: Fred, Kathy and most of the joke voices. */
++static BOOL is_classic( NSDictionary *voice ) { return [voice[@"id"] hasPrefix:@"com.apple.speech.synthesis.voice."]; }
++static BOOL is_natural( NSDictionary *voice )
++{
++    return !is_eloquence( voice ) && !is_classic( voice ) && ![voice[@"novelty"] boolValue] && ![voice[@"personal"] boolValue];
++}
++/* A voice every Mac has: the small version macOS comes with. Better versions, and more people, are downloads
++ * (System Settings > Accessibility > Read & Speak > System voice > Manage Voices). */
++static BOOL comes_with_macos( NSDictionary *voice )
++{
++    return [voice[@"id"] hasPrefix:@"com.apple.voice.compact."] || [voice[@"id"] hasPrefix:@"com.apple.voice.super-compact."];
++}
++/* "Ava (Premium)" and "Ava (Enhanced)" are one person. */
++static NSString *person( NSDictionary *voice )
++{
++    NSString *name = voice[@"name"];
++    NSRange bracket = [name rangeOfString:@" (" options:NSBackwardsSearch];
++    return bracket.location == NSNotFound ? name : [name substringToIndex:bracket.location];
++}
++static NSString *primary( NSString *language ) { return [language componentsSeparatedByString:@"-"][0]; }
++/* Windows' number for a language, by which its programs look for a voice; macOS has none for two of its own. */
++static NSString *windows_language( NSString *language )
++{
++    uint32_t number = [language isEqual:@"yue-HK"] ? 0xc04 : [language isEqual:@"ar-001"] ? 0x401 :
++        [NSLocale windowsLocaleCodeFromLocaleIdentifier:[language stringByReplacingOccurrencesOfString:@"-" withString:@"_"]];
++    return [NSString stringWithFormat:@"%x", number ?: 0x409];
++}
++
++/* The language of the Mac's voices closest to a language setting: "zh-Hant-HK", "en-DE", "es-419", "pt". */
++static NSString *voice_language( NSString *setting, NSSet *spoken )
++{
++    static NSDictionary *usual;
++    NSDictionary *parts = [NSLocale componentsFromLocaleIdentifier:setting];
++    NSString *language = parts[NSLocaleLanguageCode] ?: primary( setting ), *region = parts[NSLocaleCountryCode], *exact;
++
++    if (!usual) usual = @{ @"en": @"en-US", @"es": @"es-MX", @"pt": @"pt-BR", @"fr": @"fr-FR", @"nl": @"nl-NL", @"zh": @"zh-CN", @"no": @"nb-NO",
++                           @"ar": @"ar-001", @"iw": @"he-IL", @"in": @"id-ID" };
++    if ([language isEqual:@"zh"])
++        return [parts[NSLocaleScriptCode] isEqual:@"Hant"] || [@[@"TW", @"HK", @"MO"] containsObject:region ?: @""] ? @"zh-TW" : @"zh-CN";
++    if ([language isEqual:@"es"] && (!region || [region isEqual:@"ES"])) return @"es-ES";
++    exact = region ? [NSString stringWithFormat:@"%@-%@", language, region] : nil;
++    if (exact && [spoken containsObject:exact]) return exact;
++    if (usual[language] && [spoken containsObject:usual[language]]) return usual[language];
++    for (NSString *other in [spoken.allObjects sortedArrayUsingSelector:@selector(compare:)])
++        if ([primary( other ) isEqual:language]) return other;
++    return nil;
++}
++
++/* Overwatch lists every voice it finds, starts with the first one, and seems to keep a player's choice by its
++ * place in the list. So: the player's own language first, only a few voices, and always in the same order. A
++ * better version of a voice takes the place of the one it improves, and other downloaded voices go last. */
++static NSArray<NSDictionary *> *offered_voices( NSArray<NSDictionary *> *installed, NSArray<NSString *> *settings )
++{
++    NSMutableDictionary<NSString *, NSDictionary *> *best = [NSMutableDictionary dictionary];
++    NSMutableSet *spoken = [NSMutableSet set], *standard = [NSMutableSet set], *used = [NSMutableSet set];
++    NSMutableArray *languages = [NSMutableArray array], *offer = [NSMutableArray array];
++    NSString *(^key)(NSString *, NSString *) = ^(NSString *name, NSString *language) { return [NSString stringWithFormat:@"%@ %@", language, name]; };
++    NSArray *order = @[[NSSortDescriptor sortDescriptorWithKey:@"person" ascending:YES], [NSSortDescriptor sortDescriptorWithKey:@"language" ascending:YES]];
++    NSString *own;
++    NSLocale *words;
++
++    for (NSDictionary *voice in installed)
++    {
++        NSString *k = key( person( voice ), voice[@"language"] );
++        if ([voice[@"personal"] boolValue]) continue;
++        [spoken addObject:voice[@"language"]];
++        if (comes_with_macos( voice )) [standard addObject:k];
++        if (!best[k] || [voice[@"quality"] integerValue] > [best[k][@"quality"] integerValue]) best[k] = voice;
++    }
++    for (NSString *setting in [settings arrayByAddingObject:@"en-US"])
++    {
++        NSString *language = voice_language( setting, spoken );
++        /* Hong Kong and Macau: Mandarin in Traditional Chinese, and Cantonese. */
++        BOOL cantonese = [language isEqual:@"zh-TW"] && ([setting hasSuffix:@"-HK"] || [setting hasSuffix:@"-MO"]);
++        for (NSString *each in cantonese ? @[language, @"yue-HK"] : language ? @[language] : @[])
++        {
++            BOOL known = ![spoken containsObject:each];
++            for (NSString *other in languages) known |= [primary( other ) isEqual:primary( each )];
++            if (!known) [languages addObject:each];
++        }
++    }
++    if (!languages.count) return @[];
++    own = languages[0];
++    words = [NSLocale localeWithLocaleIdentifier:settings.count ? settings[0] : own];
++
++    /* The words after a name, in the player's language: nothing for their own language, the country for one
++     * they share with it ("Daniel (United Kingdom)"), the language for any other ("Samantha (English)"). */
++    void (^add)(NSString *) = ^(NSString *k)
++    {
++        NSDictionary *voice = best[k];
++        NSString *language = voice[@"language"], *note = nil, *name;
++        NSDictionary *parts = [NSLocale componentsFromLocaleIdentifier:language];
++        if (!voice || [used containsObject:k]) return;
++        [used addObject:k];
++        if (![primary( language ) isEqual:primary( own )]) note = [words localizedStringForLanguageCode:primary( language )];
++        else if (![language isEqual:own] && is_natural( voice )) note = [words localizedStringForCountryCode:parts[NSLocaleCountryCode] ?: @""];
++        name = [standard containsObject:k] || !is_natural( voice ) ? person( voice ) : voice[@"name"];
++        [offer addObject:@{ @"id": voice[@"id"], @"language": language,
++                            @"name": note.length ? [NSString stringWithFormat:@"%@ (%@)", name, note] : name,
++                            @"lcid": windows_language( language ),
++                            @"gender": [voice[@"gender"] integerValue] == AVSpeechSynthesisVoiceGenderMale ? @"Male" :
++                                       [voice[@"gender"] integerValue] == AVSpeechSynthesisVoiceGenderFemale ? @"Female" : @"" }];
++    };
++    NSArray<NSString *> *(^natural)(BOOL (^)(NSString *, NSDictionary *)) = ^(BOOL (^wanted)(NSString *, NSDictionary *))
++    {
++        NSMutableArray *found = [NSMutableArray array];
++        [best enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSDictionary *voice, BOOL *stop)
++        {
++            if (is_natural( voice ) && wanted( k, voice ))
++                [found addObject:@{ @"key": k, @"person": person( voice ), @"language": voice[@"language"] }];
++        }];
++        return (NSArray<NSString *> *)[[found sortedArrayUsingDescriptors:order] valueForKey:@"key"];
++    };
++
++    /* The player's language: the voice macOS comes with, then the ones from other countries. */
++    for (NSString *k in natural( ^(NSString *k, NSDictionary *voice) { return (BOOL)([standard containsObject:k] && [voice[@"language"] isEqual:own]); } )) add( k );
++    for (NSString *k in natural( ^(NSString *k, NSDictionary *voice) { return (BOOL)([standard containsObject:k] && [primary( voice[@"language"] ) isEqual:primary( own )]); } )) add( k );
++    /* Eloquence, the voices many screen reader users prefer: plain, but clear at any speed. */
++    for (NSString *name in @[@"Reed", @"Jacques", @"Shelley"]) add( key( name, own ) );
++    /* One voice for each other language the player uses, and English. */
++    for (NSString *language in languages)
++        if (![language isEqual:own])
++        {
++            NSArray *found = natural( ^(NSString *k, NSDictionary *voice) { return (BOOL)([standard containsObject:k] && [voice[@"language"] isEqual:language]); } );
++            if (found.count) add( found[0] );
++        }
++    /* For fun. */
++    for (NSString *name in @[@"Bad News", @"Bubbles", @"Whisper", @"Zarvox"]) add( key( name, @"en-US" ) );
++    /* The player's own downloads. */
++    for (NSString *k in natural( ^(NSString *k, NSDictionary *voice)
++        {
++            BOOL wanted = NO;
++            for (NSString *language in languages) wanted |= [primary( language ) isEqual:primary( voice[@"language"] )];
++            return (BOOL)(wanted && ![standard containsObject:k]);
++        } )) add( k );
++    return offer;
++}
++
++/* ---- Speaking -------------------------------------------------------------------------------- */
++
++/* AVSpeechUtterance's rate for a speed, where 1 is the voice's own. Measured on macOS 26 with one sentence a
++ * voice (Samantha, Daniel, Yuna; Reed; Fred, Bubbles): the three families follow different curves. */
++struct point { float speed, rate; };
++static const struct point natural_curve[] = {{0.50, 0}, {0.59, 0.1}, {0.72, 0.2}, {0.77, 0.3}, {0.91, 0.4}, {1, 0.5}, {1.08, 0.52}, {1.29, 0.55},
++    {1.59, 0.6}, {1.82, 0.65}, {2.10, 0.7}, {2.79, 0.8}, {3.51, 0.9}, {4.03, 1}};
++static const struct point eloquence_curve[] = {{0.37, 0}, {0.45, 0.1}, {0.55, 0.2}, {0.67, 0.3}, {0.82, 0.4}, {0.89, 0.45}, {1, 0.5}, {1.09, 0.52},
++    {1.27, 0.55}, {1.61, 0.6}, {2.04, 0.65}, {2.61, 0.7}, {4.31, 0.8}, {6.96, 0.9}, {11.33, 1}};
++static const struct point classic_curve[] = {{0.41, 0}, {0.53, 0.1}, {0.64, 0.2}, {0.75, 0.3}, {0.84, 0.4}, {0.89, 0.45}, {1, 0.5}, {1.08, 0.52},
++    {1.30, 0.55}, {1.66, 0.6}, {1.99, 0.65}, {2.34, 0.7}, {2.97, 0.8}, {3.62, 0.9}, {4.14, 1}};
++
++static float rate_for( NSString *identifier, float speed )
++{
++    const struct point *curve = natural_curve;
++    size_t count = sizeof(natural_curve) / sizeof(*natural_curve), i;
++
++    if (is_eloquence( @{ @"id": identifier } )) { curve = eloquence_curve; count = sizeof(eloquence_curve) / sizeof(*eloquence_curve); }
++    else if (is_classic( @{ @"id": identifier } )) { curve = classic_curve; count = sizeof(classic_curve) / sizeof(*classic_curve); }
++    if (!(speed > curve[0].speed)) return curve[0].rate;
++    for (i = 1; i < count; i++)
++        if (speed <= curve[i].speed)
++            return curve[i - 1].rate + (curve[i].rate - curve[i - 1].rate) * (speed - curve[i - 1].speed) / (curve[i].speed - curve[i - 1].speed);
++    return 1;
++}
++
++static BOOL transfer( ssize_t (*call)( int, void *, size_t ), void *data, size_t size )
++{
++    char *pos = data;
++    ssize_t ret;
++
++    while (size)
++    {
++        if ((ret = call( 0, pos, size )) > 0)
++        {
++            pos += ret;
++            size -= ret;
++        }
++        else if (!ret || errno != EINTR) return NO;
++    }
++    return YES;
++}
++static ssize_t put( int fd, void *data, size_t size ) { return write( fd, data, size ); }
++static BOOL receive( void *data, size_t size ) { return transfer( read, data, size ); }
++/* A game that has gone takes the other end of the socket with it. */
++static void answer( const void *data, size_t size )
++{
++    if (!transfer( put, (void *)data, size )) exit( 0 );
++}
++static void answer_size( int32_t size ) { answer( &size, sizeof(size) ); }
++
++/* The older voices are quieter than the natural ones (by 4 dB for Eloquence and 7 for the classic ones, over
++ * three lines of chat), and a game's volume slider ends at 100. This brings them close; no peak reaches the limit. */
++static float gain_for( NSString *identifier )
++{
++    return is_eloquence( @{ @"id": identifier } ) ? 1.4f : is_classic( @{ @"id": identifier } ) ? 1.8f : 1.0f;
++}
++
++/* ---- Out of the game's way ------------------------------------------------------------------- */
++
++/* macOS makes the sound in processes of its own, one for each family of voices, which it starts for this
++ * program (MauiAUSP for the natural voices, KonaSynthesizer for Eloquence, MacinTalkAUSP for the classic ones).
++ * They compute a line in one go, on several cores and at a priority above any game's: on an M1 Pro each line of
++ * chat held up a busy thread of the game for up to 20 ms, which is a dropped frame or two. In the background they
++ * keep to the efficiency cores: a line still sounds within 0.05 s (the first one after a second or so instead of
++ * 0.5, as its voice loads), and nothing is held up any more. */
++static pid_t makers[8];
++static int maker_count;
++
++/* How often each process was looked at, by its number; done with after 255 looks. Every one that was here before
++ * this program made its synthesizer belongs to someone else. */
++static uint8_t looks[1 << 17];
++#define DONE_WITH  255
++
++/* Whether PID is one of macOS's speech processes. */
++static BOOL makes_sound( pid_t pid )
++{
++    char path[PROC_PIDPATHINFO_MAXSIZE];
++    const char *name;
++    size_t length;
++
++    if (proc_pidpath( pid, path, sizeof(path) ) <= 0) return NO;
++    if (strncmp( path, "/System/", 8 ) || !strstr( path, ".appex/Contents/MacOS/" )) return NO;
++    name = strrchr( path, '/' ) + 1;
++    length = strlen( name );
++    return (length > 4 && !strcmp( name + length - 4, "AUSP" )) || (length > 11 && !strcmp( name + length - 11, "Synthesizer" ));
++}
++
++/* Whether macOS started PID for this program and not for another one that speaks (Discord, VoiceOver): it then joins
++ * this program's coalition, macOS's word for the processes that belong to one app. The number that asks for it and
++ * what comes back are from XNU's bsd/sys/proc_info.h; the SDK leaves them out. Without an answer PID counts as ours. */
++static BOOL is_ours( pid_t pid )
++{
++    enum { PIDCOALITIONINFO = 20, MEMORY = 1 };  /* a maker shares the coalition for memory; it has its own for resources, ids[0] */
++    struct { uint64_t ids[2], reserved[3]; } ours, theirs;
++
++    return proc_pidinfo( getpid(), PIDCOALITIONINFO, 0, &ours, sizeof(ours) ) != sizeof(ours) ||
++           proc_pidinfo( pid, PIDCOALITIONINFO, 0, &theirs, sizeof(theirs) ) != sizeof(theirs) ||
++           ours.ids[MEMORY] == theirs.ids[MEMORY];
++}
++
++/* Before each line: macOS gives the number of a process that has ended to another one some day. */
++static void forget_ended_makers( void )
++{
++    int i;
++
++    for (i = maker_count; i-- > 0;)
++        if (!makes_sound( makers[i] ))
++        {
++            looks[makers[i]] = 0;
++            makers[i] = makers[--maker_count];
++        }
++}
++
++/* Finds the makers macOS has started since the last look. As it begins, a process goes by the name of what launches
++ * it (launchd, then xpcproxy) for some milliseconds, so a new one is looked at again and again. */
++static void find_makers( BOOL first_look )
++{
++    static pid_t all[8192];
++    int count = proc_listallpids( all, sizeof(all) ), i;
++
++    for (i = 0; i < count; i++)
++    {
++        if (all[i] <= 0 || all[i] >= (int)sizeof(looks) || looks[all[i]] == DONE_WITH) continue;
++        if (!first_look && !makes_sound( all[i] ))
++        {
++            looks[all[i]]++;
++            continue;
++        }
++        looks[all[i]] = DONE_WITH;
++        if (first_look || !is_ours( all[i] )) continue;
++        if (maker_count == sizeof(makers) / sizeof(*makers)) maker_count = 0;
++        makers[maker_count++] = all[i];
++    }
++}
++
++/* Keeps the makers in the background, or out of it. macOS also sets the priority of a process it has just started,
++ * and doesn't tell what another process's is, so this is simply asked again and again while a line is made. */
++static void hold_back( BOOL back )
++{
++    int i;
++    for (i = 0; i < maker_count; i++) setpriority( PRIO_DARWIN_PROCESS, makers[i], back ? PRIO_DARWIN_BG : 0 );
++}
++
++/* Everything below runs on the main thread, where AVSpeechSynthesizer delivers its sound. */
++static AVSpeechSynthesizer *synthesizer;
++static _Atomic double last_progress;
++/* Of the line being spoken: when its first sound went out, and how much has been made, in seconds. */
++static _Atomic double first_sound, sound_made;
++
++/* The game starts to play with the first piece it gets, so that one waits until there is enough to go on from.
++ * The pieces after it hold a little each: every one wakes a thread of the game. */
++#define FIRST_PIECE  0.3
++#define NEXT_PIECES  0.05
++static NSMutableData *pending;
++static double line_rate;
++
++static void send_pending( void )
++{
++    const char *pos = pending.bytes;
++    size_t left = pending.length, size;
++
++    if (left && !atomic_load( &first_sound )) atomic_store( &first_sound, CFAbsoluteTimeGetCurrent() );
++    while (left)
++    {
++        size = MIN( left, SPEECH_MAX_PIECE );
++        answer_size( (int32_t)size );
++        answer( pos, size );
++        pos += size;
++        left -= size;
++    }
++    pending.length = 0;
++}
++
++/* Tells when a text has been spoken. The sound itself ends with an empty buffer, but a text with nothing to say
++ * (spaces, a line break) has no sound at all. */
++@interface SpeechEnd : NSObject <AVSpeechSynthesizerDelegate>
++@property (copy) void (^ended)(void);
++@end
++@implementation SpeechEnd
++- (void)speechSynthesizer:(AVSpeechSynthesizer *)sender didFinishSpeechUtterance:(AVSpeechUtterance *)utterance { if (self.ended) self.ended(); }
++- (void)speechSynthesizer:(AVSpeechSynthesizer *)sender didCancelSpeechUtterance:(AVSpeechUtterance *)utterance { if (self.ended) self.ended(); }
++@end
++
++static void send_samples( const AVAudioPCMBuffer *buffer, float gain )
++{
++    int16_t *samples = buffer.int16ChannelData[0];
++    size_t count = buffer.frameLength, i;
++
++    if (gain != 1.0f)
++        for (i = 0; i < count; i++) samples[i] = (int16_t)lrintf( MAX( -32768.0f, MIN( 32767.0f, samples[i] * gain ) ) );
++    [pending appendBytes:samples length:count * sizeof(*samples)];
++    atomic_store( &sound_made, atomic_load( &sound_made ) + count / line_rate );
++    if (pending.length / sizeof(*samples) >= (atomic_load( &first_sound ) ? NEXT_PIECES : FIRST_PIECE) * line_rate) send_pending();
++}
++
++/* Converts a voice's sound (floating point, 22,050 Hz for most, 16,000 for Eloquence) to the format asked for;
++ * INPUT is nil at the end, for what the change of rate still holds back. */
++static void convert( AVAudioConverter *converter, AVAudioPCMBuffer *input, float gain )
++{
++    double ratio = converter.outputFormat.sampleRate / converter.inputFormat.sampleRate;
++    AVAudioFrameCount room = (AVAudioFrameCount)ceil( (input ? input.frameLength : 4096) * ratio ) + 64;
++    __block BOOL given = NO;
++
++    for (;;)
++    {
++        AVAudioPCMBuffer *output = [[AVAudioPCMBuffer alloc] initWithPCMFormat:converter.outputFormat frameCapacity:room];
++        AVAudioConverterOutputStatus status = [converter convertToBuffer:output error:nil
++            withInputFromBlock:^AVAudioBuffer *( AVAudioPacketCount wanted, AVAudioConverterInputStatus *state )
++            {
++                if (given || !input) { *state = input ? AVAudioConverterInputStatus_NoDataNow : AVAudioConverterInputStatus_EndOfStream; return nil; }
++                given = YES;
++                *state = AVAudioConverterInputStatus_HaveData;
++                return input;
++            }];
++        send_samples( output, gain );
++        if (status != AVAudioConverterOutputStatus_HaveData || !output.frameLength) break;
++    }
++}
++
++static void speak( NSString *text, NSString *identifier, NSString *language, struct speech_request request, void (^done)(void) )
++{
++    static NSMutableDictionary<NSString *, AVSpeechSynthesisVoice *> *voices;
++    static SpeechEnd *end;
++    AVAudioFormat *format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16 sampleRate:request.sample_rate channels:1 interleaved:YES];
++    AVSpeechSynthesisVoice *voice;
++    AVSpeechUtterance *utterance;
++    __block AVAudioConverter *converter;
++    float gain;
++
++    if (!synthesizer)
++    {
++        voices = [NSMutableDictionary dictionary];
++        end = [SpeechEnd new];
++        pending = [NSMutableData data];
++        synthesizer = [AVSpeechSynthesizer new];
++        synthesizer.delegate = end;
++    }
++    if (!(voice = voices[identifier]))
++    {
++        /* A voice removed from the Mac since Recall registered it: the Mac's own for that language. */
++        voice = [AVSpeechSynthesisVoice voiceWithIdentifier:identifier] ?: [AVSpeechSynthesisVoice voiceWithLanguage:language];
++        if (voice) voices[identifier] = voice;
++    }
++    if (!voice || !format)
++    {
++        answer_size( SPEECH_FAILED );
++        done();
++        return;
++    }
++    line_rate = request.sample_rate;
++    pending.length = 0;
++    utterance = [AVSpeechUtterance speechUtteranceWithString:text];
++    utterance.voice = voice;
++    utterance.rate = rate_for( voice.identifier, request.speed );
++    utterance.pitchMultiplier = request.pitch;
++    gain = gain_for( voice.identifier );
++    end.ended = ^{
++        end.ended = nil;
++        if (converter) convert( converter, nil, gain );
++        send_pending();
++        answer_size( SPEECH_DONE );
++        done();
++    };
++    [synthesizer writeUtterance:utterance toBufferCallback:^(AVAudioBuffer *buffer)
++    {
++        AVAudioPCMBuffer *sound = (AVAudioPCMBuffer *)buffer;
++
++        atomic_store( &last_progress, CFAbsoluteTimeGetCurrent() );
++        if (![sound isKindOfClass:[AVAudioPCMBuffer class]] || !sound.frameLength) return;
++        if (!converter)
++        {
++            converter = [[AVAudioConverter alloc] initFromFormat:sound.format toFormat:format];
++            converter.primeMethod = AVAudioConverterPrimeMethod_None;
++        }
++        convert( converter, sound, gain );
++    }];
++}
++
++/* When the efficiency cores are full as well, the background gets next to nothing. A line is late when no sound has
++ * gone out after this many seconds, or when it is about to run out. Its makers then get macOS's own priority back until
++ * that is made up for: a hitch in the game, but the line is heard. So a line waits as long as a player won't mind.
++ * (Nothing in between helps: nice values and tiers change nothing, and slices of 1.5 ms held the game up as much.) */
++#define LATE         1.0
++#define LATE_FIRST   3.0    /* the first line of each voice, which has to load */
++#define RUNNING_OUT  0.25
++
++static void *serve( void *arg )
++{
++    /* It only waits and watches, but a maker that starts has to be found at once. */
++    pthread_set_qos_class_self_np( QOS_CLASS_USER_INTERACTIVE, 0 );
++    for (;;)
++    {
++        @autoreleasepool
++        {
++            struct speech_request request;
++            char voice[SPEECH_MAX_NAME + 1], language[SPEECH_MAX_NAME + 1];
++            static NSMutableSet *loaded;
++            double began, patience;
++            dispatch_semaphore_t spoken = dispatch_semaphore_create( 0 );
++            NSMutableData *text;
++            NSString *line, *identifier, *tongue;
++
++            if (!receive( &request, sizeof(request) )) exit( 0 );
++            if (request.magic != SPEECH_MAGIC || request.voice_bytes > SPEECH_MAX_NAME || request.language_bytes > SPEECH_MAX_NAME ||
++                request.text_bytes > SPEECH_MAX_TEXT) exit( 1 );
++            text = [NSMutableData dataWithLength:request.text_bytes];
++            if (!receive( voice, request.voice_bytes ) || !receive( language, request.language_bytes ) ||
++                !receive( text.mutableBytes, text.length )) exit( 0 );
++            voice[request.voice_bytes] = language[request.language_bytes] = 0;
++            line = [[NSString alloc] initWithData:text encoding:NSUTF16LittleEndianStringEncoding] ?: @"";
++            identifier = @(voice) ?: @"";
++            tongue = @(language) ?: @"";
++
++            if (!loaded)
++            {
++                loaded = [NSMutableSet set];
++                find_makers( YES );
++            }
++            forget_ended_makers();
++            patience = [loaded containsObject:identifier] ? LATE : LATE_FIRST;
++            began = CFAbsoluteTimeGetCurrent();
++            atomic_store( &last_progress, began );
++            atomic_store( &first_sound, 0 );
++            atomic_store( &sound_made, 0 );
++            /* Without this thread's priority, which would go along. */
++            dispatch_async( dispatch_get_main_queue(), dispatch_block_create( DISPATCH_BLOCK_NO_QOS_CLASS, ^{
++                speak( line, identifier, tongue, request, ^{ dispatch_semaphore_signal( spoken ); } );
++            } ) );
++            while (dispatch_semaphore_wait( spoken, dispatch_time( DISPATCH_TIME_NOW, 3 * NSEC_PER_MSEC ) ))
++            {
++                double now = CFAbsoluteTimeGetCurrent(), first = atomic_load( &first_sound );
++
++                find_makers( NO );
++                hold_back( now < (first ? first + atomic_load( &sound_made ) - RUNNING_OUT : began + patience) );
++                /* macOS's speech service can stop answering. The engine then starts another helper for the next text. */
++                if (now - atomic_load( &last_progress ) > 12) exit( 1 );
++            }
++            hold_back( YES );
++            [loaded addObject:identifier];
++        }
++    }
++    return NULL;
++}
++
++int main( int argc, char *argv[] )
++{
++    @autoreleasepool
++    {
++        if (argc >= 2 && !strcmp( argv[1], "--voices" ))
++        {
++            NSMutableArray *settings = [NSMutableArray array];
++            NSData *json;
++            int i;
++
++            for (i = 2; i < argc; i++) if (argv[i][0]) [settings addObject:@(argv[i])];
++            json = [NSJSONSerialization dataWithJSONObject:offered_voices( installed_voices(), settings ) options:NSJSONWritingSortedKeys error:nil];
++            if (!json) return 1;
++            fwrite( json.bytes, 1, json.length, stdout );
++            putchar( '\n' );
++            return 0;
++        }
++        if (argc == 2 && !strcmp( argv[1], "--speak" ))
++        {
++            pthread_t thread;
++            CFRunLoopSourceContext context = { 0 };
++
++            /* A socket copied elsewhere must not keep this program alive after the game. */
++            dispatch_source_t game = dispatch_source_create( DISPATCH_SOURCE_TYPE_PROC, getppid(), DISPATCH_PROC_EXIT, dispatch_get_global_queue( 0, 0 ) );
++            dispatch_source_set_event_handler( game, ^{ exit( 0 ); } );
++            dispatch_resume( game );
++            if (getppid() == 1) return 0;
++            CFRunLoopAddSource( CFRunLoopGetMain(), CFRunLoopSourceCreate( NULL, 0, &context ), kCFRunLoopDefaultMode );
++            if (pthread_create( &thread, NULL, serve, NULL )) return 1;
++            CFRunLoopRun();
++            return 0;
++        }
++    }
++    fputs( "usage: recall-speech --voices <language>... | --speak\n", stderr );
++    return 2;
++}
+diff --git a/dlls/msttsengine/speech_protocol.h b/dlls/msttsengine/speech_protocol.h
+new file mode 100644
+index 0000000..241f9c4
+--- /dev/null
++++ b/dlls/msttsengine/speech_protocol.h
+@@ -0,0 +1,52 @@
++/* What Wine's side (unixlib.c) and the speech helper (recall_speech.m) say to each other.
++ *
++ * Copyright 2026 The Recall project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __SPEECH_PROTOCOL_H
++#define __SPEECH_PROTOCOL_H
++
++#include <stdint.h>
++
++/* The helper's file name, beside msttsengine.so in the engine. */
++#define SPEECH_HELPER "recall-speech"
++
++/* Over one local socket, a text at a time. A request is this header, then the voice's macOS
++ * identifier and its language ("en-US") in UTF-8, then the text in UTF-16. */
++#define SPEECH_MAGIC 0x31485053  /* SPH1 */
++
++struct speech_request
++{
++    uint32_t magic;
++    uint32_t sample_rate;     /* of the sound wanted back: 16-bit, one channel */
++    float    speed;           /* 1 is the voice's own */
++    float    pitch;           /* 1 is the voice's own */
++    uint32_t voice_bytes;
++    uint32_t language_bytes;
++    uint32_t text_bytes;
++};
++
++/* The answer: pieces of sound, each after its size in bytes, then SPEECH_DONE, or SPEECH_FAILED
++ * when the text could not be spoken. */
++#define SPEECH_DONE    0
++#define SPEECH_FAILED  (-1)
++
++#define SPEECH_MAX_PIECE  32768
++#define SPEECH_MAX_NAME   1024
++#define SPEECH_MAX_TEXT   (1024 * 1024)
++
++#endif /* __SPEECH_PROTOCOL_H */
+diff --git a/dlls/msttsengine/tts.c b/dlls/msttsengine/tts.c
+index f895b35..71fe654 100644
+--- a/dlls/msttsengine/tts.c
++++ b/dlls/msttsengine/tts.c
+@@ -18,12 +18,15 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <math.h>
+ #include <stdarg.h>
++#include <stdlib.h>
+ 
+ #define COBJMACROS
+ 
+ #include "windef.h"
+ #include "winbase.h"
++#include "winternl.h"
+ #include "objbase.h"
+ 
+ #include "sapiddk.h"
+@@ -31,8 +34,16 @@
+ 
+ #include "wine/debug.h"
+ 
++#include "unixlib.h"
++
+ WINE_DEFAULT_DEBUG_CHANNEL(msttsengine);
+ 
++/* A voice here is one of the Mac's (unixlib.c). Its token names it:
++ *
++ *   MacVoice     macOS's identifier, "com.apple.voice.compact.en-US.Samantha"
++ *   MacLanguage  "en-US", for when that voice is no longer on the Mac
++ *
++ * Recall registers the tokens (scripts/portable_speech.h). A token without a MacVoice has no voice. */
+ struct ttsengine
+ {
+     ISpTTSEngine ISpTTSEngine_iface;
+@@ -40,8 +51,21 @@ struct ttsengine
+     LONG ref;
+ 
+     ISpObjectToken *token;
++    char *voice;
++    char *language;
+ };
+ 
++/* The Mac's side speaks one text at a time in a process. Making the sound is many times faster than
++ * playing it, so a voice waiting here for another waits a few hundredths of a second. */
++static CRITICAL_SECTION speech_cs;
++static CRITICAL_SECTION_DEBUG speech_cs_debug =
++{
++    0, 0, &speech_cs,
++    { &speech_cs_debug.ProcessLocksList, &speech_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": speech_cs") }
++};
++static CRITICAL_SECTION speech_cs = { &speech_cs_debug, -1, 0, 0, 0, 0 };
++
+ static inline struct ttsengine *impl_from_ISpTTSEngine(ISpTTSEngine *iface)
+ {
+     return CONTAINING_RECORD(iface, struct ttsengine, ISpTTSEngine_iface);
+@@ -95,28 +119,188 @@ static ULONG WINAPI ttsengine_Release(ISpTTSEngine *iface)
+     if (!ref)
+     {
+         if (This->token) ISpObjectToken_Release(This->token);
++        free(This->voice);
++        free(This->language);
+         free(This);
+     }
+ 
+     return ref;
+ }
+ 
++/* What the Mac's side can be asked for directly: SAPI then has nothing to convert. */
++static BOOL is_supported_format(const GUID *fmtid, const WAVEFORMATEX *wfx)
++{
++    return fmtid && IsEqualGUID(fmtid, &SPDFID_WaveFormatEx) && wfx && wfx->wFormatTag == WAVE_FORMAT_PCM &&
++           wfx->wBitsPerSample == 16 && (wfx->nChannels == 1 || wfx->nChannels == 2) &&
++           wfx->nBlockAlign == wfx->nChannels * sizeof(INT16) &&
++           wfx->nSamplesPerSec >= 8000 && wfx->nSamplesPerSec <= 48000;
++}
++
++struct speech
++{
++    ISpTTSEngineSite *site;
++    const WAVEFORMATEX *wfx;
++    LONG rate;
++    USHORT volume;
++};
++
++/* Notes a new volume or speed. FALSE once the voice was told to stop. */
++static BOOL follow_site(struct speech *speech)
++{
++    DWORD actions = ISpTTSEngineSite_GetActions(speech->site);
++
++    if (actions & SPVES_ABORT) return FALSE;
++    if (actions & SPVES_RATE) ISpTTSEngineSite_GetRate(speech->site, &speech->rate);
++    if (actions & SPVES_VOLUME) ISpTTSEngineSite_GetVolume(speech->site, &speech->volume);
++    return TRUE;
++}
++
++/* S_OK to go on. Anything else ends the speech, SP_AUDIO_STOPPED (a success code) included. */
++static HRESULT write_samples(struct speech *speech, INT16 *samples, UINT32 count, UINT32 volume)
++{
++    INT16 stereo[4096];
++    UINT32 i, n;
++    HRESULT hr;
++
++    if (volume != 10000)
++        for (i = 0; i < count; i++) samples[i] = samples[i] * (INT)volume / 10000;
++
++    if (speech->wfx->nChannels == 1)
++        return ISpTTSEngineSite_Write(speech->site, samples, count * sizeof(*samples), NULL);
++
++    while (count)
++    {
++        n = min(count, ARRAY_SIZE(stereo) / 2);
++        for (i = 0; i < n; i++) stereo[2 * i] = stereo[2 * i + 1] = samples[i];
++        if ((hr = ISpTTSEngineSite_Write(speech->site, stereo, n * 2 * sizeof(*stereo), NULL)) != S_OK)
++            return hr;
++        samples += n;
++        count -= n;
++    }
++    return S_OK;
++}
++
++static HRESULT write_silence(struct speech *speech, ULONG ms)
++{
++    UINT64 left = (UINT64)ms * speech->wfx->nSamplesPerSec / 1000;
++    INT16 samples[4096] = {0};
++    HRESULT hr = S_OK;
++    UINT32 n;
++
++    while (left && hr == S_OK && follow_site(speech))
++    {
++        n = min(left, ARRAY_SIZE(samples));
++        hr = write_samples(speech, samples, n, 10000);
++        left -= n;
++    }
++    return hr;
++}
++
++static HRESULT speak_text(struct ttsengine *This, struct speech *speech, const SPVTEXTFRAG *frag)
++{
++    LONG rate = max(-10, min(10, speech->rate + frag->State.RateAdj));
++    struct speech_start_params start;
++    struct speech_read_params read;
++    INT16 samples[8192];
++    NTSTATUS status;
++    HRESULT hr = S_OK;
++
++    /* SAPI's scales: 10 is three times as fast and -10 a third; 24 steps of pitch are an octave. */
++    start.text        = (ULONG_PTR)frag->pTextStart;
++    start.text_len    = frag->ulTextLen;
++    start.voice       = (ULONG_PTR)This->voice;
++    start.language    = (ULONG_PTR)This->language;
++    start.sample_rate = speech->wfx->nSamplesPerSec;
++    start.speed       = pow(3.0, rate / 10.0);
++    start.pitch       = pow(2.0, max(-24, min(24, frag->State.PitchAdj.MiddleAdj)) / 24.0);
++
++    EnterCriticalSection(&speech_cs);
++
++    if (!(status = WINE_UNIX_CALL(unix_speech_start, &start)))
++    {
++        read.buffer = (ULONG_PTR)samples;
++        read.size   = sizeof(samples);
++        while (!(status = WINE_UNIX_CALL(unix_speech_read, &read)) && read.read)
++        {
++            if (!follow_site(speech)) break;
++            hr = write_samples(speech, samples, read.read / sizeof(*samples),
++                               min(speech->volume, 100) * min(frag->State.Volume, 100));
++            if (hr != S_OK) break;
++        }
++        if (!status) WINE_UNIX_CALL(unix_speech_stop, NULL);
++    }
++
++    LeaveCriticalSection(&speech_cs);
++
++    if (status)
++    {
++        WARN("could not speak with %s: %#lx.\n", debugstr_a(This->voice), status);
++        return E_FAIL;
++    }
++    return hr;
++}
++
+ static HRESULT WINAPI ttsengine_Speak(ISpTTSEngine *iface, DWORD flags, REFGUID fmtid,
+                                       const WAVEFORMATEX *wfx, const SPVTEXTFRAG *frag_list,
+                                       ISpTTSEngineSite *site)
+ {
+-    FIXME("(%p, %#lx, %s, %p, %p, %p): stub.\n", iface, flags, debugstr_guid(fmtid), wfx, frag_list, site);
++    struct ttsengine *This = impl_from_ISpTTSEngine(iface);
++    struct speech speech = { site, wfx, 0, 100 };
++    const SPVTEXTFRAG *frag;
++    HRESULT hr = S_OK;
++
++    TRACE("(%p, %#lx, %s, %p, %p, %p).\n", iface, flags, debugstr_guid(fmtid), wfx, frag_list, site);
++
++    if (!frag_list || !site)
++        return E_INVALIDARG;
++    if (!This->voice || !__wine_unixlib_handle)
++        return SPERR_UNINITIALIZED;
++    if (!is_supported_format(fmtid, wfx))
++        return SPERR_UNSUPPORTED_FORMAT;
++
++    for (frag = frag_list; frag && hr == S_OK && follow_site(&speech); frag = frag->pNext)
++    {
++        switch (frag->State.eAction)
++        {
++        case SPVA_Speak:
++        case SPVA_SpellOut:
++            hr = speak_text(This, &speech, frag);
++            break;
++        case SPVA_Silence:
++            hr = write_silence(&speech, frag->State.SilenceMSecs);
++            break;
++        default:
++            TRACE("skipping action %#x.\n", frag->State.eAction);
++            break;
++        }
++    }
+ 
+-    return E_NOTIMPL;
++    return FAILED(hr) ? hr : S_OK;
+ }
+ 
+ static HRESULT WINAPI ttsengine_GetOutputFormat(ISpTTSEngine *iface, const GUID *fmtid,
+                                                 const WAVEFORMATEX *wfx, GUID *out_fmtid,
+                                                 WAVEFORMATEX **out_wfx)
+ {
+-    FIXME("(%p, %s, %p, %p, %p): stub.\n", iface, debugstr_guid(fmtid), wfx, out_fmtid, out_wfx);
++    static const WAVEFORMATEX usual = { WAVE_FORMAT_PCM, 1, 22050, 22050 * 2, 2, 16, 0 };
++    struct ttsengine *This = impl_from_ISpTTSEngine(iface);
++    SIZE_T size;
++
++    TRACE("(%p, %s, %p, %p, %p).\n", iface, debugstr_guid(fmtid), wfx, out_fmtid, out_wfx);
++
++    if (!out_fmtid || !out_wfx)
++        return E_POINTER;
++    if (!This->voice || !__wine_unixlib_handle)
++        return SPERR_UNINITIALIZED;
++
++    if (!is_supported_format(fmtid, wfx)) wfx = &usual;
++    size = sizeof(*wfx) + wfx->cbSize;
++    if (!(*out_wfx = CoTaskMemAlloc(size)))
++        return E_OUTOFMEMORY;
++    memcpy(*out_wfx, wfx, size);
++    *out_fmtid = SPDFID_WaveFormatEx;
+ 
+-    return E_NOTIMPL;
++    return S_OK;
+ }
+ 
+ static ISpTTSEngineVtbl ttsengine_vtbl =
+@@ -155,17 +339,42 @@ static ULONG WINAPI objwithtoken_Release(ISpObjectWithToken *iface)
+     return ISpTTSEngine_Release(&This->ISpTTSEngine_iface);
+ }
+ 
++/* A value of the token in UTF-8, or NULL. */
++static char *token_string(ISpObjectToken *token, const WCHAR *name)
++{
++    WCHAR *value;
++    char *ret;
++    int len;
++
++    if (FAILED(ISpObjectToken_GetStringValue(token, name, &value)))
++        return NULL;
++    len = WideCharToMultiByte(CP_UTF8, 0, value, -1, NULL, 0, NULL, NULL);
++    if ((ret = malloc(len)))
++        WideCharToMultiByte(CP_UTF8, 0, value, -1, ret, len, NULL, NULL);
++    CoTaskMemFree(value);
++    return ret;
++}
++
+ static HRESULT WINAPI objwithtoken_SetObjectToken(ISpObjectWithToken *iface, ISpObjectToken *token)
+ {
+     struct ttsengine *This = impl_from_ISpObjectWithToken(iface);
+ 
+-    FIXME("(%p, %p): semi-stub.\n", iface, token);
++    TRACE("(%p, %p).\n", iface, token);
+ 
+     if (!token)
+         return E_INVALIDARG;
+     if (This->token)
+         return SPERR_ALREADY_INITIALIZED;
+ 
++    if ((This->voice = token_string(token, L"MacVoice")))
++    {
++        if (!(This->language = token_string(token, L"MacLanguage")))
++            This->language = strdup("en-US");
++        TRACE("voice %s, language %s.\n", debugstr_a(This->voice), debugstr_a(This->language));
++    }
++    else
++        FIXME("not one of the Mac's voices.\n");
++
+     ISpObjectToken_AddRef(token);
+     This->token = token;
+     return S_OK;
+@@ -212,6 +421,8 @@ HRESULT ttsengine_create(REFIID iid, void **obj)
+     This->ref = 1;
+ 
+     This->token = NULL;
++    This->voice = NULL;
++    This->language = NULL;
+ 
+     hr = ISpTTSEngine_QueryInterface(&This->ISpTTSEngine_iface, iid, obj);
+     ISpTTSEngine_Release(&This->ISpTTSEngine_iface);
+diff --git a/dlls/msttsengine/unixlib.c b/dlls/msttsengine/unixlib.c
+new file mode 100644
+index 0000000..3936b85
+--- /dev/null
++++ b/dlls/msttsengine/unixlib.c
+@@ -0,0 +1,341 @@
++/* Unix library of the MSTTSEngine SAPI engine: the Mac's voices.
++ *
++ * Copyright 2026 The Recall project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <poll.h>
++#include <pwd.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "unixlib.h"
++#include "speech_protocol.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(msttsengine);
++
++/* macOS's speech code runs in a program of its own (recall_speech.m), never in this process. Inside
++ * a game it would deliver every piece of sound, about 300 for a line of chat, on the main thread,
++ * which is the one that takes the player's mouse and keyboard; and a fault in it would end the game.
++ *
++ * The helper starts with the first text and stays for the ones after it: the first one's voice has to
++ * load, which takes a second or two, and the others sound after a few hundredths of a second. It ends
++ * when this process does: its only link is the socket. */
++static pid_t helper = -1;
++static int helper_socket = -1;
++/* Bytes left of the piece of sound being read, and whether an answer is still coming. */
++static UINT32 piece_left;
++static BOOL answering;
++
++/* A voice that has to be loaded from disk first takes a second or two; after that sound comes many
++ * times faster than it plays. Past these the helper is taken to be stuck, and is replaced. */
++#define FIRST_SOUND_MS  15000
++#define NEXT_SOUND_MS    5000
++/* How long the rest of a stopped text is waited for. A line of chat takes a few hundredths of a second;
++ * for a long text another helper is ready sooner. */
++#define STOP_MS           500
++
++static void helper_end(void)
++{
++    if (helper_socket != -1) close( helper_socket );
++    helper_socket = -1;
++    piece_left = 0;
++    answering = FALSE;
++    if (helper == -1) return;
++    kill( helper, SIGKILL );
++    while (waitpid( helper, NULL, 0 ) == -1 && errno == EINTR) {}
++    helper = -1;
++}
++
++#ifdef __APPLE__
++
++static BOOL helper_path( char *path, size_t size )
++{
++    const char *slash;
++    Dl_info info;
++
++    if (!dladdr( (void *)helper_path, &info ) || !(slash = strrchr( info.dli_fname, '/' ))) return FALSE;
++    return snprintf( path, size, "%.*s/%s", (int)(slash - info.dli_fname), info.dli_fname, SPEECH_HELPER ) < size;
++}
++
++static BOOL helper_start(void)
++{
++    char path[PATH_MAX], home[PATH_MAX], user[256], temp[PATH_MAX], pwbuf[4096];
++    char *argv[] = { path, (char *)"--speak", NULL };
++    char *envp[] = { home, user, temp, (char *)"PATH=/usr/bin:/bin", (char *)"LANG=en_US.UTF-8", NULL };
++    int fds[2], on = 1, room = 256 * 1024, err;
++    posix_spawn_file_actions_t actions;
++    struct passwd pw, *found = NULL;
++    sigset_t none, all;
++    posix_spawnattr_t attr;
++
++    if (!helper_path( path, sizeof(path) ) || access( path, X_OK ))
++    {
++        WARN( "no speech helper beside this library\n" );
++        return FALSE;
++    }
++    /* The player's own home, where macOS keeps their voices' settings: a Windows program here may
++     * have been given another one. Nothing else of its environment goes along. */
++    getpwuid_r( getuid(), &pw, pwbuf, sizeof(pwbuf), &found );
++    snprintf( home, sizeof(home), "HOME=%s", found ? found->pw_dir : "/var/empty" );
++    snprintf( user, sizeof(user), "USER=%s", found ? found->pw_name : "" );
++    strcpy( temp, "TMPDIR=" );
++    if (!confstr( _CS_DARWIN_USER_TEMP_DIR, temp + 7, sizeof(temp) - 7 )) strcpy( temp + 7, "/tmp" );
++
++    if (socketpair( AF_UNIX, SOCK_STREAM, 0, fds )) return FALSE;
++    fcntl( fds[0], F_SETFD, FD_CLOEXEC );
++    fcntl( fds[1], F_SETFD, FD_CLOEXEC );
++    setsockopt( fds[0], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on) );
++    setsockopt( fds[1], SOL_SOCKET, SO_SNDBUF, &room, sizeof(room) );
++
++    posix_spawn_file_actions_init( &actions );
++    posix_spawn_file_actions_adddup2( &actions, fds[1], 0 );
++    posix_spawn_file_actions_addopen( &actions, 1, "/dev/null", O_WRONLY, 0 );
++    posix_spawn_file_actions_addopen( &actions, 2, "/dev/null", O_WRONLY, 0 );
++
++    /* It gets the socket and nothing else that is open here: the Wine server knows that a process
++     * has ended when its connection closes, and a copy in the helper would keep that open. */
++    sigemptyset( &none );
++    sigfillset( &all );
++    posix_spawnattr_init( &attr );
++    posix_spawnattr_setflags( &attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK );
++    posix_spawnattr_setsigdefault( &attr, &all );
++    posix_spawnattr_setsigmask( &attr, &none );
++
++    err = posix_spawn( &helper, path, &actions, &attr, argv, envp );
++    posix_spawnattr_destroy( &attr );
++    posix_spawn_file_actions_destroy( &actions );
++    close( fds[1] );
++    if (err)
++    {
++        ERR( "could not start %s: %s\n", debugstr_a(path), strerror(err) );
++        close( fds[0] );
++        helper = -1;
++        return FALSE;
++    }
++    helper_socket = fds[0];
++    TRACE( "started the speech helper, pid %d\n", (int)helper );
++    return TRUE;
++}
++
++#else  /* __APPLE__ */
++
++static BOOL helper_start(void)
++{
++    return FALSE;
++}
++
++#endif  /* __APPLE__ */
++
++static BOOL helper_send( const void *data, size_t size )
++{
++    const char *pos = data;
++    ssize_t ret;
++
++    while (size)
++    {
++        if ((ret = write( helper_socket, pos, size )) > 0)
++        {
++            pos += ret;
++            size -= ret;
++        }
++        else if (errno != EINTR) return FALSE;
++    }
++    return TRUE;
++}
++
++/* At least one byte, at most SIZE, within TIMEOUT; 0 when the helper has gone or is stuck. */
++static ssize_t helper_receive( void *data, size_t size, int timeout )
++{
++    struct pollfd pfd = { helper_socket, POLLIN, 0 };
++    ssize_t ret;
++
++    for (;;)
++    {
++        if ((ret = poll( &pfd, 1, timeout )) == -1 && errno == EINTR) continue;
++        if (ret <= 0) return 0;
++        if ((ret = read( helper_socket, data, size )) == -1 && errno == EINTR) continue;
++        return ret > 0 ? ret : 0;
++    }
++}
++
++/* The size of the next piece of sound; 0 at the end of the text, or -1. */
++static int next_piece( int timeout )
++{
++    int32_t size;
++    char *pos = (char *)&size;
++    size_t left = sizeof(size);
++    ssize_t ret;
++
++    while (left)
++    {
++        if (!(ret = helper_receive( pos, left, timeout ))) return -1;
++        pos += ret;
++        left -= ret;
++    }
++    if (size == SPEECH_DONE || size == SPEECH_FAILED) answering = FALSE;
++    else if (size < 0 || size > SPEECH_MAX_PIECE) return -1;
++    return size;
++}
++
++static UINT64 now_ms(void)
++{
++    struct timespec now;
++
++    clock_gettime( CLOCK_MONOTONIC, &now );
++    return (UINT64)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static NTSTATUS speech_stop( void *args )
++{
++    UINT64 end = now_ms() + STOP_MS;
++    char scrap[4096];
++    ssize_t ret;
++    int size;
++
++    while (answering && now_ms() < end)
++    {
++        if (!piece_left)
++        {
++            if ((size = next_piece( STOP_MS )) > 0) piece_left = size;
++            else if (answering) break;
++            continue;
++        }
++        if (!(ret = helper_receive( scrap, min( sizeof(scrap), piece_left ), STOP_MS ))) break;
++        piece_left -= ret;
++    }
++    if (answering) helper_end();
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS speech_start( void *args )
++{
++    struct speech_start_params *params = args;
++    const char *voice = (const char *)(ULONG_PTR)params->voice;
++    const char *language = (const char *)(ULONG_PTR)params->language;
++    struct speech_request request;
++    int attempt;
++
++    if (params->text_len > SPEECH_MAX_TEXT / sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
++    if (answering) speech_stop( NULL );
++
++    request.magic = SPEECH_MAGIC;
++    request.sample_rate = params->sample_rate;
++    request.speed = params->speed;
++    request.pitch = params->pitch;
++    request.voice_bytes = strlen( voice );
++    request.language_bytes = strlen( language );
++    request.text_bytes = params->text_len * sizeof(WCHAR);
++    if (request.voice_bytes > SPEECH_MAX_NAME || request.language_bytes > SPEECH_MAX_NAME) return STATUS_INVALID_PARAMETER;
++
++    /* A helper that has gone since the last text is only noticed now: start another, once. */
++    for (attempt = 0; attempt < 2; attempt++)
++    {
++        if (helper == -1 && !helper_start()) return STATUS_NOT_SUPPORTED;
++        if (helper_send( &request, sizeof(request) ) && helper_send( voice, request.voice_bytes ) &&
++            helper_send( language, request.language_bytes ) &&
++            helper_send( (const void *)(ULONG_PTR)params->text, request.text_bytes ))
++        {
++            piece_left = 0;
++            answering = TRUE;
++            return STATUS_SUCCESS;
++        }
++        helper_end();
++    }
++    return STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS speech_read( void *args )
++{
++    struct speech_read_params *params = args;
++    char *buffer = (char *)(ULONG_PTR)params->buffer;
++    int size, timeout = FIRST_SOUND_MS;
++    ssize_t ret;
++
++    params->read = 0;
++    /* As much as has arrived, and at least one sample. */
++    while (answering && params->read < params->size)
++    {
++        if (!piece_left)
++        {
++            struct pollfd pfd = { helper_socket, POLLIN, 0 };
++
++            if (params->read && !(params->read & 1) && poll( &pfd, 1, 0 ) < 1) break;
++            if (!(size = next_piece( timeout ))) break;
++            if (size < 0)
++            {
++                WARN( "the text could not be spoken\n" );
++                if (answering) helper_end();
++                return STATUS_UNSUCCESSFUL;
++            }
++            piece_left = size;
++        }
++        if (!(ret = helper_receive( buffer + params->read, min( piece_left, params->size - params->read ), NEXT_SOUND_MS )))
++        {
++            WARN( "the speech helper stopped answering\n" );
++            helper_end();
++            return STATUS_UNSUCCESSFUL;
++        }
++        params->read += ret;
++        piece_left -= ret;
++        timeout = NEXT_SOUND_MS;
++    }
++    return STATUS_SUCCESS;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    speech_start,
++    speech_read,
++    speech_stop,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_speech_funcs_count );
++
++#ifdef _WIN64
++
++/* The parameters are the same for a 32-bit program (unixlib.h). */
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    speech_start,
++    speech_read,
++    speech_stop,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_speech_funcs_count );
++
++#endif  /* _WIN64 */
+diff --git a/dlls/msttsengine/unixlib.h b/dlls/msttsengine/unixlib.h
+new file mode 100644
+index 0000000..fef5c13
+--- /dev/null
++++ b/dlls/msttsengine/unixlib.h
+@@ -0,0 +1,57 @@
++/* Unix library of the MSTTSEngine SAPI engine: the Mac's voices.
++ *
++ * Copyright 2026 The Recall project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __MSTTSENGINE_UNIXLIB_H
++#define __MSTTSENGINE_UNIXLIB_H
++
++#include "windef.h"
++#include "winternl.h"
++#include "wine/unixlib.h"
++
++/* One text at a time in a process (tts.c holds a lock from start to stop): start sends it, read
++ * hands over its sound as it is made, and stop throws away what has not been read.
++ *
++ * Addresses travel as 64-bit numbers, so a 32-bit program's calls look the same. */
++struct speech_start_params
++{
++    UINT64 text;        /* const WCHAR * */
++    UINT64 voice;       /* const char *, macOS's identifier of the voice */
++    UINT64 language;    /* const char *, "en-US" */
++    UINT32 text_len;    /* in characters */
++    UINT32 sample_rate;
++    float  speed;
++    float  pitch;
++};
++
++struct speech_read_params
++{
++    UINT64 buffer;      /* 16-bit samples, one channel */
++    UINT32 size;        /* in bytes */
++    UINT32 read;        /* 0 once the text has been spoken */
++};
++
++enum speech_funcs
++{
++    unix_speech_start,
++    unix_speech_read,
++    unix_speech_stop,
++    unix_speech_funcs_count
++};
++
++#endif /* __MSTTSENGINE_UNIXLIB_H */
+diff --git a/dlls/sapi/tts.c b/dlls/sapi/tts.c
+index 11de8a7..c7cb6d8 100644
+--- a/dlls/sapi/tts.c
++++ b/dlls/sapi/tts.c
+@@ -61,6 +61,8 @@ struct speech_voice
+     ULONG last_stream_num;
+     HRESULT last_hr;
+     SPVPRIORITY priority;
++    LONGLONG status_time;
++    ULONG status_hurry;
+     CRITICAL_SECTION cs;
+ };
+ 
+@@ -1223,6 +1225,8 @@ static HRESULT WINAPI spvoice_SpeakStream(ISpVoice *iface, IStream *stream, DWOR
+ static HRESULT WINAPI spvoice_GetStatus(ISpVoice *iface, SPVOICESTATUS *status, WCHAR **bookmark)
+ {
+     struct speech_voice *This = impl_from_ISpVoice(iface);
++    LARGE_INTEGER now, second;
++    BOOL wait;
+ 
+     TRACE("(%p, %p, %p).\n", iface, status, bookmark);
+ 
+@@ -1233,12 +1237,26 @@ static HRESULT WINAPI spvoice_GetStatus(ISpVoice *iface, SPVOICESTATUS *status,
+ 
+     memset(status, 0, sizeof(*status));
+ 
++    /* Overwatch asks for the status until the voice is done. While more lines wait to be spoken it asks
++     * without a pause, some 100,000 times a second, which kept a processor busy for as long as they took.
++     * A program that has asked ten times in a row less than a millisecond apart gets its answers when the
++     * voice is done, or 10 ms later; any other gets them at once. */
++    QueryPerformanceFrequency(&second);
++    QueryPerformanceCounter(&now);
++    EnterCriticalSection(&This->cs);
++    if (now.QuadPart - This->status_time >= second.QuadPart / 1000) This->status_hurry = 0;
++    wait = ++This->status_hurry > 10;
++    LeaveCriticalSection(&This->cs);
++    if (wait) async_wait_queue_empty(&This->queue, 10);
++
+     EnterCriticalSection(&This->cs);
+     status->ulCurrentStream    = This->last_stream_num;
+     status->ulLastStreamQueued = This->cur_stream_num;
+     status->hrLastResult       = This->last_hr;
+     status->dwRunningState     = (async_wait_queue_empty(&This->queue, 0) == WAIT_OBJECT_0) ?
+                                  SPRS_DONE : SPRS_IS_SPEAKING;
++    QueryPerformanceCounter(&now);
++    This->status_time          = now.QuadPart;
+     LeaveCriticalSection(&This->cs);
+ 
+     return S_OK;
+@@ -1757,6 +1775,8 @@ HRESULT speech_voice_create(IUnknown *outer, REFIID iid, void **obj)
+     This->last_stream_num = 0;
+     This->last_hr = S_OK;
+     This->priority = SPVPRI_NORMAL;
++    This->status_time = 0;
++    This->status_hurry = 0;
+ 
+     memset(&This->state, 0, sizeof(This->state));
+     This->state.Volume = 100;

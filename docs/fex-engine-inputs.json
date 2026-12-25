@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "engine": "fex",
- "what": "Inputs of the FEX engine (Recall 2.0 Preview): Wine 12 for Apple silicon, FEX for the game's Intel code, DXMT for Direct3D 11 on Metal. scripts/build_fex_engine.py builds them; scripts/assemble_fex_runtime.py packs and signs the engine.",
+ "what": "Inputs of the FEX engine (Recall 2.0): Wine 12 for Apple silicon, FEX for the game's Intel code, DXMT for Direct3D 11 on Metal. scripts/build_fex_engine.py builds them; scripts/assemble_fex_runtime.py packs and signs the engine.",
  "minimum_macos": "26.0 (the app requires 26.5)",
  "native_architecture": "arm64",
  "windows_architectures": [
@@ -30,6 +30,13 @@
      "applies_after": "patches/wine12-mac-port.patch",
      "license": "LGPL-2.1-or-later",
      "holds": "Recall's changes, and three pieces of CodeWeavers' CrossOver 26.3 Wine (LGPL), unchanged: the Xbox 360 controller driver, the Mac Edit menu and the Dock icon shape"
+    },
+    {
+     "patch": "patches/wine-text-to-speech.patch",
+     "sha256": "31e32b40cb2adf1f96c832bff6ceda257fc886589f23992005cf430786073616",
+     "applies_after": "patches/wine12-recall.patch",
+     "license": "LGPL-2.1-or-later",
+     "holds": "The Mac's voices for Windows programs (Overwatch's text to speech), and an answer that waits for a program that asks for its voice's status without a pause. The Rosetta engine takes the same patch: Wine's speech system is the same in both"
     }
    ]
   },

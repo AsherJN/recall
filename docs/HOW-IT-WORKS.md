@@ -10,9 +10,10 @@ Recall does differently to get there. The full results are in the
 
 Overwatch is a Windows game, so three translators sit between it and your Mac:
 
-- **Wine** runs the Windows versions of Battle.net and Overwatch. Recall builds
-  it from the source CodeWeavers publishes for CrossOver.
-- **Rosetta** translates the game's Intel code for Apple Silicon.
+- **Wine** runs the Windows versions of Battle.net and Overwatch.
+- **FEX** translates the game's Intel code for Apple Silicon. Before 2.0, Apple's
+  **Rosetta** did this job, with the Wine source CodeWeavers publishes for CrossOver.
+  You can still choose it in Settings › Advanced.
 - **DXMT** translates the game's graphics, written for DirectX 11, into Metal,
   the graphics system on every Mac.
 
@@ -20,7 +21,8 @@ Overwatch is a Windows game, so three translators sit between it and your Mac:
   <img src="../app/Resources/HowItWorksStack.png" width="100%" alt="Diagram: Overwatch, the Windows version, runs in Wine. Below Wine, Rosetta translates the game's Intel code for the Apple Silicon CPU, and DXMT translates its DirectX 11 graphics to Metal for the Apple Silicon GPU. Recall's changes are in Wine and DXMT.">
 </p>
 
-CrossOver uses Wine and Rosetta too. For graphics, its default is D3DMetal, from
+The diagram and the measurements on this page are of Recall 1.x, on Rosetta. CrossOver
+uses Wine and Rosetta too. For graphics, its default is D3DMetal, from
 Apple's Game Porting Toolkit.
 
 DXMT got Overwatch running on Metal, but my first matches with it stuttered a
@@ -143,5 +145,5 @@ list what Recall changes in DXMT and Wine, and [building Recall](BUILDING.md)
 explains how to build it yourself.
 
 Recall stands on a lot of other people's work: Wine and CodeWeavers' published
-CrossOver sources, DXMT by Feifan He through NerRobDog's fork, and Soju's
+CrossOver sources, FEX, Alexander Theißen's Mac ports of Wine 12 and FEX, DXMT by Feifan He through NerRobDog's fork, and Soju's
 runtime build recipe.

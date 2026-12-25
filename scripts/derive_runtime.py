@@ -84,6 +84,13 @@ AudioToolbox, MPEG-4 files through its own writer; AVFoundation's until 1.6.6) a
 as the assembler treats Wine's Unix libraries. Every other file stays byte-identical. Later builds
 of the patch go in the same way, replacing all five.
 
+--speech (2.0) gives programs the Mac's voices (Overwatch's text to speech, REC-178):
+build_wine_native.py speech's five files go in. winmm.dll (wine-speech-status.patch, later Wine's own
+fixes that speech needs, sapi's among them), sapi.dll and msttsengine.dll (wine-text-to-speech.patch)
+replace the base's; the engine's Unix library msttsengine.so and recall-speech, the program that speaks
+for it, are added and signed as the assembler signs native components. Every other file stays
+byte-identical. Later builds of the patches go in the same way.
+
 --services (1.6) replaces Wine's service manager (services.exe) and its client sechost.dll, in both
 architectures, with their build_wine_native.py builds (wine-service-security.patch): a service keeps
 the security descriptor programs give it, Windows' default until then, and a program path given with
@@ -104,6 +111,7 @@ import tempfile
 
 import game_mode_app
 import sign_pe
+import speech_helper
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / 'runtime/phase-2/artifacts'
@@ -508,8 +516,9 @@ def replace_files(base, dest, base_version, version, identity, manifest, sources
                   additions=None):
     """Clone the base, put each source at its relative path (native files signed as the
     assembler signs them), add the game app if asked and each of ADDITIONS ({relative:
-    (source, record)}: a library packaged as the assembler packages a dependency, or a
-    text file), record the changes and archive; nothing else may differ."""
+    (source, record)}: a library packaged as the assembler packages a dependency, a Wine
+    library, a Mac program, or a text file), record the changes and archive; nothing else
+    may differ."""
     additions = additions or {}
     if game_mode and game_mode_app.BUNDLE in {str(Path(f).parent.parent.parent) for f in manifest['files']}:
         raise ValueError(f'{base_version} already has the game app')
@@ -542,10 +551,11 @@ def replace_files(base, dest, base_version, version, identity, manifest, sources
         target = dest / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
-        if target.suffix == '.so':
-            # A new Wine Unix library: the rpaths its siblings ship with, signed as they are.
+        if target.suffix != '.dylib' and file_minimum(source):
+            # A new Wine Unix library: the rpaths its siblings ship with, signed as they are. A
+            # program of its own (recall-speech) loads nothing but macOS's libraries.
             target.chmod(0o755)
-            check_native(target, base / UNIX_LIBRARY_REFERENCE)
+            check_native(target, base / UNIX_LIBRARY_REFERENCE if target.suffix == '.so' else Path(source))
             check_paths(target)
             restamp(target, parse_macos(manifest.get('minimum_macos', '26.0')))
             run('codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', identity, target,
@@ -597,9 +607,9 @@ def replace_files(base, dest, base_version, version, identity, manifest, sources
     if libraries and 'dependency_names' in result:
         result['dependency_names'] = sorted({*result['dependency_names'], *libraries})
         result['signed_native_components'] = result.get('signed_native_components', 0) + len(libraries)
-    unix_libraries = [r for r in additions if r.endswith('.so')]
-    if unix_libraries and 'signed_native_components' in result:
-        result['signed_native_components'] += len(unix_libraries)
+    others = [r for r, (source, _) in additions.items() if not r.endswith('.dylib') and file_minimum(source)]
+    if others and 'signed_native_components' in result:
+        result['signed_native_components'] += len(others)
     archive.with_suffix('.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2))
 
@@ -890,7 +900,11 @@ MEDIA_REPLACED = {'mfreadwrite': 'lib/wine/x86_64-windows/mfreadwrite.dll',
                   'wine-inf': 'share/wine/wine.inf'}
 MEDIA_ADDED = {'winemacmf': 'lib/wine/x86_64-windows/winemacmf.dll',
                'winemacmf-unix': 'lib/wine/x86_64-unix/winemacmf.so'}
-MEDIA_FILES = {**MEDIA_REPLACED, **MEDIA_ADDED}
+SPEECH_REPLACED = {'winmm': 'lib/wine/x86_64-windows/winmm.dll',
+                   'sapi': 'lib/wine/x86_64-windows/sapi.dll',
+                   'msttsengine': 'lib/wine/x86_64-windows/msttsengine.dll'}
+SPEECH_ADDED = {'msttsengine-unix': 'lib/wine/x86_64-unix/msttsengine.so',
+                'recall-speech': 'lib/wine/x86_64-unix/' + speech_helper.NAME}
 # A new Wine Unix library gets the rpaths this one ships with.
 UNIX_LIBRARY_REFERENCE = 'lib/wine/x86_64-unix/winedmo.so'
 
@@ -907,8 +921,20 @@ def chain_record(version, relative):
 
 def derive_media(base_version, version, identity):
     """1.6.4 (REC-53): MP4 saving through Media Foundation, the five files of build_wine_native.py
-    media from one patch. The first derivation adds winemacmf.dll and winemacmf.so; later builds of
-    the patch replace those of the five that changed."""
+    media from one patch: winemacmf.dll and winemacmf.so are new."""
+    derive_group(base_version, version, identity, MEDIA_REPLACED, MEDIA_ADDED)
+
+
+def derive_speech(base_version, version, identity):
+    """2.0 (REC-178): the Mac's voices for Windows programs, the five files of build_wine_native.py
+    speech from its two patches: msttsengine.so and recall-speech are new."""
+    derive_group(base_version, version, identity, SPEECH_REPLACED, SPEECH_ADDED)
+
+
+def derive_group(base_version, version, identity, replacing, adding):
+    """Files that build_wine_native.py builds as one group. The first derivation puts those of
+    REPLACING in the base's place and adds those of ADDING; later builds of their patches replace
+    those that changed."""
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', version):
         raise ValueError('Invalid runtime version')
     base, dest = ARTIFACTS / base_version, ARTIFACTS / version
@@ -917,11 +943,11 @@ def derive_media(base_version, version, identity):
     manifest = json.loads((base / 'runtime.json').read_text())
     if manifest['version'] != base_version:
         raise ValueError('The base artifact names a different version')
-    present = [relative in manifest['files'] for relative in MEDIA_ADDED.values()]
+    present = [relative in manifest['files'] for relative in adding.values()]
     if any(present) and not all(present):
-        raise ValueError(f'{base_version} has only part of winemacmf')
+        raise ValueError(f'{base_version} has only part of ' + ', '.join(Path(relative).name for relative in adding.values()))
     sources, replaced, additions, patches = {}, {}, {}, set()
-    for component, relative in MEDIA_FILES.items():
+    for component, relative in {**replacing, **adding}.items():
         build = json.loads((NATIVE / component / 'current/manifest.json').read_text())
         built = NATIVE / component / 'current' / Path(relative).name
         if build['sha256'] != sha(built) or build['patch_sha256'] != sha(ROOT / build['patch']):
@@ -935,16 +961,16 @@ def derive_media(base_version, version, identity):
         if (build['sha256'] == manifest['files'][relative]['sha256']
                 or build['sha256'] == chain_record(base_version, relative).get('build_sha256')):
             continue  # the build the base already ships
-        if component in MEDIA_ADDED or chain_replacement(base_version, relative):
+        if component in adding or chain_replacement(base_version, relative):
             # Already from this experiment: only a later build of the same patch replaces it.
             if chain_record(base_version, relative).get('patch') != build['patch']:
                 raise ValueError(f'{base_version} has {relative} from elsewhere')
-        if component in MEDIA_REPLACED and build['base_sha256'] != chain_original(base_version, relative, build['patch']):
+        if component in replacing and build['base_sha256'] != chain_original(base_version, relative, build['patch']):
             raise ValueError(f'{component} was built against a different base runtime')
         sources[relative] = built
         replaced[relative] = record
-    if len(patches) != 1:
-        raise ValueError(', '.join(MEDIA_FILES) + ' were built from different patches: rebuild them all')
+    if len(patches) != len({patch for patch, _ in patches}):
+        raise ValueError(', '.join({**replacing, **adding}) + ' were built from different versions of a patch: rebuild them all')
     replace_files(base, dest, base_version, version, identity, manifest, sources, replaced, additions=additions)
 
 
@@ -1338,6 +1364,9 @@ if __name__ == '__main__':
     parser.add_argument('--media', action='store_true',
                         help="Add winemacmf and replace mfreadwrite.dll, mfh264enc.dll and wine.inf with "
                              "build_wine_native.py media's builds (MP4 saving)")
+    parser.add_argument('--speech', action='store_true',
+                        help="Recall 2.0 Preview: add msttsengine.so and recall-speech and replace winmm.dll, "
+                             "sapi.dll and msttsengine.dll with build_wine_native.py speech's builds (text to speech)")
     parser.add_argument('--session-numbers', type=Path, metavar='DXMT_WORKSPACE',
                         help="Recall 2.0 Preview: replace winemetal.so with that workspace's DXMT build (dxmt-session-numbers.patch)")
     parser.add_argument('--stream-output', type=Path, metavar='DXMT_WORKSPACE',
@@ -1366,6 +1395,8 @@ if __name__ == '__main__':
         derive_gpu_errors(args.base_version, args.version, args.identity, args.gpu_errors.resolve())
     elif args.media:
         derive_media(args.base_version, args.version, args.identity)
+    elif args.speech:
+        derive_speech(args.base_version, args.version, args.identity)
     elif args.session_numbers:
         derive_session_numbers(args.base_version, args.version, args.identity, args.session_numbers.resolve())
     elif args.stream_output:

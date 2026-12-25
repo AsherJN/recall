@@ -33,8 +33,9 @@ Extract the Wine source and apply, once each and in this order,
 `ncrypt-persisted-keys.patch`, `patches/wine-server-registry-save.patch`,
 `patches/wine-ntdll-syscall-log.patch`, `patches/wine-win32u-display-log.patch`,
 `patches/wine-winemac-activation.patch`, `patches/wine-audio-devices.patch`,
-`patches/wine-service-security.patch`, `patches/wine-winebus-xinput-any-pad.patch` and
-`patches/wine-xinput-hotplug-check.patch`. `build_portable_dxmt.py` and
+`patches/wine-service-security.patch`, `patches/wine-winebus-xinput-any-pad.patch`,
+`patches/wine-xinput-hotplug-check.patch`, `patches/wine-speech-status.patch` and
+`patches/wine-text-to-speech.patch`. `build_portable_dxmt.py` and
 `build_portable_runtime.py` apply them for you and check each one's SHA-256.
 The two `v1` filenames identify the complete integration patches; do not layer
 older candidate patches on them.
@@ -60,13 +61,14 @@ application is source reconstruction evidence, not a clean full-runtime build.
 
 ## The FEX engine
 
-The 2.0 Preview's second engine runs without Rosetta: Wine 12 for Apple silicon,
+Recall 2.0's default engine runs without Rosetta: Wine 12 for Apple silicon,
 FEX for the game's Intel code, and DXMT. `docs/fex-engine-inputs.json` pins its
 inputs: the Wine 12.0-rc1 archive, FEX at the tag `FEX-2612` with eight of its
 submodules, DXMT at the commit above, the libraries Wine loads (GMP, Nettle,
 GnuTLS, FreeType, libinotify and SDL2), LLVM-MinGW 20261117 and LLVM 15.0.7 for
 arm64. `patches/wine12-mac-port.patch` and `patches/fex-mac-port.patch` are
-Alexander Theißen's Mac ports of Wine 12 and FEX. The FEX build then applies
+Alexander Theißen's Mac ports of Wine 12 and FEX. The Wine build then applies
+`wine12-recall.patch` and `wine-text-to-speech.patch`, and the FEX build
 `fex-recall.patch`, `fex-buffer-recheck.patch` and `fex-cache-full.patch`, in that order.
 
 ```sh
@@ -92,8 +94,8 @@ with shaders compiled before.
 
 `tests/engines/run.py` checks both engines on one installation without a game: a new
 installation on one engine, a switch to the other and back, and after each step
-small Windows programs, the record a program leaves as it ends, and DLSS on MetalFX
-off-screen.
+small Windows programs, the record a program leaves as it ends, text to speech and
+DLSS on MetalFX off-screen.
 
 ## Existing development layout
 
@@ -334,6 +336,11 @@ Runtime `phase2-20261215.2` is `phase2-20261215.1` with DXMT built with the upda
 `patches/dxmt-shader-pack.patch` (`scripts/build_portable_dxmt.py`, then
 `scripts/derive_runtime.py --session-numbers <DXMT workspace>`): only `winemetal.so` is replaced,
 and a pipeline lookup that finds the cache busy still uses the prepared archives.
+Runtime `phase2-20261224.1` is `phase2-20261215.2` with Wine's speech built with
+`patches/wine-speech-status.patch` and `patches/wine-text-to-speech.patch`
+(`scripts/build_wine_native.py speech`, then `scripts/derive_runtime.py --speech`): the 64-bit
+`winmm.dll`, `sapi.dll` and `msttsengine.dll` are replaced, and `msttsengine.so` and `recall-speech` are
+added, so Overwatch's text to speech has the Mac's voices.
 
 Runtime `phase2-20261007.2` is `phase2-20261007.1` with only the Mac driver
 replaced (`scripts/build_wine_native.py winemac`, then `scripts/derive_runtime.py

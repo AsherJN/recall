@@ -87,7 +87,7 @@ CrossOver is the right tool if you play many Windows games. If Overwatch is your
 | macOS | macOS Tahoe 26.5 or later |
 | Memory | 16 GB recommended |
 | Storage | 85–95 GB free, on your Mac or an external SSD |
-| Also | A free Blizzard account (a NetEase account for China's Battle.net), an internet connection, and Rosetta (Recall checks for it during setup) |
+| Also | A free Blizzard account (a NetEase account for China's Battle.net) and an internet connection. Rosetta isn't needed. |
 
 The [installation guide](docs/INSTALLATION.md) has more detail, including installing the game on an external drive.
 
@@ -166,7 +166,7 @@ Overwatch updates through Battle.net, as usual. If a Blizzard or macOS update ne
 <details>
 <summary><b>How do I uninstall it?</b></summary>
 
-Choose Settings › Uninstall Recall. It moves Recall and the game installation it manages to the Trash. Your Blizzard account is unaffected. See [uninstalling](docs/SUPPORT.md#uninstalling) for details. If you installed Recall with Homebrew, run `brew uninstall --zap --cask recall` instead.
+Choose Uninstall Recall at the end of Settings › General. It moves Recall and the game installation it manages to the Trash. Your Blizzard account is unaffected. See [uninstalling](docs/SUPPORT.md#uninstalling) for details. If you installed Recall with Homebrew, run `brew uninstall --zap --cask recall` instead.
 </details>
 
 ## Help and contributions
@@ -179,6 +179,6 @@ For troubleshooting and privacy information, see [Support and privacy](docs/SUPP
 
 Interested in the code? Start with the [architecture](docs/DEVELOPMENT.md) and [build instructions](docs/BUILDING.md).
 
-Recall uses Wine from CodeWeavers' published CrossOver sources, DXMT by Feifan He through NerRobDog's fork, and Soju's runtime build recipe. Recall's original code is licensed under [Apache 2.0](LICENSE); dependencies and patches keep their own licenses. See the [third-party notices](THIRD_PARTY_NOTICES.md).
+Recall uses Wine and FEX with Alexander Theißen's Mac ports, Wine from CodeWeavers' published CrossOver sources, DXMT by Feifan He through NerRobDog's fork, and Soju's runtime build recipe. Recall's original code is licensed under [Apache 2.0](LICENSE); dependencies and patches keep their own licenses. See the [third-party notices](THIRD_PARTY_NOTICES.md).
 
 Recall is an independent community project, not affiliated with or endorsed by Blizzard Entertainment, Apple or CodeWeavers. Overwatch, Mac, CrossOver and other product names are trademarks of their respective owners.

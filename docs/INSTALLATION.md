@@ -3,7 +3,7 @@
 1. [Download the latest release](https://github.com/AsherJN/recall/releases/latest) and open the DMG.
 2. Drag Recall into Applications and open it. Opened straight from the DMG,
    Recall offers to move itself to Applications.
-3. Follow the setup steps. The app prepares its runtime, checks for Rosetta,
+3. Follow the setup steps. The app prepares its runtime,
    downloads the official Battle.net installer from Blizzard and opens Battle.net.
 4. Sign in to Battle.net, install Overwatch, and press Play. Next time, just
    open Recall again.
@@ -35,7 +35,7 @@ trust.
 
 Your first 5 to 10 matches will stutter while your Mac learns Overwatch. It gets
 smoother every match; most players are smooth at about 10,000 to 15,000 shaders.
-Recall's Play screen shows your count.
+Recall's home screen shows your count.
 
 To speed it up, play Workshop code **929PJ** for 5 to 10 minutes: in Overwatch,
 choose **Play › Custom Games › Create › Settings › Import Code**, paste the code
@@ -52,7 +52,7 @@ Still stuttering after 15,000 shaders? See [SUPPORT.md](SUPPORT.md) to report it
 | macOS | macOS Tahoe 26.5 or later required. |
 | Memory | 16 GB recommended. Macs with less can still install and try it. |
 | Storage | 85–95 GB free, on your Mac or an external SSD (APFS or Mac OS Extended) |
-| Also | A Blizzard account, an internet connection, and Rosetta |
+| Also | A Blizzard account and an internet connection |
 
 ## What gets installed where
 
@@ -113,6 +113,11 @@ components, they install right after, then the app shows what's new. Your game,
 settings and Battle.net sign-in are kept. Quit Overwatch first; the app closes
 Battle.net for you.
 
+Updating from Recall 1.6.7 or earlier also moves Overwatch from Rosetta to Recall's new
+engine, FEX. The first start takes a little longer, and Battle.net may ask you to sign in
+again. Rosetta stays available in Settings › Advanced; if you ever go back to Recall
+1.6.7, switch to it first.
+
 After a match, Recall prepares the shaders Overwatch used, so they load instantly
 next time. The main window shows how far along it is, and it keeps going if you
 quit Recall. When you update from an earlier version, Recall offers to update your
@@ -134,7 +139,7 @@ Check for Updates….
 
 ## Uninstalling
 
-Choose Settings › Uninstall Recall… and confirm. The app moves the
+Choose Uninstall Recall… at the end of Settings › General and confirm. The app moves the
 game, Battle.net, its runtime and itself to the Trash; see
 [Support](SUPPORT.md#uninstalling). Your Blizzard account is untouched. If you
 installed Recall with Homebrew, run `brew uninstall --zap --cask recall` instead.
@@ -142,7 +147,7 @@ It removes the same things.
 
 ## Bundled components
 
-The runtime bundles Wine, DXMT and an Apple support library for Windows games,
+The runtime bundles Wine, FEX, DXMT and an Apple support library for Windows games,
 each under its own license. The license texts ship inside the app under
 `Contents/Resources/Licenses` and are summarized in
 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
