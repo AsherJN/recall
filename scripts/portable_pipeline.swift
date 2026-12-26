@@ -170,6 +170,33 @@ func inventory(_ directory: URL) throws -> [String: String] {
 // folder. Before each session, earlier folders are folded into the one the
 // game will open now, and removed.
 let namespaceBuild = "ow2-source-v1"
+// macOS there is Foundation's sentence for it ("Version 26.7 (Build 25H12)"), and the game gets that in
+// the Mac's language: Wine's Info.plist allows it (CFBundleAllowMixedLocalizations). This helper and
+// pipeline-prepare carry the same key (pipeline_info in build_portable_setup.py), so all three name the same folder. Until 2.1
+// they had no Info.plist and got English: on a Mac in Korean, Chinese, French and most other languages the
+// game never found the pack, and began every session with an empty folder of its own (#104).
+let macOS = ProcessInfo.processInfo.operatingSystemVersionString
+// Its build number (25H12), the one part that is the same in every language.
+func buildNumber(_ name: String) -> String? {
+    name.range(of: "[0-9]{2,3}[A-Z][0-9]+[a-z]?", options: .regularExpression).map { String(name[$0]) }
+}
+func isThisMacOS(_ name: String?) -> Bool {
+    guard let name else { return false }
+    return name == macOS || (buildNumber(name) != nil && buildNumber(name) == buildNumber(macOS))
+}
+// This macOS in the other words a folder may still be named with: English, from a helper before 2.1, and
+// the Mac's earlier language, which the records of the last preparation and warm-up hold as it was.
+func earlierWordings() -> [String] {
+    func system(_ name: String) -> String {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "" }
+        var value = [CChar](repeating: 0, count: size)
+        return sysctlbyname(name, &value, &size, nil, 0) == 0 ? String(cString: value) : ""
+    }
+    let recorded = [optimizedRecord, warmedRecord].compactMap { (try? json($0))?["macos"] as? String }.filter { isThisMacOS($0) }
+    let english = "Version \(system("kern.osproductversion")) (Build \(system("kern.osversion")))"
+    return Array(Set(recorded + [english]).subtracting([macOS])).sorted()
+}
 // Since 1.4 the game keeps everything it learns and the pack holds every learned
 // pipeline (dxmt-shader-pack.patch): no size limits, only a free-space floor.
 // Preparation after a session goes in batches, each an archive added to the pack,
@@ -186,8 +213,8 @@ let smallArchive = 512, rebuildLimit = 4096
 // after each session (warm), which costs no memory until the game uses one, for what a
 // game doesn't load.
 func validKey(_ key: String) -> Bool { key.count == 64 && key.allSatisfy { "0123456789abcdef".contains($0) } }
-func identity(_ device: MTLDevice) -> (UInt64) -> [UInt8] {
-    let prefix = Array("dxmt-render-cache-v1|\(namespaceBuild)|\(ProcessInfo.processInfo.operatingSystemVersionString)|".utf8), suffix = Array("|\(device.name)".utf8)
+func identity(_ device: MTLDevice, _ macOS: String = macOS) -> (UInt64) -> [UInt8] {
+    let prefix = Array("dxmt-render-cache-v1|\(namespaceBuild)|\(macOS)|".utf8), suffix = Array("|\(device.name)".utf8)
     return { prefix + Array(String($0).utf8) + suffix }
 }
 func hex(_ bytes: some Sequence<UInt8>) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
@@ -204,16 +231,20 @@ func learnedAt(_ folder: URL) -> Date {
 func fileBytes(_ url: URL) -> Int? { (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize }
 func freeBytes() -> UInt64 { (try? fm.attributesOfFileSystem(forPath: root.path)[.systemFreeSize] as? UInt64) ?? 0 }
 // Earlier folders of this GPU on this macOS: the same name with another registry
-// ID. macOS numbers registry entries in boot order, so the GPU's ID moves little
-// between restarts. A folder from another macOS version or GPU is not found.
+// ID, or in other words (earlierWordings). macOS numbers registry entries in boot
+// order, so the GPU's ID moves little between restarts. A folder from another macOS
+// version or GPU is not found.
 func sameMacFolders(_ names: [String], _ device: MTLDevice) -> Set<String> {
     var wanted: [Data: String] = [:]
     for name in names { wanted[Data(stride(from: 0, to: 64, by: 2).map { UInt8(name.dropFirst($0).prefix(2), radix: 16)! })] = name }
-    var found = Set<String>(); let current = device.registryID, name = identity(device)
-    for distance in UInt64(1)...(1 << 19) {
-        if wanted.isEmpty { break }
-        for id in [current &+ distance, current &- distance] {
-            if let match = wanted.removeValue(forKey: Data(SHA256.hash(data: name(id)))) { found.insert(match) }
+    var found = Set<String>(); let current = device.registryID
+    for wording in [macOS] + earlierWordings() {
+        let name = identity(device, wording)
+        for distance in UInt64(0)...(1 << 19) {
+            if wanted.isEmpty { return found }
+            for id in distance == 0 ? [current] : [current &+ distance, current &- distance] {
+                if let match = wanted.removeValue(forKey: Data(SHA256.hash(data: name(id)))) { found.insert(match) }
+            }
         }
     }
     return found
@@ -247,7 +278,7 @@ func builtForAnotherGPU(_ device: MTLDevice) -> Bool {
 }
 func recordOptimized() {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
-    let record = ["macos": ProcessInfo.processInfo.operatingSystemVersionString, "gpu": device.name]
+    let record = ["macos": macOS, "gpu": device.name]
     if let saved = try? json(optimizedRecord), record.allSatisfy({ saved[$0.key] as? String == $0.value }) { return }
     try? save(record, optimizedRecord)
 }
@@ -267,12 +298,16 @@ func consolidate() throws -> URL {
         locks.append(lock)
     }
     let sameMac = sameMacFolders(earlier.map(\.lastPathComponent), device)
+    // A helper before 2.1 could leave two (macOS, above): the pack's, and one the game began for itself.
+    func hasPack(_ folder: URL) -> Bool { !((try? packEntries(folder)) ?? []).isEmpty }
+    let pack = earlier.first { sameMac.contains($0.lastPathComponent) && hasPack($0) }
     var moved = "none"
     if !fm.fileExists(atPath: current.path) {
         // The most recent folder becomes this restart's. Archives hold GPU code compiled
         // for its macOS version: from another macOS they're kept, listed as such
         // (earlierMacOS), until the next preparation replaces them; from another GPU they go.
-        let base = earlier.first { sameMac.contains($0.lastPathComponent) } ?? earlier[0]
+        // This macOS's pack comes before a folder used since that has none.
+        let base = pack ?? earlier.first { sameMac.contains($0.lastPathComponent) } ?? earlier[0]
         earlier.removeAll { $0 == base }
         if !sameMac.contains(base.lastPathComponent) {
             try? fm.removeItem(at: base.appendingPathComponent("refresh-decision-native.json"))
@@ -282,6 +317,10 @@ func consolidate() throws -> URL {
         }
         try fm.moveItem(at: base, to: current)
         moved = sameMac.contains(base.lastPathComponent) ? "same_macos" : "other_macos"
+    } else if let pack, !hasPack(current) {
+        // The two change names: the pack is where the game looks, and what the other holds is added below.
+        try require(renameatx_np(AT_FDCWD, pack.path, AT_FDCWD, current.path, UInt32(RENAME_SWAP)) == 0, "Could not move the pack")
+        moved = "pack"
     }
     // The rest add what this folder lacks, most expensive to build first, with
     // the shader libraries they need. Their archives are not merged: preparation
@@ -335,8 +374,9 @@ func warm(_ folder: URL, _ costs: [String: Double], after: Bool = false, recent:
     let caches = String(cString: buffer)
     let target = URL(fileURLWithPath: caches).appendingPathComponent(identifier).appendingPathComponent("com.apple.metal")
     let marker = cache.deletingLastPathComponent().appendingPathComponent("warmed.json")
-    let expected = ["app": identifier, "macos": ProcessInfo.processInfo.operatingSystemVersionString, "gpu": device.name]
-    if !after, fm.fileExists(atPath: target.path), let saved = try? json(marker), expected.allSatisfy({ saved[$0.key] as? String == $0.value }) { return 0 }
+    let expected = ["app": identifier, "macos": macOS, "gpu": device.name]
+    if !after, fm.fileExists(atPath: target.path), let saved = try? json(marker),
+       expected.allSatisfy({ $0.key == "macos" ? isThisMacOS(saved[$0.key] as? String) : saved[$0.key] as? String == $0.value }) { return 0 }
     // The worker waits 600 s for all of a launch's preparation; about 120 KB of cache per pipeline.
     let remaining = after ? 3600 : 540 - Date().timeIntervalSince(started)
     let free = (try? fm.attributesOfFileSystem(forPath: caches)[.systemFreeSize] as? UInt64) ?? 0

@@ -144,6 +144,29 @@ assert loads('all')==everything
 first=loads('first');assert first=={'budget':0,'loaded_bytes':size,'skipped_archives':1,'first_only':True},first
 mib=loads(1);assert mib=={'budget':1<<20,'loaded_bytes':min(2,(1<<20)//size)*size,'skipped_archives':2-min(2,(1<<20)//size),'first_only':False},mib
 (cache/'load.json').unlink()
+# The game names its folder after macOS in the Mac's language (#104), and the app's own helpers must name
+# the same one. Here all of them run in Korean, the game's stand-in with the keys the engines' Info.plist
+# for Overwatch has: what is prepared after its first session, its second one finds.
+speaking=['-AppleLanguages','(ko)'];info=out/'game-info.plist'
+info.write_bytes(plistlib.dumps({'CFBundleAllowMixedLocalizations':True,'CFBundleDevelopmentRegion':'English'}))
+command=list(commands[-1]);command[command.index('-o')+1]=str(out/'fixture_korean')
+subprocess.run(command+[part for value in ('-sectcreate','__TEXT','__info_plist',str(info)) for part in ('-Xlinker',value)],check=True)
+translated=out/'Helpers';shutil.copytree(helpers,translated,ignore=shutil.ignore_patterns('*.app'))
+(translated/'pipeline-prepare').rename(translated/'pipeline-prepare.real')
+(translated/'pipeline-prepare').write_text('#!/bin/sh\nexec "$0.real" -AppleLanguages "(ko)"\n');(translated/'pipeline-prepare').chmod(0o755)
+korea=out/'Korean Mac';(korea/'cache/pipelines').mkdir(parents=True)
+def session():
+    log=out/('game-'+secrets.token_hex(4))
+    subprocess.run([str(out/'fixture_korean'),str(out/'fixture.metallib'),nonce,'growth_native',*speaking],env=dict(env,DXMT_PIPELINE_CACHE_PATH=str(korea/'cache/pipelines'),DXMT_PIPELINE_CACHE_LOG=str(log)),capture_output=True,text=True,timeout=40,check=True)
+    events=[json.loads(l) for f in out.glob(log.name+'-*.jsonl') for l in f.read_text().splitlines() if l.startswith('{')]
+    return [f.name for f in (korea/'cache/pipelines').iterdir() if f.is_dir()],[v for v in events if v['event']=='archive_load'],[v for v in events if v['event']=='summary'][-1]
+opened,loaded,summary=session()
+assert len(opened)==1 and opened[0]!=folder(rid).name and not loaded,'The stand-in did not name its folder in Korean'
+prepared_korean=subprocess.run([str(translated/'ow2-pipeline'),'--after-session',str(korea),*speaking],capture_output=True,text=True,timeout=180)
+assert prepared_korean.returncode==0 and 'Prepared and verified 3 learned pipelines; 3 of 3 ready' in prepared_korean.stdout and 'Kept' not in prepared_korean.stdout,prepared_korean
+again,loaded,summary=session()
+assert again==opened and loaded and all(v['success'] for v in loaded),(again,loaded)
+assert summary['archive_failures']==0 and summary['archive_lookup_misses']==0 and summary['archive_lookup_hits']+summary.get('prewarmed',0)>=1,summary
 (out/'result.json').write_text(json.dumps({'real_render':json.loads(r.stdout),'prepared':prepared.stdout.strip(),'progress':first,'repeat':repeat.stdout.strip(),'repaired':repaired.stdout.strip(),'lock_exit':locked.returncode,'learned_inputs_unchanged':True,'previous_cache_retained':True,
     'after_restart':restart.stdout.strip(),'earlier_folder_in_use':busy.stdout.strip(),'merged':merged.stdout.strip(),'other_macos_launch':kept.stdout.strip(),'played_with_earlier_archives':played,
     'other_macos':moved.stdout.strip(),'warmed':warmed.stdout.strip(),'shader_memory':{'none':everything,'first':first,'1_mib':mib}},indent=2)+'\n')

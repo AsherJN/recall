@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import plistlib
 from pathlib import Path
 import subprocess
 import urllib.request
@@ -16,6 +17,15 @@ HEADERS = {'archive.h':'11c373fab05e8f017220aff1d89cec3cf32146b44d6cb56aeb12e968
            'archive_entry.h':'510ae3e21a800403bb1c8d413d5ddabaee0b38facb8491b60bb6da55f84f4695'}
 
 
+# The Info.plist inside the two shader helpers that name the game's folder of learned shaders. Its name
+# has macOS in it as Foundation words it, and the game gets those words in the Mac's language because
+# Wine's Info.plist has these keys. With them the helpers get the same words; without them they get
+# English, and the game never finds what they prepared on a Mac in another language.
+PIPELINE_INFO={'CFBundleAllowMixedLocalizations':True,'CFBundleDevelopmentRegion':'English'}
+def pipeline_info(folder):
+    """Writes that Info.plist into FOLDER. Returns the options that put it in a program (swiftc, clang)."""
+    path=Path(folder)/'pipeline-info.plist';path.write_bytes(plistlib.dumps(PIPELINE_INFO))
+    return [part for value in ('-sectcreate','__TEXT','__info_plist',path) for part in ('-Xlinker',str(value))]
 def build(output, headers, defines=()):
     """DEFINES (tests only) are extra -D options, e.g. a Rosetta probe that fails."""
     verify_generated()

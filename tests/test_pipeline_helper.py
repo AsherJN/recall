@@ -19,12 +19,15 @@ import plistlib
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from build_portable_setup import pipeline_info  # noqa: E402
 
 # Like the real tool in append mode: loads the archives whose files match their
 # hashes, builds the selection's pipelines (those with a recipe) up to the limit,
@@ -93,6 +96,12 @@ if (here / 'slow').exists():
 print(json.dumps({'attempted': len(keys), 'warmed': len(keys), 'failed': 0, 'complete': True, 'cache': cache}))
 '''
 IDENTITY = '#import <Metal/Metal.h>\nint main(void){@autoreleasepool{id<MTLDevice> d=MTLCreateSystemDefaultDevice();printf("%llu\\n%s\\n%s\\n",d.registryID,NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String,d.name.UTF8String);}return 0;}\n'
+# What the engines' Info.plist for Overwatch says about languages (Wine's loader/wine_info.plist.in): the
+# game gets macOS's own sentences, its version among them, in the Mac's language.
+GAME_INFO = {'CFBundleIdentifier': 'org.overwatch2mac.helper-test-game', 'CFBundleExecutable': 'identity', 'CFBundlePackageType': 'APPL',
+             'CFBundleAllowMixedLocalizations': True, 'CFBundleDevelopmentRegion': 'English'}
+LANGUAGES = ('en', 'en-GB', 'de', 'ko', 'zh-Hans', 'zh-Hant', 'zh-Hant-HK', 'ja', 'fr', 'fr-CA', 'es', 'es-419', 'pt-BR', 'pt-PT', 'it',
+             'ru', 'uk', 'pl', 'tr', 'nl', 'sv', 'da', 'fi', 'cs', 'hu', 'el', 'vi', 'th', 'id', 'ar', 'he', 'hi')
 
 
 class PipelineHelper(unittest.TestCase):
@@ -100,16 +109,35 @@ class PipelineHelper(unittest.TestCase):
     def setUpClass(cls):
         cls.build = tempfile.TemporaryDirectory(prefix='ow2-pipeline-helper-')
         build = Path(cls.build.name)
-        subprocess.run(['/usr/bin/swiftc', '-target', 'arm64-apple-macos15.0', str(ROOT / 'scripts/portable_pipeline.swift'), '-o', str(build / 'ow2-pipeline')], check=True)
+        # As the app builds it (build_native_app.py), its Info.plist included.
+        subprocess.run(['/usr/bin/swiftc', '-target', 'arm64-apple-macos15.0', str(ROOT / 'scripts/portable_pipeline.swift'), *pipeline_info(build), '-o', str(build / 'ow2-pipeline')], check=True)
+        # In the game's place: an app with its Info.plist, saying what it would name its folder after.
         (build / 'identity.m').write_text(IDENTITY)
-        subprocess.run(['/usr/bin/clang', '-x', 'objective-c', '-fobjc-arc', str(build / 'identity.m'), '-framework', 'Foundation', '-framework', 'Metal', '-o', str(build / 'identity')], check=True)
-        registry, cls.macos, cls.gpu = subprocess.run([str(build / 'identity')], capture_output=True, text=True, check=True).stdout.splitlines()
-        cls.folder_name = hashlib.sha256(f'dxmt-render-cache-v1|ow2-source-v1|{cls.macos}|{registry}|{cls.gpu}'.encode()).hexdigest()
+        game = build / 'Game.app/Contents'; (game / 'MacOS').mkdir(parents=True); (game / 'Info.plist').write_bytes(plistlib.dumps(GAME_INFO))
+        cls.identity = game / 'MacOS/identity'
+        subprocess.run(['/usr/bin/clang', '-x', 'objective-c', '-fobjc-arc', str(build / 'identity.m'), '-framework', 'Foundation', '-framework', 'Metal', '-o', str(cls.identity)], check=True)
+        cls.registry, cls.macos, cls.gpu = cls.game_names()
+        cls.folder_name = cls.name()
         cls.caches = Path(subprocess.run(['/usr/bin/getconf', 'DARWIN_USER_CACHE_DIR'], capture_output=True, text=True, check=True).stdout.strip())
 
     @classmethod
     def tearDownClass(cls):
         cls.build.cleanup()
+
+    @classmethod
+    def game_names(cls, language=None):
+        # The GPU's registry ID, macOS and the GPU as the game sees them on a Mac in LANGUAGE.
+        return subprocess.run([str(cls.identity), *cls.speaking(language)], capture_output=True, text=True, check=True).stdout.splitlines()
+
+    @staticmethod
+    def speaking(language):
+        # A Mac's language for one program, as its last arguments.
+        return ['-AppleLanguages', f'({language})'] if language else []
+
+    @classmethod
+    def name(cls, macos=None, restarts=0):
+        # The game's folder for that macOS text; each restart gives the GPU another registry ID.
+        return hashlib.sha256(f'dxmt-render-cache-v1|ow2-source-v1|{macos or cls.macos}|{int(cls.registry) - 41 * restarts}|{cls.gpu}'.encode()).hexdigest()
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='ow2-pipeline-helper-')
@@ -144,12 +172,12 @@ class PipelineHelper(unittest.TestCase):
         # Sparse: counted at its full size without taking the disk space.
         with open(path, 'wb') as file: file.truncate(size)
 
-    def run_helper(self, *extra, launch=False):
+    def run_helper(self, *extra, launch=False, language=None):
         # The archive is prepared after a session; a launch (with the game app) only
         # keeps what was learned and warms that app's cache.
         (self.helpers / 'calls').unlink(missing_ok=True)
         mode = [] if launch else ['--after-session']
-        result = subprocess.run([str(self.helpers / 'ow2-pipeline'), *mode, str(self.root), *map(str, extra)], capture_output=True, text=True, timeout=120)
+        result = subprocess.run([str(self.helpers / 'ow2-pipeline'), *mode, str(self.root), *map(str, extra), *self.speaking(language)], capture_output=True, text=True, timeout=120)
         steps = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
         calls = (self.helpers / 'calls').read_text().split('\n')[:-1] if (self.helpers / 'calls').exists() else []
         return result, steps, calls
@@ -501,6 +529,82 @@ class PipelineHelper(unittest.TestCase):
         self.assertIn('Playing with archives from an earlier macOS', result.stdout)
         self.assertEqual(steps[0], {'graphics': 'kept', 'folders': 1, 'added': 0})
         self.assertEqual(set(self.prepared()), set(old))
+
+    def rename(self, name):
+        # The learned folder under another name; the tests' own paths follow it.
+        folder = self.folder.parent / name; self.folder.rename(folder); self.folder = folder
+
+    def begun_by_the_game(self, name, learned):
+        # A folder the game began for itself: what it learned, and no pack.
+        folder = self.folder.parent / name
+        for part in ('recipes', 'libraries', 'archives'): (folder / part).mkdir(parents=True)
+        for key in learned: (folder / 'recipes' / (key + '.json')).write_text(json.dumps({'recipe': {'vertex': {}}, 'cost_us': 50000}))
+        return folder
+
+    def test_the_folder_is_the_one_the_game_opens_whatever_the_macs_language(self):
+        # #104: the game gets macOS's name in the Mac's language and names its folder after it. The helper
+        # got English, so on most Macs not in English the game never found the pack.
+        old = self.recipes(3); self.archives(old); names = {}
+        for language in LANGUAGES:
+            registry, macos, gpu = self.game_names(language); names[language] = macos
+            self.assertEqual((registry, gpu), (self.registry, self.gpu))
+            self.rename(self.name(macos))
+            for launch in (True, False):
+                result, steps, calls = self.run_helper(launch=launch, language=language)
+                self.assertEqual((result.returncode, calls), (0, []), (language, result))
+                # The very folder: nothing kept from another, and its pack is this macOS's.
+                self.assertEqual(steps[0], {'graphics': 'learned', 'learned': 3, 'ready': 3}, (language, result))
+            self.assertEqual([f.name for f in self.folder.parent.iterdir()], [self.name(macos)], language)
+        # The languages do differ here, or this proves nothing.
+        self.assertGreater(len(set(names.values())), 20, names)
+        self.assertTrue(all(self.macos.split()[1] in name for name in names.values()), names)
+
+    def test_the_pack_an_earlier_recall_named_in_english_is_kept_and_found(self):
+        # The first 2.1 on a Mac in Korean, with what 2.0 left: the pack in a folder with macOS's English
+        # name and, after a session cut short, a folder the game began for itself. Also after a restart.
+        # Without records the English name is worked out; the warm-up's record is another way to it.
+        english, korean = self.game_names('en')[1], self.game_names('ko')[1]
+        self.assertNotEqual(english, korean)
+        old = self.recipes(600, age=7 * 86400); self.archives(old); self.rename(self.name(english))
+        (self.root / 'cache/warmed.json').write_text(json.dumps({'app': 'x', 'macos': english, 'gpu': self.gpu}))
+        pack = self.catalog()['archives']; learned = list(old)
+        for restarts, begun, moved in ((0, False, 'same_macos'), (1, False, 'same_macos'), (0, True, 'pack'), (1, True, 'same_macos')):
+            with self.subTest(restarts=restarts, begun=begun):
+                self.rename(self.name(english, restarts))
+                fresh = [secrets.token_hex(32) for _ in range(4)] if begun else []
+                if begun: self.begun_by_the_game(self.name(korean, restarts), fresh + old[:2])
+                learned += fresh
+                result, steps, calls = self.run_helper(launch=True, language='ko')
+                self.folder = self.folder.parent / self.name(korean)
+                self.assertEqual((result.returncode, calls), (0, []), result)
+                self.assertIn(f'moved {moved}, {len(fresh)} added', result.stdout)
+                self.assertNotIn('earlier macOS', result.stdout)
+                self.assertEqual([f.name for f in self.folder.parent.iterdir()], [self.name(korean)])
+                self.assertEqual(self.catalog()['archives'], pack)
+                self.assertTrue(all((self.folder / 'archives' / (a['sha256'] + '.metallib')).exists() for a in pack))
+                self.assertEqual({f.stem for f in (self.folder / 'recipes').iterdir()}, set(learned))
+                self.assertFalse((self.folder / 'earlier-macos.json').exists())
+        # The preparation after the match adds only what is new, and records this macOS.
+        result, steps, calls = self.run_helper(language='ko')
+        self.assertEqual(calls, ['prepare 8', 'verify 8'])
+        self.assertEqual(json.loads((self.root / 'cache/optimized.json').read_text()), {'macos': korean, 'gpu': self.gpu})
+        # The Mac's language changes: the record has macOS's name in the old one, and the pack stays.
+        self.rename(self.name(korean, 1)); (self.root / 'cache/warmed.json').unlink()
+        result, steps, calls = self.run_helper(language='ja')
+        self.folder = self.folder.parent / self.name(self.game_names('ja')[1])
+        self.assertIn('moved same_macos, 0 added, 0 removed', result.stdout)
+        self.assertEqual((calls, len(self.prepared())), ([], 608))
+
+    def test_a_cache_warmed_before_the_language_changed_is_not_warmed_again(self):
+        identifier = 'org.overwatch2mac.helper-test-' + secrets.token_hex(4)
+        self.addCleanup(shutil.rmtree, self.caches / identifier, True)
+        app = self.base / 'Overwatch.app'; (app / 'Contents').mkdir(parents=True)
+        (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': identifier}))
+        self.recipes(3); (self.caches / identifier / 'com.apple.metal').mkdir(parents=True)
+        for macos, warmed in ((self.game_names('en')[1], 0), ('Version 26.5 (Build 25F71)', 3)):
+            (self.root / 'cache/warmed.json').write_text(json.dumps({'app': identifier, 'macos': macos, 'gpu': self.gpu}))
+            result, steps, calls = self.run_helper(app, launch=True, language='ko')
+            self.assertEqual(steps[-1]['warmed'], warmed, (macos, result))
 
     def test_archives_another_gpu_built_are_not_kept(self):
         # A folder moved from another Mac (Migration Assistant): its GPU's code can't fit this one.

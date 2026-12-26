@@ -16,7 +16,8 @@ static MTLRenderPipelineDescriptor *makeDescriptor(id<MTLFunction> vertex, id<MT
 
 int main(int argc, const char **argv) {
   @autoreleasepool {
-    require(argc == 4, @"usage: manager_probe fixture.metallib nonce mode");
+    // Anything after the three is for macOS (-AppleLanguages).
+    require(argc >= 4, @"usage: manager_probe fixture.metallib nonce mode");
     NSString *nonce = @(argv[2]);
     NSString *mode = @(argv[3]);
     unsigned red = 32 + strtoul(argv[2], NULL, 16) % 160;
