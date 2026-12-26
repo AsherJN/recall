@@ -12,6 +12,8 @@ nothing run in between, as a player who changes their mind does, and runs the pr
 - endings: quit, an exit code, TerminateProcess and an access violation, each checked against the
   record the engine's ntdll leaves (WINE_EXIT_REPORT); and, kept running under the name
   Overwatch.exe, whether the worker sees a game in progress and can stop it;
+- hooks: whether a Windows program can hook the engine's Direct3D methods, as the Korean build of
+  Overwatch does (#104): none of them is ARM code, and a hook on CreateSwapChain runs;
 - speech: Overwatch's text to speech (REC-178). The worker registers the Mac's voices, as each launch
   does, and the program speaks with them as the game does. The sound goes to memory and is measured,
   or to the Mac's output at volume 0: nothing is heard;
@@ -41,7 +43,9 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from build_portable_setup import build as build_worker  # noqa: E402
 
 MINGW = ROOT / 'runtime/toolchains/llvm-mingw-20251216-ucrt-macos-universal/bin'
-PROGRAMS = {'hello': [], 'https': ['-lwinhttp'], 'endings': [], 'speech': ['-lole32', '-luuid', '-lsapi', '-lwinmm']}
+PROGRAMS = {'hello': [], 'https': ['-lwinhttp'], 'endings': [], 'speech': ['-lole32', '-luuid', '-lsapi', '-lwinmm'],
+            'hooks': ['-ld3d11', '-ldxgi', '-ldxguid', '-luuid']}
+ONLY_64_BIT = ('hooks',)
 CONTRACT = json.loads((ROOT / 'docs/candidate-parity-contract.json').read_text())
 MACHINE = {'rosetta': '0x8664', 'fex': '0xaa64'}
 ACCESS_VIOLATION = 0xC0000005
@@ -73,6 +77,8 @@ class Check:
         self.programs.mkdir()
         for name, libraries in PROGRAMS.items():
             for arch, compiler in (('x64', 'x86_64-w64-mingw32-clang'), ('x86', 'i686-w64-mingw32-clang')):
+                if arch == 'x86' and name in ONLY_64_BIT:
+                    continue
                 subprocess.run([str(MINGW / compiler), '-O1', str(Path(__file__).parent / (name + '.c')), *libraries,
                                 '-o', str(self.programs / f'{name}-{arch}.exe')], check=True)
 
@@ -126,6 +132,8 @@ class Check:
             if not offline:
                 code, out = self.wine(engine, [self.programs / f'https-{arch}.exe'])
                 self.note(code == 0 and 'status 200' in out, f'{kind}: https {arch}', out.strip()[-200:] or str(code))
+        code, out = self.wine(engine, [self.programs / 'hooks-x64.exe'])
+        self.note(code == 0 and ' arm 0' in out and 'hook ran' in out, f'{kind}: a program can hook Direct3D methods', out.strip()[-200:] or str(code))
         self.endings(engine)
         self.stop(engine)
         self.running_game(engine)

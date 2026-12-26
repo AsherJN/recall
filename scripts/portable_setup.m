@@ -340,6 +340,16 @@ static NSString *activeEngineKind(void) {
 static NSString *engineUnavailable(NSString *kind) {
     return [kind isEqual:@"rosetta"] && !rosettaInstalled() ? @"rosetta_required" : nil;
 }
+/* The engine this installation is to be on although nobody picked it, or nil to go by the app's default.
+ * Korea's Overwatch starts on the rosetta engine (issue #104): Nexon's build brings tools that hook Direct3D,
+ * and on 2.0's FEX engine the game closed seconds after it started. 2.1's FEX engine can be hooked
+ * (patches/dxmt-hookable-methods.patch); until Korean players have shown it, their build starts on the
+ * engine they have played on. A pick in Settings ends this (switch-engine --chosen 1: state.json's
+ * engine_chosen), and a Mac without Rosetta has no other engine to start on. */
+static NSString *engineToStartOn(void) {
+    if([state()[@"engine_chosen"] isEqual:@YES] || !(koreanSupportChosen() || nexonBuild()))return nil;
+    return engineUnavailable(@"rosetta") ? nil : @"rosetta";
+}
 /* KIND is the engine about to be used: the one setup is about to install (preflight --engine), else
  * the one in use, else a rosetta engine, as before 2.0. */
 static void preflight(NSString *kind) {
@@ -1227,15 +1237,22 @@ static void closeClient(NSString *gameRunning) {
  * engine (the one in use now) and recovered (whether putting it back worked; if not, setup's
  * prepare does it when Recall next opens). Before anything starts it refuses with session_running
  * while Battle.net or Overwatch is open (the app offers to quit them: stop), and with
- * engine_requires_rosetta for the rosetta engine on a Mac without Rosetta. */
+ * engine_requires_rosetta for the rosetta engine on a Mac without Rosetta.
+ * --chosen 1: the player picked this engine in Settings. Once the switch has worked, or was not
+ * needed, Recall never again moves the installation by itself (engineToStartOn). */
+static void rememberEngineChoice(void) {
+    NSMutableDictionary *s=state();
+    if(![s[@"engine_chosen"] isEqual:@YES]) {s[@"engine_chosen"]=@YES;writeJSON(s,join(root,@"state.json"));}
+}
 static void switchStep(NSString *name, int index, int steps, BOOL cancellable) {
     event(@"engine_switch_step",@{@"name":name,@"index":@(index),@"steps":@(steps),@"cancellable":@(cancellable)});
 }
-static void switchEngine(NSString *to, NSString *archivePath, NSString *expected, NSString *version) {
+static void switchEngine(NSString *to, NSString *archivePath, NSString *expected, NSString *version, BOOL chosen) {
     if(!validEngineKind(to) || !archivePath.length || !matches(version,@"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$") || !matches(expected,@"^[a-f0-9]{64}$"))fail(@"invalid_arguments");
     NSString *old=runtime(),*from=engineKind(old),*fromVersion=state()[@"active_runtime"];
     if([version isEqual:fromVersion] && [state()[@"prepared_runtime"] isEqual:version]) {
         if(![from isEqual:to])fail(@"invalid_arguments");
+        if(chosen)rememberEngineChoice();
         event(@"engine_switch_finished",@{@"engine":to,@"runtime":version,@"unchanged":@YES});return;
     }
     if(engineUnavailable(to))fail(@"engine_requires_rosetta");
@@ -1283,6 +1300,7 @@ static void switchEngine(NSString *to, NSString *archivePath, NSString *expected
         failWith(@"engine_switch_failed",@{@"reason":reason,@"engine":from,@"recovered":@(recovered)});
     }
     cancelHeld=0;
+    if(chosen)rememberEngineChoice();
     pruneRuntimes(version,state()[@"previous_runtime"]);
     event(@"engine_switch_finished",@{@"engine":to,@"runtime":version,@"seconds":@((long)round(-began.timeIntervalSinceNow))});
 }
@@ -1375,11 +1393,13 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             event(@"status",@{@"state":state(),@"display_next":next,@"battlenet_installed":@([fm fileExistsAtPath:client]),
                 @"battlenet_path":[client substringFromIndex:root.length+1],@"game_installed":@([fm fileExistsAtPath:join(gameFolder(),@"Overwatch.exe")]),
                 @"nexon_build":@(nexonBuild()),@"neac_build":@(neacBuild()),@"free_bytes":@(freeBytes()),
-                @"engine":activeEngineKind() ?: NSNull.null});
+                @"engine":activeEngineKind() ?: NSNull.null,
+                // Where Recall itself would have this installation, until the player picks an engine.
+                @"engine_to_start_on":engineToStartOn() ?: NSNull.null});
         }
         // The engines (portable_engine.h): which is in use, which are installed, which this Mac can run.
         else if([command isEqual:@"engines"])event(@"engines",engineList());
-        else if([command isEqual:@"switch-engine"])switchEngine(options[@"to"],options[@"archive"],options[@"sha256"],options[@"version"]);
+        else if([command isEqual:@"switch-engine"])switchEngine(options[@"to"],options[@"archive"],options[@"sha256"],options[@"version"],[options[@"chosen"] isEqual:@"1"]);
         // Setup's Choose your Battle.net: --region global|cn, --language enUS|zhCN|koKR (portable_region.h).
         else if([command isEqual:@"battlenet"])chooseBattleNet(options[@"region"],options[@"language"]);
         // Support and tests: the fonts setup and launches add for Chinese and Korean; --apply 0 only reports.

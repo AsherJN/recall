@@ -35,7 +35,8 @@ app shows a reminder on its home screen while it's on; turn it off when you're d
   need Rosetta. To try Apple's Rosetta instead, close Battle.net and choose Rosetta in
   Settings › Advanced › Engine. It takes about a minute; Overwatch, your settings and your
   shaders stay as they are, and Battle.net may ask you to sign in again. Please report what
-  went wrong on FEX.
+  went wrong on FEX. Korean accounts linked to Nexon start on Rosetta; choose FEX there to
+  switch.
 - **The game stops responding.** In the app, choose Settings › Advanced › Force Quit
   (or right-click the app in the Dock), then open Overwatch again.
 - **Overwatch won't start, or setup reports damaged files.** Choose Settings › Advanced ›
@@ -120,6 +121,7 @@ app shows a reminder on its home screen while it's on; turn it off when you're d
   Settings › Advanced › Network proxy detection, then open
   Battle.net again from the app.
 - <a id="id-korean-accounts"></a>**Overwatch closes as it starts on a Korean account (linked to Nexon).**
+  Update to Recall 2.1 or later: on 2.0's FEX engine it closed for every Korean account.
   Close Battle.net, choose Korea in Settings › General › Battle.net region, then
   play from the app. Recall adds the certificates the game checks when it starts and
   hands Nexon's anti-cheat a blank image when it takes a screenshot. It doesn't

@@ -1,0 +1,49 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -191,6 +191,10 @@ endif
+ native_compiler_arch = cpu_family == 'aarch64' ? 'arm64' : 'x86_64'
+ 
+ add_project_arguments(cpp.get_supported_arguments(compiler_args), language: 'cpp')
++if dxmt_crossbuild and cpu_family == 'aarch64'
++  # Methods that a Windows program can hook, see the file.
++  add_project_arguments('-include', meson.project_source_root() / 'src/util/com/com_hookable.hpp', language: 'cpp')
++endif
+ add_project_arguments(clangpp.get_supported_arguments(native_compiler_args), language: 'cpp', native: true)
+ add_project_arguments(cc.get_supported_arguments(compiler_args), language: 'c')
+ add_project_arguments(clang.get_supported_arguments(native_compiler_args), language: 'c', native: true)
+diff --git a/src/util/com/com_hookable.hpp b/src/util/com/com_hookable.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/util/com/com_hookable.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++
++/**
++ * \brief Lets Windows programs hook DXMT's COM methods in an ARM64EC build
++ *
++ * Overlays and anti-cheats hook Direct3D by writing an Intel jump over the
++ * first bytes of a method they find in an object's method table. In an x86-64
++ * build that is code of the same kind. In an ARM64EC build a method is ARM
++ * code, and the jump written over it is read as ARM instructions: the game
++ * crashes at the method's next call. (The Korean build of Overwatch does this
++ * to IDXGIFactory::CreateSwapChain.)
++ *
++ * Windows on ARM has an answer for its own libraries, which this uses: a
++ * hybrid_patchable method is entered through a short x86-64 stub that does
++ * nothing but jump to it. The stub is what the method table holds, so it is
++ * what a hook is written over and copied from. The ARM code calls the method
++ * through the stub's address too, and so meets the hook like everyone else.
++ *
++ * The build includes this file first in every C++ file. The Windows headers
++ * define the macro only if nothing has, so they are read before it changes.
++ */
++#if defined(__arm64ec__)
++
++#include <windows.h>
++#include <basetyps.h>
++
++#undef STDMETHODCALLTYPE
++#define STDMETHODCALLTYPE WINAPI __attribute__((hybrid_patchable))
++
++#endif

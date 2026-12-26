@@ -667,7 +667,8 @@ def chain(version):
     """The manifest of VERSION and of each runtime it was derived from, newest first. A runtime
     whose folder was removed is read from the record beside its archive (<version>.tar.json):
     that says what it was derived from and which files the derivation touched, not how, so it
-    can be looked through for any other file (record_only)."""
+    can be looked through for any other file (record_only). Where the record also says how a file
+    was replaced ("replacements", as in runtime.json), it answers for that file too."""
     while version:
         path = ARTIFACTS / version / 'runtime.json'
         if path.exists():
@@ -676,10 +677,11 @@ def chain(version):
             record = json.loads((ARTIFACTS / (version + '.tar.json')).read_text())
             if record.get('version') != version:
                 raise ValueError(f'The archive record of {version} names a different version')
+            told = record.get('replacements') or {}
             manifest = {'version': version, 'files': {},
-                        'record_only': sorted({name for kind in ('replaced', 'added') for name in record.get(kind) or []})}
+                        'record_only': sorted({name for kind in ('replaced', 'added') for name in record.get(kind) or []} - set(told))}
             if record.get('derived_from'):
-                manifest['derived_from'] = {'version': record['derived_from']}
+                manifest['derived_from'] = {'version': record['derived_from'], 'replaced': told}
                 if record.get('restamped'):
                     manifest['derived_from']['restamped'] = {name: {} for name in record['restamped']}
         yield manifest

@@ -2783,7 +2783,7 @@ index 23ecd6d..15c13f4 100644
  
  @end
 diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
-index 94fe12a..d0bf347 100644
+index 94fe12a..34cac8f 100644
 --- a/dlls/winemac.drv/cocoa_window.m
 +++ b/dlls/winemac.drv/cocoa_window.m
 @@ -25,6 +25,11 @@
@@ -2798,7 +2798,21 @@ index 94fe12a..d0bf347 100644
  
  #import "cocoa_window.h"
  #import "cocoa_v1.h"
-@@ -528,6 +533,16 @@ - (void) updateLayer
+@@ -358,7 +363,12 @@ - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device;
+ @end
+ 
+ 
+-@interface WineContentView : WineBaseView <NSTextInputClient, NSViewLayerContentScaleDelegate>
++/* NSTextInput, as in Wine itself, not CrossOver's NSTextInputClient. A client of the newer protocol is
++ * taken for a text document that input methods can read and change. The Korean one then inserts the
++ * first jamo typed in a process as finished text, to replace it as the syllable grows, which a Windows
++ * edit field can't follow: 한글 came out as ㅎㅏㄴ글 (#104). With the older one it composes in marked text
++ * from the first key. */
++@interface WineContentView : WineBaseView <NSTextInput, NSViewLayerContentScaleDelegate>
+ {
+     CGRect surfaceRect;
+     CGImageRef colorImage;
+@@ -528,6 +538,16 @@ - (void) updateLayer
          if (window.closing)
              return;
  
@@ -2815,7 +2829,119 @@ index 94fe12a..d0bf347 100644
          imageRect = layer.bounds;
          imageRect.origin.x *= layer.contentsScale;
          imageRect.origin.y *= layer.contentsScale;
-@@ -1000,6 +1015,378 @@ - (BOOL) isOpaque
+@@ -797,7 +817,12 @@ - (void) completeText:(NSString*)text
+ 
+         macdrv_release_event(event);
+ 
+-        [self clearMarkedText];
++        /* The input method is committing here (insertText: or unmarkText), so only our copy of
++           the marked text is cleared. Telling the input context to discard its marked text from
++           inside its own callback made the Korean input method drop the consonant that starts the
++           next syllable: typing 한글 gave 한ㅡ (#104). */
++        [markedText deleteCharactersInRange:NSMakeRange(0, [markedText length])];
++        markedTextSelection = NSMakeRange(0, 0);
+     }
+ 
+     - (void) didAddSubview:(NSView*)subview
+@@ -831,7 +856,7 @@ - (void) setLayer:(CALayer*)newLayer
+     }
+ 
+     /*
+-     * ---------- NSTextInputClient methods ----------
++     * ---------- NSTextInput methods ----------
+      */
+     - (NSTextInputContext*) inputContext
+     {
+@@ -840,7 +865,7 @@ - (NSTextInputContext*) inputContext
+         return [super inputContext];
+     }
+ 
+-    - (void) insertText:(id)string replacementRange:(NSRange)replacementRange
++    - (void) insertText:(id)string
+     {
+         if ([string isKindOfClass:[NSAttributedString class]])
+             string = [string string];
+@@ -854,7 +879,7 @@ - (void) doCommandBySelector:(SEL)aSelector
+         [(WineWindow*)[self window] setCommandDone:TRUE];
+     }
+ 
+-    - (void) setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange
++    - (void) setMarkedText:(id)string selectedRange:(NSRange)selectedRange
+     {
+         if ([string isKindOfClass:[NSAttributedString class]])
+             string = [string string];
+@@ -864,12 +889,8 @@ - (void) setMarkedText:(id)string selectedRange:(NSRange)selectedRange replaceme
+             macdrv_event* event;
+             WineWindow* window = (WineWindow*)[self window];
+ 
+-            if (replacementRange.location == NSNotFound)
+-                replacementRange = NSMakeRange(0, [markedText length]);
+-
+-            [markedText replaceCharactersInRange:replacementRange withString:string];
++            [markedText replaceCharactersInRange:NSMakeRange(0, [markedText length]) withString:string];
+             markedTextSelection = selectedRange;
+-            markedTextSelection.location += replacementRange.location;
+ 
+             event = macdrv_create_event(IM_SET_TEXT, window);
+             event->im_set_text.himc = [window himc];
+@@ -909,14 +930,17 @@ - (BOOL) hasMarkedText
+         return [markedText length] > 0;
+     }
+ 
+-    - (NSAttributedString*) attributedSubstringForProposedRange:(NSRange)aRange actualRange:(NSRangePointer)actualRange
++    - (NSInteger) conversationIdentifier
++    {
++        return (NSInteger)self;
++    }
++
++    - (NSAttributedString*) attributedSubstringFromRange:(NSRange)aRange
+     {
+         if (aRange.location >= [markedText length])
+             return nil;
+ 
+         aRange = NSIntersectionRange(aRange, NSMakeRange(0, [markedText length]));
+-        if (actualRange)
+-            *actualRange = aRange;
+         return [markedText attributedSubstringFromRange:aRange];
+     }
+ 
+@@ -925,20 +949,28 @@ - (NSArray*) validAttributesForMarkedText
+         return [NSArray array];
+     }
+ 
+-    - (NSRect) firstRectForCharacterRange:(NSRange)aRange actualRange:(NSRangePointer)actualRange
++    - (NSRect) firstRectForCharacterRange:(NSRange)aRange
+     {
++        WineWindow* window = (WineWindow*)[self window];
++        CGRect rect;
+         NSRect ret;
+ 
+-        aRange = NSIntersectionRange(aRange, NSMakeRange(0, [markedText length]));
+-
+         pthread_mutex_lock(&ime_composition_rect_mutex);
+-        ret = NSRectFromCGRect(cgrect_mac_from_win(ime_composition_rect));
++        rect = ime_composition_rect;
+         pthread_mutex_unlock(&ime_composition_rect_mutex);
+ 
+-        [[WineApplicationController sharedController] flipRect:&ret];
++        /* Recall: under the fullscreen canvas the game's picture is scaled, and
++           letterboxed when its shape differs from the display's, so a place in
++           the game's screen coordinates is mapped to where it is shown. */
++        if ([window isKindOfClass:[WineWindow class]] && macdrv_v1_canvas_active(window))
++        {
++            CGPoint a = macdrv_v1_canvas_point(window, rect.origin, YES);
++            CGPoint b = macdrv_v1_canvas_point(window, CGPointMake(CGRectGetMaxX(rect), CGRectGetMaxY(rect)), YES);
++            rect = CGRectMake(a.x, a.y, b.x - a.x, b.y - a.y);
++        }
++        ret = NSRectFromCGRect(cgrect_mac_from_win(rect));
+ 
+-        if (actualRange)
+-            *actualRange = aRange;
++        [[WineApplicationController sharedController] flipRect:&ret];
+         return ret;
+     }
+ 
+@@ -1000,6 +1032,378 @@ - (BOOL) isOpaque
  @end
  
  
@@ -3194,7 +3320,7 @@ index 94fe12a..d0bf347 100644
  @implementation WineWindow
  
      static WineWindow* causing_becomeKeyWindow;
-@@ -1282,8 +1669,73 @@ - (void) postDidUnminimizeEvent
+@@ -1282,8 +1686,73 @@ - (void) postDidUnminimizeEvent
                                 forWindow:self];
  
          event = macdrv_create_event(WINDOW_DID_UNMINIMIZE, self);
@@ -3268,7 +3394,7 @@ index 94fe12a..d0bf347 100644
      }
  
      - (void) sendResizeStartQuery
-@@ -1339,9 +1791,49 @@ - (void) setMacDrvState:(const struct macdrv_window_state*)state
+@@ -1339,9 +1808,49 @@ - (void) setMacDrvState:(const struct macdrv_window_state*)state
              macdrv_event_mask discard = event_mask_for_type(WINDOW_DID_UNMINIMIZE);
  
              pendingMinimize = FALSE;
@@ -3319,7 +3445,7 @@ index 94fe12a..d0bf347 100644
                  {
                      if (([self styleMask] & NSWindowStyleMaskFullScreen) || stage_manager_enabled())
                      {
-@@ -1372,9 +1864,16 @@ - (void) setMacDrvState:(const struct macdrv_window_state*)state
+@@ -1372,9 +1881,16 @@ - (void) setMacDrvState:(const struct macdrv_window_state*)state
              }
              else if (!state->minimized && [self isMiniaturized])
              {
@@ -3339,7 +3465,7 @@ index 94fe12a..d0bf347 100644
              }
  
              if (discard)
-@@ -1915,17 +2414,19 @@ - (void) updateFullscreen
+@@ -1915,17 +2431,19 @@ - (void) updateFullscreen
      {
          NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
          BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) && screen_covered_by_rect(contentRect, [NSScreen screens]);
@@ -3361,7 +3487,7 @@ index 94fe12a..d0bf347 100644
      }
  
      - (void) setFrameAndWineFrame:(NSRect)frame
-@@ -2005,6 +2506,7 @@ - (void) setFrameFromWine:(NSRect)contentRect
+@@ -2005,6 +2523,7 @@ - (void) setFrameFromWine:(NSRect)contentRect
                  }
  
                  [self setFrameAndWineFrame:frame];
@@ -3369,7 +3495,7 @@ index 94fe12a..d0bf347 100644
                  if ([self preventResizing])
                  {
                      [self setContentMinSize:contentRect.size];
-@@ -2073,7 +2575,8 @@ - (void) checkTransparency
+@@ -2073,7 +2592,8 @@ - (void) checkTransparency
          {
              self.shapeChangedSinceLastDraw = TRUE;
              [[self contentView] setNeedsDisplay:YES];
@@ -3379,7 +3505,7 @@ index 94fe12a..d0bf347 100644
              [self setOpaque:YES];
          }
          else if ([self isOpaque] && self.needsTransparency)
-@@ -2135,6 +2638,20 @@ - (void) postKey:(uint16_t)keyCode
+@@ -2135,6 +2655,20 @@ - (void) postKey:(uint16_t)keyCode
          CGEventRef cgevent;
          WineApplicationController* controller = [WineApplicationController sharedController];
  
@@ -3400,7 +3526,7 @@ index 94fe12a..d0bf347 100644
          event = macdrv_create_event(pressed ? KEY_PRESS : KEY_RELEASE, self);
          event->key.keycode   = keyCode;
          event->key.modifiers = modifiers;
-@@ -2144,6 +2661,12 @@ - (void) postKey:(uint16_t)keyCode
+@@ -2144,6 +2678,12 @@ - (void) postKey:(uint16_t)keyCode
              controller.keyboardType = CGEventGetIntegerValueField(cgevent, kCGKeyboardEventKeyboardType);
  
          [queue postEvent:event];
@@ -3413,7 +3539,7 @@ index 94fe12a..d0bf347 100644
  
          macdrv_release_event(event);
  
-@@ -2216,6 +2739,53 @@ - (void) postWindowFrameChanged:(NSRect)frame fullscreen:(BOOL)isFullscreen resi
+@@ -2216,6 +2756,53 @@ - (void) postWindowFrameChanged:(NSRect)frame fullscreen:(BOOL)isFullscreen resi
          macdrv_release_event(event);
      }
  
@@ -3467,7 +3593,7 @@ index 94fe12a..d0bf347 100644
      - (void) updateForCursorClipping
      {
          [self adjustFeaturesForState];
-@@ -3037,6 +3607,8 @@ - (void)windowDidBecomeKey:(NSNotification *)notification
+@@ -3037,6 +3624,8 @@ - (void)windowDidBecomeKey:(NSNotification *)notification
  
          /* CrossOver Hack #18896: don't return here based on causing_becomeKeyWindow */
  
@@ -3476,7 +3602,7 @@ index 94fe12a..d0bf347 100644
          [controller windowGotFocus:self];
          macdrv_v1_canvas_focus(self, TRUE);
      }
-@@ -3078,6 +3650,7 @@ - (void)windowDidDeminiaturize:(NSNotification *)notification
+@@ -3078,6 +3667,7 @@ - (void)windowDidDeminiaturize:(NSNotification *)notification
  
          [self windowDidResize:notification];
          [self checkWineDisplayLink];
@@ -3484,7 +3610,7 @@ index 94fe12a..d0bf347 100644
      }
  
      - (void) windowDidEndLiveResize:(NSNotification *)notification
-@@ -3096,6 +3669,8 @@ - (void) windowDidEnterFullScreen:(NSNotification*)notification
+@@ -3096,6 +3686,8 @@ - (void) windowDidEnterFullScreen:(NSNotification*)notification
          enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
          macdrv_v1_canvas_layout(self);
          macdrv_v1_canvas_settled(self);
@@ -3493,7 +3619,7 @@ index 94fe12a..d0bf347 100644
          if (pendingOrderOut)
              [self doOrderOut];
      }
-@@ -3109,6 +3684,7 @@ - (void) windowDidExitFullScreen:(NSNotification*)notification
+@@ -3109,6 +3701,7 @@ - (void) windowDidExitFullScreen:(NSNotification*)notification
          macdrv_v1_canvas_settled(self);
          if (pendingOrderOut)
              [self doOrderOut];
@@ -3501,7 +3627,7 @@ index 94fe12a..d0bf347 100644
      }
  
      - (void) windowDidFailToEnterFullScreen:(NSWindow*)window
-@@ -3130,6 +3706,12 @@ - (void) windowDidFailToExitFullScreen:(NSWindow*)window
+@@ -3130,6 +3723,12 @@ - (void) windowDidFailToExitFullScreen:(NSWindow*)window
          [self windowDidResize:nil];
          if (pendingOrderOut)
              [self doOrderOut];
@@ -3514,7 +3640,7 @@ index 94fe12a..d0bf347 100644
      }
  
      - (void)windowDidMiniaturize:(NSNotification *)notification
-@@ -3631,7 +4213,11 @@ void macdrv_set_cocoa_window_frame(macdrv_window w, const CGRect* new_frame)
+@@ -3631,7 +4230,11 @@ void macdrv_set_cocoa_window_frame(macdrv_window w, const CGRect* new_frame)
      WineWindow* window = (WineWindow*)w;
  
      OnMainThread(^{
@@ -3527,7 +3653,7 @@ index 94fe12a..d0bf347 100644
          else [window setFrameFromWine:NSRectFromCGRect(cgrect_mac_from_win(*new_frame))];
      });
  }
-@@ -3914,6 +4500,7 @@ void macdrv_set_view_frame(macdrv_view v, CGRect rect)
+@@ -3914,6 +4517,7 @@ void macdrv_set_view_frame(macdrv_view v, CGRect rect)
          NSRect newFrame = NSRectFromCGRect(cgrect_mac_from_win(rect));
          NSRect oldFrame = [view frame];
  
@@ -3535,7 +3661,7 @@ index 94fe12a..d0bf347 100644
          if (!NSEqualRects(oldFrame, newFrame))
          {
              [[view superview] setNeedsDisplayInRect:oldFrame];
-@@ -3926,6 +4513,7 @@ void macdrv_set_view_frame(macdrv_view v, CGRect rect)
+@@ -3926,6 +4530,7 @@ void macdrv_set_view_frame(macdrv_view v, CGRect rect)
              [view setNeedsDisplay:YES];
              [view wine_setBackingSize:(int[2]){ 0 }];
              [(WineWindow*)[view window] updateForGLSubviews];
@@ -3543,7 +3669,30 @@ index 94fe12a..d0bf347 100644
          }
          macdrv_v1_canvas_layout((WineWindow *)view.window);
      });
-@@ -4188,6 +4776,7 @@ bool macdrv_ime_process_key(int keyc, unsigned int flags, int repeat, void *himc
+@@ -4163,6 +4768,22 @@ uint32_t macdrv_window_background_color(void)
+     return result;
+ }
+ 
++/***********************************************************************
++ *              set_input_method_window_level
++ *
++ * Recall: tell the input method how high the window is, so that its list of
++ * characters goes above it. NSTextInputClient has -windowLevel for that and
++ * NSTextInput nothing: without this the Chinese and Japanese lists were behind
++ * the full-screen game, which is raised above the menu bar (#104).
++ */
++static void set_input_method_window_level(WineWindow* window)
++{
++    TSMDocumentID document = TSMGetActiveDocument();
++    CGWindowLevel level = (CGWindowLevel)[window level];
++
++    if (document) TSMSetDocumentProperty(document, kTSMDocumentWindowLevelPropertyTag, sizeof(level), &level);
++}
++
+ /***********************************************************************
+  *              macdrv_ime_process_key
+  *
+@@ -4188,6 +4809,7 @@ bool macdrv_ime_process_key(int keyc, unsigned int flags, int repeat, void *himc
              NSUInteger localFlags = flags;
              CGEventRef c;
              NSEvent* event;
@@ -3551,13 +3700,14 @@ index 94fe12a..d0bf347 100644
  
              window.himc = himc;
              fix_device_modifiers_by_generic(&localFlags);
-@@ -4202,7 +4791,9 @@ bool macdrv_ime_process_key(int keyc, unsigned int flags, int repeat, void *himc
+@@ -4202,7 +4824,10 @@ bool macdrv_ime_process_key(int keyc, unsigned int flags, int repeat, void *himc
              CFRelease(c);
  
              window.commandDone = FALSE;
 -            ret = [[[window contentView] inputContext] handleEvent:event] && !window.commandDone;
 +            context = [[window contentView] inputContext];
 +            if ([NSTextInputContext currentInputContext] != context) [context activate];
++            set_input_method_window_level(window);
 +            ret = [context handleEvent:event] && !window.commandDone;
          }
          else
@@ -3657,10 +3807,108 @@ index 2663eb8..0be985b 100644
  
      for (i = 0; !modes_has_16bpp && i < count; i++)
 diff --git a/dlls/winemac.drv/event.c b/dlls/winemac.drv/event.c
-index d9ae30b..2d4a330 100644
+index d9ae30b..ebed780 100644
 --- a/dlls/winemac.drv/event.c
 +++ b/dlls/winemac.drv/event.c
-@@ -461,7 +461,7 @@ void macdrv_handle_event(const macdrv_event *event)
+@@ -38,6 +38,7 @@ WINE_DECLARE_DEBUG_CHANNEL(imm);
+ 
+ pthread_mutex_t ime_composition_rect_mutex = PTHREAD_MUTEX_INITIALIZER;
+ CGRect ime_composition_rect;
++static BOOL ime_composition_rect_set;  /* did the program give a place? guarded by the mutex */
+ 
+ /* return the name of an Mac event */
+ static const char *dbgstr_event(int type)
+@@ -295,6 +296,81 @@ static BOOL query_drag_drop_drag(macdrv_query *query)
+ }
+ 
+ 
++/***********************************************************************
++ *      get_default_composition_rect
++ *
++ * A place for the input method's window, from the input state of the calling
++ * thread: its caret, or else the bottom left corner of the client area of its
++ * focus window, or of its active window if nothing has focus.
++ */
++static BOOL get_default_composition_rect(CGRect *ret)
++{
++    GUITHREADINFO info = {.cbSize = sizeof(info)};
++    struct macdrv_win_data *data;
++    HWND hwnd, toplevel;
++    UINT dpi, raw_dpi;
++    CGFloat scale;
++    POINT origin;
++    RECT rect;
++
++    if (!NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info)) return FALSE;
++    if (!(hwnd = info.hwndCaret) && !(hwnd = info.hwndFocus) && !(hwnd = info.hwndActive)) return FALSE;
++    if (!(dpi = NtUserGetDpiForWindow(hwnd))) return FALSE;
++    if (!(raw_dpi = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI))) return FALSE;
++
++    if (info.hwndCaret) rect = info.rcCaret;
++    else
++    {
++        /* one pixel, so that the input method's window lines up with the corner */
++        if (!NtUserGetClientRect(hwnd, &rect, dpi)) return FALSE;
++        rect.top = rect.bottom - 1;
++        rect.right = rect.left + 1;
++    }
++
++    toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
++    NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&rect, 2, dpi);
++
++    if (!(data = get_win_data(toplevel))) return FALSE;  /* desktop, or a toplevel of another process */
++    origin.x = data->rects.client.left;
++    origin.y = data->rects.client.top;
++    release_win_data(data);
++
++    scale = (CGFloat)raw_dpi / dpi;
++    *ret = CGRectMake(origin.x + rect.left * scale, origin.y + rect.top * scale,
++                      (rect.right - rect.left) * scale, (rect.bottom - rect.top) * scale);
++    return TRUE;
++}
++
++
++/***********************************************************************
++ *      macdrv_update_default_composition_rect
++ *
++ * Recall: called before each key that goes to the input method, on the thread
++ * that has the keyboard focus, because Cocoa asks for the place on its main
++ * thread. The place of a program that positions its composition window is left
++ * alone. Without one, the input method was given an empty rectangle and showed
++ * its list of characters in the screen's corner or, for a view that takes text
++ * through NSTextInput, not at all (#104).
++ */
++void macdrv_update_default_composition_rect(void)
++{
++    CGRect rect;
++    BOOL set;
++
++    pthread_mutex_lock(&ime_composition_rect_mutex);
++    set = ime_composition_rect_set;
++    pthread_mutex_unlock(&ime_composition_rect_mutex);
++
++    if (set || !get_default_composition_rect(&rect)) return;
++
++    TRACE("rect %s\n", wine_dbgstr_cgrect(rect));
++
++    pthread_mutex_lock(&ime_composition_rect_mutex);
++    if (!ime_composition_rect_set) ime_composition_rect = rect;
++    pthread_mutex_unlock(&ime_composition_rect_mutex);
++}
++
++
+ /***********************************************************************
+  *      SetIMECompositionRect (MACDRV.@)
+  */
+@@ -303,6 +379,7 @@ BOOL macdrv_SetIMECompositionRect(HWND hwnd, RECT rect)
+     TRACE("hwnd %p, rect %s\n", hwnd, wine_dbgstr_rect(&rect));
+     pthread_mutex_lock(&ime_composition_rect_mutex);
+     ime_composition_rect = cgrect_from_rect(rect);
++    ime_composition_rect_set = TRUE;
+     pthread_mutex_unlock(&ime_composition_rect_mutex);
+     return TRUE;
+ }
+@@ -461,7 +538,7 @@ void macdrv_handle_event(const macdrv_event *event)
          macdrv_window_did_minimize(hwnd);
          break;
      case WINDOW_DID_UNMINIMIZE:
@@ -3764,7 +4012,7 @@ index 7342494..c031291 100644
      .dc_funcs.pSetDeviceGammaRamp = macdrv_SetDeviceGammaRamp,
      .dc_funcs.priority = GDI_PRIORITY_GRAPHICS_DRV,
 diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
-index 7b00fed..cbc4a07 100644
+index 7b00fed..a1eeb23 100644
 --- a/dlls/winemac.drv/keyboard.c
 +++ b/dlls/winemac.drv/keyboard.c
 @@ -900,7 +900,7 @@ void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data)
@@ -3818,11 +4066,27 @@ index 7b00fed..cbc4a07 100644
  }
  
  
+@@ -1309,6 +1319,7 @@ UINT macdrv_ImeProcessKey(HIMC himc, UINT wparam, UINT lparam, const BYTE *key_s
+     if (keyc >= ARRAY_SIZE(thread_data->keyc2vkey)) return 0;
+ 
+     TRACE("flags 0x%08x keyc 0x%04x\n", flags, keyc);
++    macdrv_update_default_composition_rect();
+     ret = (UINT)macdrv_ime_process_key(keyc, flags, repeat, himc);
+     NtUserMsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE | QS_SENDMESSAGE, 0);
+     TRACE("returning %u\n", ret);
 diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
-index 5735ff7..48ccc7b 100644
+index 5735ff7..15d0e56 100644
 --- a/dlls/winemac.drv/macdrv.h
 +++ b/dlls/winemac.drv/macdrv.h
-@@ -233,7 +233,7 @@ extern BOOL macdrv_SystemParametersInfo(UINT action, UINT int_param, void *ptr_p
+@@ -165,6 +165,7 @@ extern void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hin
+ extern void macdrv_UnregisterHotKey(HWND hwnd, UINT modifiers, UINT vkey);
+ extern SHORT macdrv_VkKeyScanEx(WCHAR wChar, HKL hkl);
+ extern UINT macdrv_ImeProcessKey(HIMC himc, UINT wparam, UINT lparam, const BYTE *state);
++extern void macdrv_update_default_composition_rect(void);
+ extern UINT macdrv_MapVirtualKeyEx(UINT wCode, UINT wMapType, HKL hkl);
+ extern INT macdrv_ToUnicodeEx(UINT virtKey, UINT scanCode, const BYTE *lpKeyState,
+                               LPWSTR bufW, int bufW_size, UINT flags, HKL hkl);
+@@ -233,7 +234,7 @@ extern BOOL macdrv_SystemParametersInfo(UINT action, UINT int_param, void *ptr_p
  extern void macdrv_window_maximize_requested(HWND hwnd);
  extern void macdrv_window_minimize_requested(HWND hwnd);
  extern void macdrv_window_did_minimize(HWND hwnd);

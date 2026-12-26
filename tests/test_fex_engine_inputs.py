@@ -45,6 +45,7 @@ class FexEngineInputs(unittest.TestCase):
         listed['patches/dxmt-fullscreen-query.patch'] = sources['dxmt']['fullscreen_query_patch_sha256']
         listed['patches/dxmt-encoder-hold.patch'] = sources['dxmt']['encoder_hold_patch_sha256']
         listed['patches/dxmt-staging-blocks.patch'] = sources['dxmt']['staging_blocks_patch_sha256']
+        listed['patches/dxmt-hookable-methods.patch'] = sources['dxmt']['hookable_methods_patch_sha256']
         self.assertEqual(listed, {'patches/' + name: digest for name, digest in build_fex_engine.PATCHES.items()})
         self.assertEqual((sources['fex']['url'], sources['fex']['commit'], sources['fex']['submodules']),
                          (build_fex_engine.FEX_URL, build_fex_engine.FEX_BASE, build_fex_engine.FEX_SUBMODULES))

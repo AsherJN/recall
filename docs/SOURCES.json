@@ -72,7 +72,7 @@
     },
     {
      "patch": "patches/wine-winemac-activation.patch",
-     "sha256": "c86c7c99707cbfba9adf9a8f34a1d9b896dd8ee0b4723a4a3184bee4a39325c5"
+     "sha256": "a81060684a99978e809d02a69c12b5ebdd22d327d944b5c8306236a14d1d9863"
     },
     {
      "patch": "patches/wine-audio-devices.patch",
@@ -212,7 +212,7 @@
   },
   {
    "path": "patches/wine-winemac-activation.patch",
-   "sha256": "c86c7c99707cbfba9adf9a8f34a1d9b896dd8ee0b4723a4a3184bee4a39325c5"
+   "sha256": "a81060684a99978e809d02a69c12b5ebdd22d327d944b5c8306236a14d1d9863"
   },
   {
    "path": "patches/wine-audio-devices.patch",
@@ -259,7 +259,8 @@
    "patches/dxmt-shader-list-growth.patch",
    "patches/dxmt-fullscreen-query.patch",
    "patches/dxmt-encoder-hold.patch",
-   "patches/dxmt-staging-blocks.patch"
+   "patches/dxmt-staging-blocks.patch",
+   "patches/dxmt-hookable-methods.patch"
   ]
  }
 }

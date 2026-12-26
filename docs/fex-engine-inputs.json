@@ -26,7 +26,7 @@
     },
     {
      "patch": "patches/wine12-recall.patch",
-     "sha256": "9ba72741527a998bb0b493b963d6751e0a3af25ef096ea8b80cd8205da2a0b47",
+     "sha256": "26aa7e76e9b59c2c96a4ae05110b2654c63fb00dc92fa0bac6294804508b192c",
      "applies_after": "patches/wine12-mac-port.patch",
      "license": "LGPL-2.1-or-later",
      "holds": "Recall's changes, and three pieces of CodeWeavers' CrossOver 26.3 Wine (LGPL), unchanged: the Xbox 360 controller driver, the Mac Edit menu and the Dock icon shape"
@@ -89,12 +89,13 @@
    "license": "LGPL-2.1-or-later",
    "directx_headers_commit": "9df86f2341616ef1888ae59919feaa6d4fad693d",
    "nvapi_headers_commit": "d08488fcc82eef313b0464db37d2955709691e94",
-   "patches": "the same DXMT patches as the Rosetta engine, in the same order (docs/public-sources.json), then patches/dxmt-arm64ec-build.patch, patches/dxmt-shader-list-growth.patch, patches/dxmt-fullscreen-query.patch, patches/dxmt-encoder-hold.patch and patches/dxmt-staging-blocks.patch",
+   "patches": "the same DXMT patches as the Rosetta engine, in the same order (docs/public-sources.json), then patches/dxmt-arm64ec-build.patch, patches/dxmt-shader-list-growth.patch, patches/dxmt-fullscreen-query.patch, patches/dxmt-encoder-hold.patch, patches/dxmt-staging-blocks.patch and patches/dxmt-hookable-methods.patch",
    "arm64ec_build_patch_sha256": "6cecc6287d1f9c472cdfd61be04e93254f2442032cade3239e49d306e1cd9cbb",
    "shader_list_growth_patch_sha256": "e9bb39eef1a292ff055ea04e096df74c00e9c168461e2c911e47b822626def36",
    "fullscreen_query_patch_sha256": "c6bd2ae1cff2060ba6042ea073e0a9ea7cc70e07e4cdb9760c2bf64fcc48479e",
    "encoder_hold_patch_sha256": "4d3756a925fb9203bfb1755337b9de73de30cf50040f617809e2bb4d6017325f",
-   "staging_blocks_patch_sha256": "58798c0a6b7440d21b72e2bc7ca5a6ec5422ae096912c082242b4a875b3fab9d"
+   "staging_blocks_patch_sha256": "58798c0a6b7440d21b72e2bc7ca5a6ec5422ae096912c082242b4a875b3fab9d",
+   "hookable_methods_patch_sha256": "ce332612330544ad17da78a37f2a7af654ba9278b6c5f2f52d01eb383bcc38e4"
   },
   "native_libraries": {
    "gmp-6.3.0.tar.xz": {

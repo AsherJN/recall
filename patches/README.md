@@ -309,6 +309,12 @@ patches above:
 - Korean and other input methods get each key after the window's input context
   is made the current one, so typing in the game's chat works (contributed by
   @sookcha);
+- the window takes text through `NSTextInput`, as Wine's own driver does, not
+  CrossOver's `NSTextInputClient`, and finishing a syllable no longer discards the
+  one the input method has just begun: Korean chat gave 한ㅡ or ㅎㅏㄴ글 for 한글
+  (#104). The input method is told how high the window is and where its text goes,
+  so the lists of Chinese and Japanese characters are above a fullscreen game and
+  beside the text;
 - a keyboard layout chosen in macOS while the game or Battle.net runs
   (Control-Space, the Globe key, the input menu) reaches it: the driver follows
   macOS's notice of a new selection, and checks again when the program becomes
@@ -474,8 +480,12 @@ does:
   entitlements for Developer ID signing; `WINE_LARGE_ADDRESS_APPS` and
   `WINE_APP_DPI` for Battle.net; the owner and permissions Battle.net's Agent
   expects on its folders; a font-handle check in `win32u` (issues #80 and #81);
-  Korean typing fixes; and no offer to download Mono or Gecko, which do not exist
-  for this Wine;
+  typing with an input method (#104): Windows programs see each Mac keyboard in its
+  own language, where all of them used to have the Mac's, so Overwatch's chat takes
+  Korean, Chinese and Japanese on a Mac in any language and its badge follows the
+  keyboard; a syllable in progress when the player switches keyboards is finished,
+  as on Windows, where it was sometimes lost; and no offer to download Mono or
+  Gecko, which do not exist for this Wine;
 - two fixes to Wine 12 itself on ARM64EC: an x64 exception hook is given the right
   exception record, and an exception whose unwinding makes no progress ends the
   program with a reason instead of hanging it;
@@ -548,13 +558,24 @@ Metal aborts the process because an encoder was released before it was ended:
 macOS then reports that Overwatch quit unexpectedly. Each encoder is now held
 from its creation to its end, so an early drain cannot release it.
 
-`dxmt-staging-blocks.patch` applies last. DXMT copies what a game uploads into
+`dxmt-staging-blocks.patch` applies next. DXMT copies what a game uploads into
 32 MB staging blocks and uses a block again only while it is under about 0.6 s
 old. Overwatch uploads about 40 MB a second in play, so a block took longer than
 that to fill: each was used once and freed, and every uploaded byte landed on a
 page that had never been touched. The blocks for uploads are now 2 MB and 4 MB,
 small enough to come round again while they are warm. A larger upload gets a
 block of its own size, as before.
+
+`dxmt-hookable-methods.patch` applies last, for this engine only. Overlays and
+anti-cheats hook Direct3D by writing an Intel jump over the first bytes of a
+method they find in an object's method table. In this engine DXMT's methods are
+ARM code, so the jump was read as ARM instructions and the game crashed at the
+method's next call: the Korean build of Overwatch hooks
+`IDXGIFactory::CreateSwapChain` and closed within seconds of starting (#104).
+Every COM method is now built as Windows on ARM builds its own hookable
+functions (`hybrid_patchable`). The method table holds a short x86-64 stub that
+does nothing but jump to the ARM code, a hook is written over the stub, and
+DXMT's own calls go through the stub too. Calls take as long as before.
 
 Apply each patch once, in this order, first using `git apply --check`.
 Do not combine them with historical candidate patch variants.

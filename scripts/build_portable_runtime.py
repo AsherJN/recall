@@ -77,7 +77,7 @@ V1_PATCHES = {
     'wine-server-registry-save.patch': '8f89556d5daff60c75ae60720ae5125c68021abc244a95df5f6352468323a1a3',
     'wine-ntdll-syscall-log.patch': 'cfccacd98a617d3c048b7c917d9e63ce04d4600642198879880478ca58a609fc',
     'wine-win32u-display-log.patch': '80274025293382aef5d3042e11cea71e855a3768589b3ef6f57a9f9a3e026613',
-    'wine-winemac-activation.patch': 'c86c7c99707cbfba9adf9a8f34a1d9b896dd8ee0b4723a4a3184bee4a39325c5',
+    'wine-winemac-activation.patch': 'a81060684a99978e809d02a69c12b5ebdd22d327d944b5c8306236a14d1d9863',
     'wine-audio-devices.patch': 'e806c6a22b73032b964720252c1851f35bf42a39935fcdee8b52757d9acd667b',
     'wine-service-security.patch': '964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25',
     'wine-winebus-xinput-any-pad.patch': '27ea571d0b9c3e1975adf48581265de1cbc4c81340cf8bdb4fed430cc6b32ecb',

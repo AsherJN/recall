@@ -94,8 +94,8 @@ with shaders compiled before.
 
 `tests/engines/run.py` checks both engines on one installation without a game: a new
 installation on one engine, a switch to the other and back, and after each step
-small Windows programs, the record a program leaves as it ends, text to speech and
-DLSS on MetalFX off-screen.
+small Windows programs, whether one can hook Direct3D as overlays and anti-cheats do,
+the record a program leaves as it ends, text to speech and DLSS on MetalFX off-screen.
 
 ## Existing development layout
 
@@ -341,6 +341,10 @@ Runtime `phase2-20261224.1` is `phase2-20261215.2` with Wine's speech built with
 (`scripts/build_wine_native.py speech`, then `scripts/derive_runtime.py --speech`): the 64-bit
 `winmm.dll`, `sapi.dll` and `msttsengine.dll` are replaced, and `msttsengine.so` and `recall-speech` are
 added, so Overwatch's text to speech has the Mac's voices.
+Runtime `phase2-20261226.1` is `phase2-20261224.1` with only the Mac driver replaced, built with
+the updated `patches/wine-winemac-activation.patch` (`scripts/build_wine_native.py winemac`, then
+`scripts/derive_runtime.py --native winemac`): Korean typed in the game's chat comes out whole, and
+the lists of Chinese and Japanese characters stand above a fullscreen game.
 
 Runtime `phase2-20261007.2` is `phase2-20261007.1` with only the Mac driver
 replaced (`scripts/build_wine_native.py winemac`, then `scripts/derive_runtime.py

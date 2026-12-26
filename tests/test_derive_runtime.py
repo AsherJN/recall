@@ -208,6 +208,11 @@ class DerivationChain(unittest.TestCase):
                     lambda: derive_runtime.chain_added('d', 'lib/y.so')):
             with self.assertRaisesRegex(ValueError, 'c holds the answer for lib/y.so'):
                 ask()
+        # Unless the record says it, as runtime.json does.
+        (derive_runtime.ARTIFACTS / 'c.tar.json').write_text(json.dumps(
+            {'version': 'c', 'derived_from': 'b', 'replaced': ['lib/y.so'], 'replacements': {'lib/y.so': {'patch': 'p'}}}))
+        self.assertEqual(derive_runtime.chain_replacement('d', 'lib/y.so'), {'patch': 'p'})
+        self.assertEqual(derive_runtime.chain_original('d', 'lib/y.so', 'p'), 'y0')
         # A record that names another runtime is not taken for this one's.
         (derive_runtime.ARTIFACTS / 'c.tar.json').write_text(json.dumps({'version': 'b', 'derived_from': 'b'}))
         with self.assertRaisesRegex(ValueError, 'names a different version'):
