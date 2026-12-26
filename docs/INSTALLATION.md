@@ -116,8 +116,7 @@ Battle.net for you.
 Updating from Recall 1.6.7 or earlier also moves Overwatch from Rosetta to Recall's new
 engine, FEX. The first start takes a little longer, and Battle.net may ask you to sign in
 again. Rosetta stays available in Settings › Advanced; if you ever go back to Recall
-1.6.7, switch to it first. Korean accounts linked to Nexon stay on Rosetta, or go back to
-it from Recall 2.0, until you choose an engine yourself.
+1.6.7, switch to it first.
 
 After a match, Recall prepares the shaders Overwatch used, so they load instantly
 next time. The main window shows how far along it is, and it keeps going if you

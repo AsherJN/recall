@@ -35,8 +35,7 @@ app shows a reminder on its home screen while it's on; turn it off when you're d
   need Rosetta. To try Apple's Rosetta instead, close Battle.net and choose Rosetta in
   Settings › Advanced › Engine. It takes about a minute; Overwatch, your settings and your
   shaders stay as they are, and Battle.net may ask you to sign in again. Please report what
-  went wrong on FEX. Korean accounts linked to Nexon start on Rosetta; choose FEX there to
-  switch.
+  went wrong on FEX.
 - **The game stops responding.** In the app, choose Settings › Advanced › Force Quit
   (or right-click the app in the Dock), then open Overwatch again.
 - **Overwatch won't start, or setup reports damaged files.** Choose Settings › Advanced ›
