@@ -94,14 +94,22 @@ def prepare_source(work):
     check=subprocess.run(['git','apply','--check',str(session_numbers)],cwd=source,capture_output=True)
     if check.returncode==0:run('git','apply',session_numbers,cwd=source)
     else:run('git','apply','--reverse','--check',session_numbers,cwd=source)
+    # d3d11.asyncPipelines: a draw whose pipeline is still compiling is skipped instead of holding
+    # the frame. Off unless the renderer profile sets it.
+    async_pipelines=ROOT/'patches/dxmt-async-pipelines.patch'
+    if hashlib.sha256(async_pipelines.read_bytes()).hexdigest()!='ce6f7ebe1c62d4bb386a24c9ff69ca68616223f44cd88819e3dd612eade90734':raise ValueError('Accepted async pipelines patch changed')
+    check=subprocess.run(['git','apply','--check',str(async_pipelines)],cwd=source,capture_output=True)
+    if check.returncode==0:run('git','apply',async_pipelines,cwd=source)
+    else:run('git','apply','--reverse','--check',async_pipelines,cwd=source)
     return source,{'patch':patch,'performance':performance,'portable':portable_patch,'metalfx':metalfx,'shader_pack':shader_pack,
-                   'gpu_errors':gpu_errors,'stream_output':stream_output,'session_numbers':session_numbers}
+                   'gpu_errors':gpu_errors,'stream_output':stream_output,'session_numbers':session_numbers,
+                   'async_pipelines':async_pipelines}
 
 
 def build(work,tools,jobs,signing=SIGNING):
     if not (signing/sign_pe.KEY).is_file():raise ValueError(f'No signing certificate in {signing} (scripts/sign_pe.py create-certificate)')
     source,patches=prepare_source(work);builddir=work/'dxmt-build';install=work/'dxmt-install'
-    patch,performance,portable_patch,metalfx,shader_pack,gpu_errors,stream_output,session_numbers=(patches[k] for k in ('patch','performance','portable','metalfx','shader_pack','gpu_errors','stream_output','session_numbers'))
+    patch,performance,portable_patch,metalfx,shader_pack,gpu_errors,stream_output,session_numbers,async_pipelines=(patches[k] for k in ('patch','performance','portable','metalfx','shader_pack','gpu_errors','stream_output','session_numbers','async_pipelines'))
     wrapper=source/'portable_metal.py'
     shutil.copy2(ROOT/'scripts/portable_metal.py',wrapper);wrapper.chmod(0o755)
     env=os.environ.copy();env.pop('DESTDIR',None)
@@ -129,6 +137,7 @@ def build(work,tools,jobs,signing=SIGNING):
         'gpu_errors_patch_sha256':hashlib.sha256(gpu_errors.read_bytes()).hexdigest(),
         'stream_output_patch_sha256':hashlib.sha256(stream_output.read_bytes()).hexdigest(),
         'session_numbers_patch_sha256':hashlib.sha256(session_numbers.read_bytes()).hexdigest(),
+        'async_pipelines_patch_sha256':hashlib.sha256(async_pipelines.read_bytes()).hexdigest(),
         'nvngx_certificate_sha256':hashlib.sha256((signing/sign_pe.LEAF).read_bytes()).hexdigest(),
         'portable_metal_patch_sha256':hashlib.sha256(portable_patch.read_bytes()).hexdigest(),
         'portable_metal_wrapper_sha256':hashlib.sha256(wrapper.read_bytes()).hexdigest(),
