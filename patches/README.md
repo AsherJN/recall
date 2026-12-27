@@ -111,6 +111,15 @@ queue, and as the game closes. A gap of two seconds or more counts as a pause an
 stays out of the frame rate. Recall reads the file after the game closes for its
 list of sessions. Nothing is sent anywhere.
 
+`dxmt-async-pipelines.patch` is an optional change to the same DXMT commit,
+after the patches above. It is off unless the renderer profile sets
+`d3d11.asyncPipelines = True`. With it on, a draw whose pipeline is still being
+compiled is skipped for that frame instead of blocking the game thread in
+`GetPipeline`; a draw that needs an occlusion query still waits. Compute
+pipelines start compiling when their shader is created. On a MacBook Air M4 (16 GB), FEX, 60 FPS cap, pipeline
+hitches over 100 ms went from 7.6 to 2.0 per minute, with the average frame rate
+unchanged (issue #102).
+
 ## Wine
 
 These apply to the `sources/wine` subtree of the

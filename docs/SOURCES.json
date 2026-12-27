@@ -44,6 +44,11 @@
      "patch": "patches/dxmt-session-numbers.patch",
      "sha256": "5d424b93621c0fbabfa12fcf3c21ea418d5b96da261215cc8b5a66a115b8f576",
      "applies_after": "patches/dxmt-stream-output.patch"
+    },
+    {
+     "patch": "patches/dxmt-async-pipelines.patch",
+     "sha256": "ce6f7ebe1c62d4bb386a24c9ff69ca68616223f44cd88819e3dd612eade90734",
+     "applies_after": "patches/dxmt-session-numbers.patch"
     }
    ],
    "nvapi_headers_commit": "d08488fcc82eef313b0464db37d2955709691e94",
@@ -193,6 +198,10 @@
   {
    "path": "patches/dxmt-shader-pack.patch",
    "sha256": "45a9baa8cfc1c1b666e72a3754e7ac5ca870f71f9ecfbfd316306881ab1578d3"
+  },
+  {
+   "path": "patches/dxmt-async-pipelines.patch",
+   "sha256": "ce6f7ebe1c62d4bb386a24c9ff69ca68616223f44cd88819e3dd612eade90734"
   },
   {
    "path": "patches/wine-portable-directory-boolean.patch",

@@ -1,0 +1,141 @@
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -117,2 +117,41 @@ to_metal_primitive_type(D3D11_PRIMITIVE_TOPOLOGY topo, WMTPrimitiveType& primiti
+ 
++/**
++d3d11.asyncPipelines: draw nothing with a pipeline that is still compiling instead of
++holding the frame. Off unless the profile turns it on.
++*/
++inline bool
++AsyncPipelinesEnabled() {
++  static const bool enabled = Config::getInstance().getOption<bool>("d3d11.asyncPipelines", false);
++  return enabled;
++}
++
++inline void
++SetGraphicsPipeline(ArgumentEncodingContext &enc, MTLCompiledGraphicsPipeline *pso) {
++  auto encoder = enc.currentRenderEncoder();
++  encoder->pending_pipeline = nullptr;
++  MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
++  pso->GetPipeline(&GraphicsPipeline); // may block
++  if (!GraphicsPipeline.PipelineState)
++    return;
++  auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
++  cmd.type = WMTRenderCommandSetPSO;
++  cmd.pso = GraphicsPipeline.PipelineState;
++  encoder->last_pso = GraphicsPipeline.PipelineState;
++}
++
++/**
++Whether an ordinary draw can be encoded now. A pipeline that finished since it was bound is
++set here. An occlusion query counts what its draws cover, so inside one the draw waits.
++*/
++inline bool
++ResolvePendingPipeline(ArgumentEncodingContext &enc) {
++  auto pso = static_cast<MTLCompiledGraphicsPipeline *>(enc.currentRenderEncoder()->pending_pipeline);
++  if (likely(!pso))
++    return true;
++  if (!pso->GetIsDone() && !enc.hasActiveVisibilityQuery())
++    return false;
++  SetGraphicsPipeline(enc, pso);
++  return true;
++}
++
+ inline WMTPrimitiveTopologyClass
+@@ -1300,2 +1339,4 @@ public:
+     EmitOP([Primitive, StartVertexLocation, VertexCount](ArgumentEncodingContext& enc) {
++      if (!ResolvePendingPipeline(enc))
++        return;
+       enc.bumpVisibilityResultOffset();
+@@ -1338,2 +1379,4 @@ public:
+     EmitOP([IndexType, IndexBufferOffset, Primitive, IndexCount, BaseVertexLocation](ArgumentEncodingContext &enc) {
++      if (!ResolvePendingPipeline(enc))
++        return;
+       enc.bumpVisibilityResultOffset();
+@@ -1381,2 +1424,4 @@ public:
+           StartInstanceLocation](ArgumentEncodingContext &enc) {
++      if (!ResolvePendingPipeline(enc))
++        return;
+       enc.bumpVisibilityResultOffset();
+@@ -1428,2 +1473,4 @@ public:
+           IndexCountPerInstance](ArgumentEncodingContext &enc) {
++      if (!ResolvePendingPipeline(enc))
++        return;
+       enc.bumpVisibilityResultOffset();
+@@ -1625,2 +1672,4 @@ public:
+         );
++        if (!ResolvePendingPipeline(enc))
++          return;
+         enc.bumpVisibilityResultOffset();
+@@ -1663,2 +1712,4 @@ public:
+         );
++        if (!ResolvePendingPipeline(enc))
++          return;
+         enc.bumpVisibilityResultOffset();
+@@ -4812,2 +4863,3 @@ public:
+       render_encoder->use_tessellation = 1;
++      render_encoder->pending_pipeline = nullptr;
+       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
+@@ -4860,2 +4912,3 @@ public:
+       render_encoder->use_geometry = 1;
++      render_encoder->pending_pipeline = nullptr;
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+@@ -4915,11 +4968,15 @@ public:
+     device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
+-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+-      MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+-      pso->GetPipeline(&GraphicsPipeline); // may block
+-      if (!GraphicsPipeline.PipelineState)
++    // Only draws the game repeats every frame may be left out: a pass with a depth buffer. A
++    // draw into a texture that is made once, one with stream output, and one whose shaders
++    // write buffers or textures always wait, or what they make would stay missing.
++    const bool may_skip = AsyncPipelinesEnabled() && pipelineDesc.PixelShader && !pipelineDesc.SOLayout &&
++                          pipelineDesc.DepthStencilFormat != WMTPixelFormatInvalid &&
++                          !pipelineDesc.PixelShader->reflection().UAVSlotMask &&
++                          !pipelineDesc.VertexShader->reflection().UAVSlotMask;
++    EmitST([pso = std::move(pipeline), may_skip](ArgumentEncodingContext& enc) {
++      if (may_skip && !pso->GetIsDone()) {
++        enc.currentRenderEncoder()->pending_pipeline = pso;
+         return;
+-      auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+-      cmd.type = WMTRenderCommandSetPSO;
+-      cmd.pso = GraphicsPipeline.PipelineState;
+-      enc.currentRenderEncoder()->last_pso = GraphicsPipeline.PipelineState;
++      }
++      SetGraphicsPipeline(enc, pso);
+     });
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -334,2 +334,4 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+       Config::getInstance().getOption<bool>("d3d11.releaseShaderIR", true);
++  const bool async_pipelines_ =
++      Config::getInstance().getOption<bool>("d3d11.asyncPipelines", false);
+ 
+@@ -545,2 +547,9 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     }
++    // Every dispatch waits for its pipeline, so with d3d11.asyncPipelines it starts to compile
++    // here, when the game creates the shader, rather than at the first dispatch.
++    if (async_pipelines_) {
++      MTL_COMPUTE_PIPELINE_DESC desc{managed_shader};
++      MTLCompiledComputePipeline *pipeline;
++      GetComputePipeline(&desc, &pipeline);
++    }
+     *ppShader =
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -218,2 +218,5 @@ struct RenderEncoderData : EncoderData {
+   WMT::RenderPipelineState last_pso = {};
++  // The graphics pipeline of the current draws while it still compiles
++  // (d3d11.asyncPipelines), owned by the pipeline cache; null otherwise.
++  void *pending_pipeline = nullptr;
+ };
+@@ -794,2 +797,6 @@ public:
+   void bumpVisibilityResultOffset();
++  bool
++  hasActiveVisibilityQuery() const {
++    return active_visibility_query_count_ != 0;
++  }
+   void beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
