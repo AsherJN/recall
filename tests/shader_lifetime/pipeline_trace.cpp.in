@@ -40,16 +40,60 @@ struct Metal {
   int newComputePipelineState(int, int &) { ++calls; return fail ? 0 : 42; }
 };
 struct Device { Metal metal; Metal &GetMTLDevice() { return metal; } };
+enum { WMTRenderCommandSetPSO = 1 };
+struct wmtcmd_render_setpso { int type = 0, pso = 0; };
+struct ArgumentEncodingContext {
+  int last_pso = 0, commands = 0;
+  wmtcmd_render_setpso command;
+  struct {
+    bool eligible = true;
+    int binds = 0, variant = 0;
+    void bind(ArgumentEncodingContext &enc, wmtcmd_render_setpso &cmd, int variant) {
+      check(&cmd == &enc.command && cmd.type == WMTRenderCommandSetPSO && cmd.pso == enc.last_pso,
+            "binding did not record the emitted graphics pipeline");
+      this->variant = variant;
+      ++binds;
+    }
+  } trim;
+  ArgumentEncodingContext *currentRenderEncoder() { return this; }
+  template<class T> T &encodeRenderCommand() { ++commands; return command; }
+};
 static dxmt::mutex ts_global_mutex;
 struct Fixture {
   Device device;
   Device *device_ = &device;
   Ready ready_;
+  int trim_ = 0;
   int state_ = 0, state_mesh_ = 0, state_rasterization_ = 0;
   struct { unsigned NumOutputElement = 7, ThreadsPerPatch = 3; } hull_reflection;
   const uint64_t trace_id_ = nextPipelineTraceId();
 };
 @PIPELINE_CLASSES@
+
+template<class Pipeline>
+static auto get_pipeline(Pipeline &pipeline) {
+  typename Pipeline::Output result;
+  if constexpr (requires(ArgumentEncodingContext &enc) { pipeline.Bind(enc); }) {
+    ArgumentEncodingContext enc;
+    enc.last_pso = 17;
+    pipeline.Bind(enc);
+    if (!enc.commands) {
+      check(!enc.trim.eligible && !enc.trim.binds && enc.last_pso == 17,
+            "failed graphics pipeline changed the last binding or left trimming enabled");
+      result.state = 0;
+    } else {
+      check(enc.commands == 1 && enc.command.type == WMTRenderCommandSetPSO && enc.command.pso == enc.last_pso,
+            "graphics command missing, incorrect or duplicated");
+      if (pipeline.trim_)
+        check(enc.trim.eligible && enc.trim.binds == 1 && enc.trim.variant == pipeline.trim_,
+              "graphics command lost its optional pipeline");
+      result.state = enc.last_pso;
+    }
+  } else {
+    pipeline.GetPipeline(&result);
+  }
+  return result;
+}
 
 template<class Pipeline>
 static void test_pipeline() {
@@ -58,21 +102,21 @@ static void test_pipeline() {
     pipeline.device.metal.fail = failure;
     pipeline.SetIsDone(false);
     check(!pipeline.GetIsDone(), "false scheduler update completed task");
-    typename Pipeline::Output result;
     std::thread producer([&] {
       while (!pipeline.ready_.entered.load()) std::this_thread::yield();
       pipeline.create();
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
       pipeline.SetIsDone(true);
     });
-    pipeline.GetPipeline(&result);
+    auto result = get_pipeline(pipeline);
     check(result.state == (failure ? 0 : 42), "wait failed to acquire pipeline result");
     producer.join();
     check(pipeline.device.metal.calls == 1, "instrumentation duplicated Metal creation");
     check(pipeline.GetIsDone(), "scheduler cannot observe completion");
     pipeline.SetIsDone(false);
     check(pipeline.GetIsDone(), "false scheduler update reset one-shot completion");
-    pipeline.GetPipeline(&result); // Ready path must not produce another wait row.
+    pipeline.trim_ = 7;
+    result = get_pipeline(pipeline);
     check(result.state == (failure ? 0 : 42), "ready path changed returned pipeline");
     check((pipeline.ready_.wait() > 0) == ShaderTraceSink::instance().enabled(),
           "publication timing did not follow enabled tracing");

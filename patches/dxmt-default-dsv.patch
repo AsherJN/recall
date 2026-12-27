@@ -1,0 +1,14 @@
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 2744382..bff51ae 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -200,7 +200,8 @@ public:
+ 
+   HRESULT STDMETHODCALLTYPE CreateDepthStencilView(const D3D11_DEPTH_STENCIL_VIEW_DESC *pDesc,
+                                  ID3D11DepthStencilView **ppView) override {
+-    D3D11_DEPTH_STENCIL_VIEW_DESC finalDesc;
++    // The descriptor helper skips Flags for a default view. D3D11 requires a writable view.
++    D3D11_DEPTH_STENCIL_VIEW_DESC finalDesc{};
+     if (FAILED(ExtractEntireResourceViewDescription(&this->desc, pDesc,
+                                                     &finalDesc))) {
+       return E_INVALIDARG;
