@@ -55,7 +55,7 @@ INPUTS = {
 }
 PATCHES = {
     'wine12-mac-port.patch': 'faf3e6fed2f4800322f933b2dcd8df3324685c0bdfd1c4f0980d05f244512430',
-    'wine12-recall.patch': '26aa7e76e9b59c2c96a4ae05110b2654c63fb00dc92fa0bac6294804508b192c',
+    'wine12-recall.patch': 'acf97bc2a4e5265d4c82ec1df504d390ddcf95b116d5db9c8ffb0a843b4bb67d',
     'wine-text-to-speech.patch': '31e32b40cb2adf1f96c832bff6ceda257fc886589f23992005cf430786073616',
     'fex-mac-port.patch': '9e93ad967fc93b53f5a23396828c1321ed53083cd62dbdbb4eb2cfd0548a09cd',
     'fex-recall.patch': '0b165f2307402341cf7f0332f25caaad312e5a4f776609365589f8762a959155',

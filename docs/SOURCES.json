@@ -93,7 +93,7 @@
     },
     {
      "patch": "patches/wine-winebus-xinput-any-pad.patch",
-     "sha256": "27ea571d0b9c3e1975adf48581265de1cbc4c81340cf8bdb4fed430cc6b32ecb"
+     "sha256": "95ea236014687f233ce30081580d54ff7990cc2a2e749f6d876605d9af4de9c5"
     },
     {
      "patch": "patches/wine-xinput-hotplug-check.patch",
@@ -237,7 +237,7 @@
   },
   {
    "path": "patches/wine-winebus-xinput-any-pad.patch",
-   "sha256": "27ea571d0b9c3e1975adf48581265de1cbc4c81340cf8bdb4fed430cc6b32ecb"
+   "sha256": "95ea236014687f233ce30081580d54ff7990cc2a2e749f6d876605d9af4de9c5"
   },
   {
    "path": "patches/wine-xinput-hotplug-check.patch",
