@@ -215,6 +215,61 @@ static NSString *nextRefresh(NSMutableDictionary *s, NSArray *current, DisplayMo
     NSString *rate=screen ? rates[screen] : chosen ? game : nil;
     return displayModeValue(key,rate) ? rate : displayRefresh() ?: candidateLaunchPreferences()[key];
 }
+static NSMutableArray *renderSection(NSString *path,NSString **text,NSString **separator,NSInteger *first,NSInteger *last) {
+    if([[fm attributesOfItemAtPath:path error:nil][NSFileSize] unsignedLongLongValue]>(1ULL<<20))fail(@"invalid_game_settings");
+    NSString *original=[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if(!original)fail(@"invalid_game_settings");
+    NSString *newline=[original containsString:@"\r\n"]?@"\r\n":@"\n";
+    NSMutableArray *lines=[[original componentsSeparatedByString:newline] mutableCopy];
+    NSInteger start=-1,end=lines.count;
+    for(NSUInteger i=0;i<lines.count;i++) {
+        NSString *line=[lines[i] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if([line isEqual:@"[Render.13]"]) {if(start>=0)fail(@"invalid_game_settings");start=i+1;}
+        else if(start>=0 && end==(NSInteger)lines.count && [line hasPrefix:@"["])end=i;
+    }
+    if(start<0)fail(@"invalid_game_settings");
+    *text=original;*separator=newline;*first=start;*last=end;
+    return lines;
+}
+static void saveRenderValues(NSString *path,NSString *original,NSString *newline,NSMutableArray *lines,
+                             NSInteger start,NSInteger end,NSDictionary *values,BOOL seed,BOOL restore) {
+    for(NSString *key in [[values allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        NSInteger index=-1;
+        for(NSInteger i=start;i<end;i++) {
+            NSString *left=[[lines[i] componentsSeparatedByString:@"="][0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if([left isEqual:key]){if(index>=0)fail(@"invalid_game_settings");index=i;}
+        }
+        NSString *line=[NSString stringWithFormat:@"%@ = \"%@\"",key,values[key]];
+        if(index>=0)lines[index]=line;else[lines insertObject:line atIndex:end++];
+    }
+    NSString *updated=[lines componentsJoinedByString:newline];
+    if(![updated isEqual:original]) {
+        mkdirs(join(root,@"settings-backup"));
+        NSString *baselineBackup=join(root,@"settings-backup/before-candidate-baseline.ini");
+        if(seed && ![fm fileExistsAtPath:baselineBackup] && ![original writeToFile:baselineBackup atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"settings_backup_failed");
+        if(restore && ![original writeToFile:join(root,@"settings-backup/before-candidate-restore.ini") atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"settings_backup_failed");
+        if(![original writeToFile:join(root,@"settings-backup/before-display-change.ini") atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"settings_backup_failed");
+        if(![updated writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"settings_write_failed");
+    }
+}
+// A mode change leaves the resolution, window geometry and per-display memory alone.
+static void chooseDisplayMode(NSString *mode) {
+    NSString *number=@{@"fullscreen":@"0",@"borderless":@"1",@"windowed":@"2"}[mode ?: @""];
+    if(!number)fail(@"invalid_arguments");
+    if(sessionProcesses().count)fail(@"close_game_before_maintenance");
+    NSString *path=settingsPath();
+    if(!path)fail(@"invalid_game_settings");
+    NSString *original,*newline;NSInteger start,end;
+    NSMutableArray *lines=renderSection(path,&original,&newline,&start,&end);
+    NSDictionary *changes=@{@"WindowMode":number,@"WindowedFullscreen":[number isEqual:@"1"] ? @"1" : @"0"};
+    saveRenderValues(path,original,newline,lines,start,end,changes,NO,NO);
+    NSMutableDictionary *s=state();
+    NSMutableDictionary *saved=[s[@"display_mode"] isKindOfClass:NSDictionary.class] ? [s[@"display_mode"] mutableCopy] : [NSMutableDictionary dictionary];
+    [saved addEntriesFromDictionary:changes];
+    s[@"display_mode"]=saved;
+    writeJSON(s,join(root,@"state.json"));
+    event(@"display_mode_saved",@{@"mode":mode});
+}
 /* Saves the chosen resolution and writes the game's display settings. The game gets
  * gameWidth x gameHeight: the chosen size, or at launch the largest of the same shape
  * that fits the main display (fittedResolution). The display mode comes from modeSource. */
@@ -241,18 +296,8 @@ static void configurePreferences(NSInteger width, NSInteger height, NSInteger ga
     }
     NSDictionary *modeWritten=nil;NSString *refreshWritten=nil;NSMutableDictionary *refreshState=state();
     if(path) {
-        if([[fm attributesOfItemAtPath:path error:nil][NSFileSize] unsignedLongLongValue]>(1ULL<<20))fail(@"invalid_game_settings");
-        NSString *original=[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-        if(!original)fail(@"invalid_game_settings");
-        NSString *newline=[original containsString:@"\r\n"]?@"\r\n":@"\n";
-        NSMutableArray *lines=[[original componentsSeparatedByString:newline] mutableCopy];
-        NSInteger start=-1,end=lines.count;
-        for(NSUInteger i=0;i<lines.count;i++) {
-            NSString *line=[lines[i] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if([line isEqual:@"[Render.13]"]) {if(start>=0)fail(@"invalid_game_settings");start=i+1;}
-            else if(start>=0 && end==(NSInteger)lines.count && [line hasPrefix:@"["])end=i;
-        }
-        if(start<0)fail(@"invalid_game_settings");
+        NSString *original,*newline;NSInteger start,end;
+        NSMutableArray *lines=renderSection(path,&original,&newline,&start,&end);
         NSMutableDictionary *values=[candidateLaunchPreferences() mutableCopy];
         NSString *gameW=[NSString stringWithFormat:@"%ld",(long)gameWidth],*gameH=[NSString stringWithFormat:@"%ld",(long)gameHeight];
         values[@"FullScreenWidth"]=gameW;values[@"WindowedWidth"]=gameW;
@@ -280,24 +325,7 @@ static void configurePreferences(NSInteger width, NSInteger height, NSInteger ga
             }
             if(restore || !present)values[key]=[key isEqual:@"WindowedRefresh"] ? refreshWritten : candidateBaselinePreferences()[key];
         }
-        for(NSString *key in [[values allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
-            NSInteger index=-1;
-            for(NSInteger i=start;i<end;i++) {
-                NSString *left=[[lines[i] componentsSeparatedByString:@"="][0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-                if([left isEqual:key]){if(index>=0)fail(@"invalid_game_settings");index=i;}
-            }
-            NSString *line=[NSString stringWithFormat:@"%@ = \"%@\"",key,values[key]];
-            if(index>=0)lines[index]=line;else[lines insertObject:line atIndex:end++];
-        }
-        NSString *updated=[lines componentsJoinedByString:newline];
-        if(![updated isEqual:original]) {
-            mkdirs(join(root,@"settings-backup"));
-            NSString *baselineBackup=join(root,@"settings-backup/before-candidate-baseline.ini");
-            if(seed && ![fm fileExistsAtPath:baselineBackup] && ![original writeToFile:baselineBackup atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"settings_backup_failed");
-            if(restore && ![original writeToFile:join(root,@"settings-backup/before-candidate-restore.ini") atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"settings_backup_failed");
-            if(![original writeToFile:join(root,@"settings-backup/before-display-change.ini") atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"settings_backup_failed");
-            if(![updated writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"settings_write_failed");
-        }
+        saveRenderValues(path,original,newline,lines,start,end,values,seed,restore);
     }
     NSMutableDictionary *s=state();s[@"display_width"]=@(width);s[@"display_height"]=@(height);s[@"display_pending"]=@(!path);
     if(modeWritten)s[@"display_mode"]=modeWritten;

@@ -364,6 +364,15 @@ struct SettingsSheet:View {
     private var display:some View {
         LauncherPanel(inset:16) {
             VStack(alignment:.leading,spacing:12) {
+                if let mode=model.displayMode {
+                    Picker(L("Display mode"),selection:Binding(get:{ mode },set:{ model.chooseDisplayMode($0) })) {
+                        Text(L("Fullscreen")).tag(AppModel.DisplayMode.fullscreen)
+                        Text(L("Borderless")).tag(AppModel.DisplayMode.borderless)
+                        Text(L("Windowed")).tag(AppModel.DisplayMode.windowed)
+                    }.pickerStyle(.segmented).disabled(model.busy || model.running != nil)
+                    if let running=model.running { closeFirst(running,several:false) }
+                    Divider()
+                }
                 HStack(alignment:.center,spacing:12) {
                     VStack(alignment:.leading,spacing:2) {
                         Text(L("Fullscreen resolution")).font(LauncherStyle.font(14,.semibold))

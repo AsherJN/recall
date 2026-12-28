@@ -1369,6 +1369,13 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             // The resolution Overwatch opens at next on the main display.
             NSInteger width,height;NSString *source;nextResolution(&width,&height,&source,NO);
             NSMutableDictionary *next=[@{@"width":@(width),@"height":@(height),@"from_game":@([source isEqual:@"game"]),@"per_display":@(displayMemory(state()))} mutableCopy];
+            NSArray *lines=gameSettingsLines();
+            if(lines) {
+                NSString *number=gameSetting(lines,@"[Render.13]",@"WindowMode");
+                NSDictionary *saved=state()[@"display_mode"];
+                if([source isEqual:@"game_reset"])number=[saved isKindOfClass:NSDictionary.class] ? saved[@"WindowMode"] : nil;
+                next[@"mode"]=displayModeName(@{@"WindowMode":number ?: @"0"});
+            }
             if(mainScreen())next[@"screen"]=mainScreen();
             // Where Battle.net is, relative to the data folder (the app shows its icon).
             NSString *client=clientPath();
@@ -1404,6 +1411,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             // Settings) puts Overwatch back in Fullscreen.
             configureDisplay(width.integerValue,height.integerValue,[options[@"reset"] isEqual:@"1"] ? DisplayModeReset : DisplayModeResized);
         }
+        else if([command isEqual:@"display-mode"])chooseDisplayMode(options[@"mode"]);
         else if([command isEqual:@"display-memory"]) {
             // Settings › Remember a resolution for each display.
             NSString *enabled=options[@"enabled"];

@@ -519,6 +519,8 @@ final class AppModel {
     var busy=false { didSet { if oldValue && !busy { offerUpdate() } } }
     var stage=""
     var failure=SetupFailure(code:"")
+    enum DisplayMode:String { case fullscreen, borderless, windowed }
+    var displayMode:DisplayMode?
     var resolution=DisplayResolution.standard
     var report=""
     var notice="" { didSet { if notice != oldValue { noticeTopic=nil } } }
@@ -678,6 +680,7 @@ final class AppModel {
         if let available=try? root.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,available>0 {
             freeBytes=max(freeBytes,UInt64(available))
         }
+        displayMode=((status["display_next"] as? [String:Any])?["mode"] as? String).flatMap(DisplayMode.init(rawValue:))
         // The resolution Overwatch opens at next: the last one chosen, here or in the game.
         if let next=status["display_next"] as? [String:Any],let width=next["width"] as? Int,let height=next["height"] as? Int {
             resolution=DisplayResolution(width:width,height:height)
@@ -1561,6 +1564,21 @@ final class AppModel {
     /// The launching screen's Cancel.
     func cancelLaunch() { guard canCancel && screen == .launching else { return };closeOnStop=true;cancel() }
     func cancel() { guard canCancel else { return };if screen == .launching { stopLaunchWait=true;canCancel=false;service.cancel();return };paused=true;canCancel=false;stage=L("Pausing safely");service.cancel() }
+    func chooseDisplayMode(_ mode:DisplayMode) {
+        guard mode != displayMode, !busy, running == nil else { return }
+        guard !isPreview else { displayMode=mode;return }
+        busy=true
+        Task {
+            defer { busy=false }
+            do {
+                _ = try await service.run("display-mode",["--mode",mode.rawValue])
+                displayMode=mode
+            } catch {
+                notice=(error as? SetupFailure ?? SetupFailure(code:"unexpected_setup_error")).message
+                try? await refresh()
+            }
+        }
+    }
     /// Settings saves a resolution as soon as it is chosen. The worker records it and
     /// writes it into the game's settings, where a choice made in Overwatch's Video
     /// settings goes too; the latest of the two is what the next launch uses.
@@ -1677,7 +1695,7 @@ final class AppModel {
     /// setting written again. Graphics quality and FPS are kept. Overwatch must be closed.
     func resetDisplay() {
         let initial=DisplayResolution.initial(for:MainDisplay.current)
-        guard !isPreview else { resolution=initial;notice=L("Display settings reset.");return }
+        guard !isPreview else { resolution=initial;displayMode = .fullscreen;notice=L("Display settings reset.");return }
         displaySave?.cancel()
         displaySave=Task {
             while busy { try? await Task.sleep(for:.milliseconds(200)) }
@@ -1685,7 +1703,7 @@ final class AppModel {
             defer { busy=false }
             do {
                 _ = try await service.run("display",["--width",String(initial.width),"--height",String(initial.height),"--reset","1"])
-                resolution=initial;displaySaved=false
+                resolution=initial;displayMode = .fullscreen;displaySaved=false
                 notice=L("Display settings reset. Overwatch opens at {0} next time.",initial.label)
             } catch {
                 notice=(error as? SetupFailure ?? SetupFailure(code:"unexpected_setup_error")).message

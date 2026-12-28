@@ -723,6 +723,33 @@ class DisplaySetup(setup.NativeSetup):
         for key,value in values.items():
             text=re.sub(rb'\n'+key.encode()+rb' = "[^"]*"',b'\n'+key.encode()+b' = "'+value.encode()+b'"',text)
         path.write_bytes(text)
+    def test_choose_display_mode_in_settings(self):
+        path=self.launchable(self.M1+b'[Render.13]\r\nFrameRateCap = "91"\r\n')
+        self.call('display','--width','1920','--height','1080')
+        # Exercise launch preferences without requiring Rosetta on FEX-only Macs.
+        manifest=self.root/'runtimes/v1/runtime.json'
+        manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()),engine='fex')))
+        for mode,number,flag in [('borderless','1','1'),('windowed','2','0'),('fullscreen','0','0')]:
+            before=path.read_bytes()
+            self.call('display-mode','--mode',mode)
+            self.assertEqual((self.root/'settings-backup/before-display-change.ini').read_bytes(),before)
+            expected=re.sub(rb'(?m)^WindowMode = "\d"',b'WindowMode = "'+number.encode()+b'"',before)
+            expected=re.sub(rb'(?m)^WindowedFullscreen = "\d"',b'WindowedFullscreen = "'+flag.encode()+b'"',expected)
+            self.assertEqual(path.read_bytes(),expected)
+            self.assertEqual(self.call('status')[-1]['display_next']['mode'],mode)
+            self.assertEqual(self.launch()['display_saved']['mode'],mode)
+        self.chose_mode(path,WindowMode='1',WindowedFullscreen='1')
+        self.assertEqual(self.call('status')[-1]['display_next']['mode'],'borderless')
+        before=path.read_bytes()
+        self.assertEqual(self.call('display-mode','--mode','unknown',success=False)[-1]['code'],'invalid_arguments')
+        self.assertEqual(path.read_bytes(),before)
+
+    def test_mode_rejects_ambiguous_keys(self):
+        original=b'[Render.13]\nWindowMode = "0"\nWindowMode = "2"\n'
+        path=self.profile(original)
+        self.assertEqual(self.call('display-mode','--mode','borderless',success=False)[-1]['code'],'invalid_game_settings')
+        self.assertEqual(path.read_bytes(),original)
+
     def test_the_players_display_mode_stays(self):
         # REC-45: until 1.6 every launch put Overwatch back in Fullscreen, so Windowed or
         # Borderless lasted one session.
