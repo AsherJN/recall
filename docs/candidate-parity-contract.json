@@ -66,7 +66,7 @@
   },
   "metalfx_environment": {
     "DXMT_ENABLE_NVEXT": "1",
-    "WINEDLLOVERRIDES": "d3d11,dxgi,d3d10core,winemetal,d3d12,nvapi64,nvngx=b",
+    "WINEDLLOVERRIDES": "d3d11,dxgi,d3d10core,winemetal,d3d12,nvngx=b;nvapi64=",
     "DXMT_METALFX_GPU_AFTER_HANG": "1",
     "MTLFX_FORCE_GPU": "0"
   },
