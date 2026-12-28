@@ -3571,6 +3571,137 @@ index c2823e13f8d..d02328cf23f 100644
  	hid.c \
  	main.c \
  	unixlib.c \
+diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
+index bea3f6ce923..f563ea45ab7 100644
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -474,6 +474,16 @@ static void handle_RemovalCallback(void *context, IOReturn result, void *sender,
+     else WARN("failed to find device for iohid device %p\n", IOHIDDevice);
+ }
+ 
++/* Some Bluetooth Xbox gamepads use the PID page for rumble.
++ * Apply the PID rule only to joysticks. Use the primary usage from macOS
++ * to identify the same device type for SDL and raw HID. */
++/* joystick PID routing: begin (tests/test_controller_axes.py) */
++static BOOL is_pid_joystick(const USAGE_AND_PAGE *usages)
++{
++    return usages->UsagePage == HID_USAGE_PAGE_GENERIC && usages->Usage == HID_USAGE_GENERIC_JOYSTICK;
++}
++/* joystick PID routing: end */
++
+ static BOOL report_descriptor_has_pid(const UInt8 *desc, CFIndex length)
+ {
+     CFIndex pos = 0;
+@@ -544,13 +554,15 @@ NTSTATUS iohid_device_has_pid(void *args)
+         usages.UsagePage = get_ioregistry_number_value(service, CFSTR(kIOHIDPrimaryUsagePageKey), &value) ? value : 0;
+         usages.Usage = get_ioregistry_number_value(service, CFSTR(kIOHIDPrimaryUsageKey), &value) ? value : 0;
+ 
+-        if (is_joystick_or_gamepad(&usages) &&
++        /* joystick PID probe: begin (tests/test_controller_axes.py) */
++        if (is_pid_joystick(&usages) &&
+             (data = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), kCFAllocatorDefault, 0)))
+         {
+             if (CFGetTypeID(data) == CFDataGetTypeID())
+                 params->has_pid = report_descriptor_has_pid(CFDataGetBytePtr(data), CFDataGetLength(data));
+             CFRelease(data);
+         }
++        /* joystick PID probe: end */
+         IOObjectRelease(service);
+     }
+     IOObjectRelease(iterator);
+diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+index 02ab022db01..e8dcf7f0708 100644
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -141,6 +141,7 @@ struct sdl_device
+     SDL_GameController *sdl_controller;
+     SDL_JoystickID id;
+     BOOL started;
++    BOOL invert_joystick_y;
+ 
+     DWORD effect_support;
+     SDL_Haptic *sdl_haptic;
+@@ -294,7 +295,19 @@ static int get_absolute_usages(const struct device_desc *desc, const USAGE_AND_P
+     return ARRAY_SIZE(absolute_axis_usages);
+ }
+ 
+-static NTSTATUS build_joystick_report_descriptor(struct unix_device *iface, const struct device_desc *desc)
++/* XInput expects a positive Y value when the player pushes either stick up.
++ * The generic HID layout uses indices 1 and 4 for the two Y axes.
++ * The SDL controller mapping uses indices 1 and 3. */
++/* joystick axes: begin (tests/test_controller_axes.py) */
++static BOOL set_joystick_axis(struct sdl_device *impl, unsigned int axis, int value)
++{
++    if (impl->invert_joystick_y && (axis == 1 || axis == 4)) value = -value - 1;
++    return hid_device_set_abs_axis(&impl->unix_device, axis, value);
++}
++/* joystick axes: end */
++
++static NTSTATUS build_joystick_report_descriptor(struct unix_device *iface, const struct device_desc *desc,
++                                                 SDL_JoystickType type)
+ {
+     const USAGE_AND_PAGE device_usage = {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_JOYSTICK};
+     struct sdl_device *impl = impl_from_unix_device(iface);
+@@ -330,8 +343,13 @@ static NTSTATUS build_joystick_report_descriptor(struct unix_device *iface, cons
+         button_count = 0;
+     }
+ 
+-    if (!pSDL_JoystickGetType) physical_usage = device_usage;
+-    else switch (pSDL_JoystickGetType(impl->sdl_joystick))
++    /* Reverse Y only for the generic gamepad layout. A wheel can use Y for its accelerator. */
++    /* joystick layout: begin (tests/test_controller_axes.py) */
++    impl->invert_joystick_y = desc->is_gamepad && absolute_usages == absolute_axis_usages &&
++                              (type == SDL_JOYSTICK_TYPE_UNKNOWN || type == SDL_JOYSTICK_TYPE_GAMECONTROLLER);
++    /* joystick layout: end */
++
++    switch (type)
+     {
+     case SDL_JOYSTICK_TYPE_ARCADE_PAD:
+     case SDL_JOYSTICK_TYPE_ARCADE_STICK:
+@@ -393,8 +411,10 @@ static NTSTATUS build_joystick_report_descriptor(struct unix_device *iface, cons
+         return STATUS_NO_MEMORY;
+ 
+     /* Initialize axis in the report */
++    /* joystick initial axes: begin (tests/test_controller_axes.py) */
+     for (i = 0; i < axis_count; i++)
+-        hid_device_set_abs_axis(iface, i, pSDL_JoystickGetAxis(impl->sdl_joystick, i));
++        set_joystick_axis(impl, i, pSDL_JoystickGetAxis(impl->sdl_joystick, i));
++    /* joystick initial axes: end */
+     for (i = 0; i < hat_count; i++)
+         set_hat_value(iface, i, pSDL_JoystickGetHat(impl->sdl_joystick, i));
+ 
+@@ -834,10 +854,12 @@ static BOOL set_report_from_joystick_event(struct sdl_device *impl, SDL_Event *e
+         }
+         case SDL_JOYAXISMOTION:
+         {
++            /* joystick motion: begin (tests/test_controller_axes.py) */
+             SDL_JoyAxisEvent *ie = &event->jaxis;
+ 
+-            if (!hid_device_set_abs_axis(iface, ie->axis, ie->value)) break;
++            if (!set_joystick_axis(impl, ie->axis, ie->value)) break;
+             bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++            /* joystick motion: end */
+             break;
+         }
+         case SDL_JOYBALLMOTION:
+@@ -951,7 +973,7 @@ static void sdl_add_device(unsigned int index)
+         return;
+     }
+ 
+-    joystick_type = pSDL_JoystickGetType(joystick);
++    joystick_type = pSDL_JoystickGetType ? pSDL_JoystickGetType(joystick) : SDL_JOYSTICK_TYPE_UNKNOWN;
+     if (options->map_controllers && pSDL_IsGameController(index)
+             && joystick_type != SDL_JOYSTICK_TYPE_WHEEL
+             && joystick_type != SDL_JOYSTICK_TYPE_FLIGHT_STICK)
+@@ -1009,7 +1031,7 @@ static void sdl_add_device(unsigned int index)
+         impl->axis_offset = axis_offset;
+ 
+         if (impl->sdl_controller) status = build_controller_report_descriptor(&impl->unix_device);
+-        else status = build_joystick_report_descriptor(&impl->unix_device, &desc);
++        else status = build_joystick_report_descriptor(&impl->unix_device, &desc, joystick_type);
+         if (status)
+         {
+             list_remove(&impl->unix_device.entry);
 diff --git a/dlls/winebus.sys/bus_xbox360.c b/dlls/winebus.sys/bus_xbox360.c
 new file mode 100644
 index 00000000000..61d5445d13c

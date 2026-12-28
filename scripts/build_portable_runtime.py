@@ -80,7 +80,7 @@ V1_PATCHES = {
     'wine-winemac-activation.patch': 'a81060684a99978e809d02a69c12b5ebdd22d327d944b5c8306236a14d1d9863',
     'wine-audio-devices.patch': 'e806c6a22b73032b964720252c1851f35bf42a39935fcdee8b52757d9acd667b',
     'wine-service-security.patch': '964f3162bc2272861e29f020fe88fded9f508587b9836ae1feebb638366a6d25',
-    'wine-winebus-xinput-any-pad.patch': '27ea571d0b9c3e1975adf48581265de1cbc4c81340cf8bdb4fed430cc6b32ecb',
+    'wine-winebus-xinput-any-pad.patch': '95ea236014687f233ce30081580d54ff7990cc2a2e749f6d876605d9af4de9c5',
     'wine-xinput-hotplug-check.patch': '939546994c058c04dda412a12f7c4e8e3be9f42e1c0ce270884418d770ef78d6',
     'wine-speech-status.patch': 'b4cc8e0235b3ab0b5281839f6980d782c21d45860c309f78b8fbff095e472cc5',
     'wine-text-to-speech.patch': '31e32b40cb2adf1f96c832bff6ceda257fc886589f23992005cf430786073616',

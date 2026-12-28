@@ -16,6 +16,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .patch_source import marked
+else:
+    from patch_source import marked
+
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = ROOT / 'patches/wine-winemac-activation.patch'
 PREVIEW = (PATCH, ROOT / 'patches/wine12-recall.patch')
@@ -185,23 +190,6 @@ int main(int argc, char **argv)
 '''
 
 
-def marked(name, patch=PATCH):
-    """The patch's added lines between the two markers named NAME."""
-    lines, inside = [], False
-    for line in patch.read_text().splitlines():
-        if not line.startswith('+') or line.startswith('+++'):
-            if inside:
-                raise AssertionError(f'{name}: the marked lines are not one block of added lines')
-            continue
-        if f'{name}: begin' in line:
-            inside = True
-        elif inside and f'{name}: end' in line:
-            return '\n'.join(lines)
-        elif inside:
-            lines.append(line[1:])
-    raise AssertionError(f'{patch.name} has no "{name}" markers')
-
-
 def integrated_matching(patch):
     """The corrected rule as the engine's own patch carries it, with what must hold around it."""
     marker = f'diff --git a/{WINDOW} b/{WINDOW}\n'
@@ -262,7 +250,7 @@ class HidKeysTest(unittest.TestCase):
                 self.assertIn('12187296 handoffs, 0 bad sequences, 0 wrong end states', output)
 
     def test_shortcuts_of_a_gone_process_are_switched_back_on(self):
-        self.build_and_run(RECLAIM % marked('game-shortcut reclaim'), None)
+        self.build_and_run(RECLAIM % marked('game-shortcut reclaim', PATCH), None)
 
 
 if __name__ == '__main__':

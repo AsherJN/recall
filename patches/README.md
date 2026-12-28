@@ -373,6 +373,27 @@ the pad to games as an Xbox controller. Microsoft's pads stay on the path they a
 use. Starting a pad cannot block the bus: the first request to it gives up after a
 second.
 
+The SDL library opens some gamepads only as joysticks. Wine can present a
+joystick to XInput as a gamepad if it has six axes and at least 14 buttons.
+The generic HID layout uses indices 1 and 4 for the two Y axes. The SDL
+controller mapping uses indices 1 and 3.
+
+XInput expects a positive Y value when the player pushes either stick up.
+For gamepads with the generic layout, both engines now reverse the Y values
+when the gamepad connects and when either stick moves. Wheels, flight sticks
+and custom layouts keep their original axis directions.
+
+Some Bluetooth Xbox gamepads use the Physical Interface Device (PID) page for
+rumble. On FEX, Wine could select raw HID reports because of this page and
+ignore the SDL mapping. The raw reports could reverse vertical movement or
+make XInput treat movement of the right stick as a trigger press.
+
+With `wine12-recall.patch`, Wine applies the PID rule only if macOS identifies
+the device as a joystick. An explicit setting for raw HID still takes priority.
+
+`tests/test_controller_axes.py` compiles C code from both patches. The tests
+use simulated input to check how Wine selects a device and reads each axis.
+
 `wine-xinput-hotplug-check.patch` (2.0, contributed by @Seglats) changes Wine's XInput
 library. A game that asks about an empty controller slot now gets a pad that was plugged
 in after the game started: XInput looks for new controllers again after Wine reports a
