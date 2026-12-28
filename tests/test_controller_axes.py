@@ -1,6 +1,7 @@
-"""Test how Wine selects a controller and reads its axes.
+"""Test how Wine reads the axes of a gamepad that SDL has no mapping for (PR #107, @jxyz2298).
 
-The tests use simulated input and run without Wine or a physical controller.
+The tests use simulated input and run without Wine or a physical controller. On the engines
+themselves, tests/controllers/simulated.py does.
 """
 import subprocess
 import tempfile
@@ -13,45 +14,6 @@ else:
     from patch_source import marked
 
 PATCHES = Path(__file__).resolve().parents[1] / 'patches'
-
-ROUTING = r'''
-#include <assert.h>
-typedef int BOOL;
-typedef struct { unsigned short Usage, UsagePage; } USAGE_AND_PAGE;
-enum { HID_USAGE_PAGE_GENERIC = 1, HID_USAGE_GENERIC_JOYSTICK = 4, HID_USAGE_GENERIC_GAMEPAD = 5 };
-
-%s
-
-/* The simulated IORegistry service supplies a descriptor with a known PID result.
-   Wine decides whether to read the descriptor. */
-#define IORegistryEntryCreateCFProperty(...) (&has_pid)
-#define CFGetTypeID(data) CFDataGetTypeID()
-#define CFDataGetTypeID() 1
-#define CFDataGetBytePtr(data) (data)
-#define CFDataGetLength(data) sizeof(*(data))
-#define CFRelease(data) ((void)0)
-#define report_descriptor_has_pid(bytes, length) (*(bytes))
-
-static BOOL prefer_raw(USAGE_AND_PAGE usages, BOOL has_pid)
-{
-    struct { BOOL has_pid; } result = {0}, *params = &result;
-    const BOOL *data;
-
-    %s
-
-    return result.has_pid;
-}
-
-int main(void)
-{
-    USAGE_AND_PAGE pad = {5, 1}, stick = {4, 1}, other_page = {4, 2};
-    assert(!prefer_raw(pad, 1));
-    assert(!prefer_raw(pad, 0));
-    assert(prefer_raw(stick, 1));
-    assert(!prefer_raw(stick, 0));
-    assert(!prefer_raw(other_page, 1));
-}
-'''
 
 AXES = r'''
 #include <assert.h>
@@ -143,11 +105,6 @@ def build_and_run(source):
 
 
 class ControllerAxes(unittest.TestCase):
-    def test_fex_gamepad_rumble_keeps_sdl_mapping(self):
-        patch = PATCHES / 'wine12-recall.patch'
-        build_and_run(ROUTING % (marked('joystick PID routing', patch),
-                                 marked('joystick PID probe', patch)))
-
     def test_fallback_gamepad_sticks(self):
         for name in ('wine-winebus-xinput-any-pad.patch', 'wine12-recall.patch'):
             with self.subTest(patch=name):

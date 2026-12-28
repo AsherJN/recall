@@ -76,7 +76,7 @@ def check_path(name, mode):
     if len(path.parts) == 1:
         allowed = name in ('.gitignore', '.gitattributes', 'COMMIT_MESSAGE.txt') or path.suffix in ('.md', '.command')
     elif path.parts[0] in ('scripts', 'tests'):
-        allowed = path.suffix in SOURCE_SUFFIXES
+        allowed = path.suffix in SOURCE_SUFFIXES or path.parts[0] == 'tests' and path.suffix == '.sh'
     elif path.parts[0] == 'app':
         allowed = name in REVIEWED_ASSETS or path.suffix in ('.swift', '.plist', '.json', '.md')
     elif path.parts[0] == 'config':

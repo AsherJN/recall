@@ -2,9 +2,8 @@
 
 ## DXMT
 
-Apply these patches to commit `c5dc3a0dfe9108e667da43de871324bd298c9c02` of
-[NerRobDog/dxmt](https://github.com/NerRobDog/dxmt).
-Use the order in [SOURCES.json](../docs/SOURCES.json).
+These apply to commit `c5dc3a0dfe9108e667da43de871324bd298c9c02` of
+[NerRobDog/dxmt](https://github.com/NerRobDog/dxmt), in this order.
 
 `dxmt-v1-private.patch` is the complete DXMT integration patch: the fullscreen
 canvas, presentation and shader/pipeline caching tuned for Overwatch.
@@ -111,36 +110,6 @@ there, whole each time: at the first frame, every ten seconds from a background
 queue, and as the game closes. A gap of two seconds or more counts as a pause and
 stays out of the frame rate. Recall reads the file after the game closes for its
 list of sessions. Nothing is sent anywhere.
-
-`dxmt-async-pipelines.patch` is an optional change to the same DXMT commit,
-after the patches above. It is off unless the renderer profile sets
-`d3d11.asyncPipelines = True`. With it on, a draw whose pipeline is still being
-compiled is skipped for that frame instead of blocking the game thread in
-`GetPipeline`; a draw that needs an occlusion query still waits. Compute
-pipelines start compiling when their shader is created. On a MacBook Air M4 (16 GB), FEX, 60 FPS cap, pipeline
-hitches over 100 ms went from 7.6 to 2.0 per minute, with the average frame rate
-unchanged (issue #102).
-
-### Unused render targets
-
-[PR #98](https://github.com/AsherJN/recall/pull/98) inspired the approach in `dxmt-attachment-trim.patch`.
-
-DXMT can skip unused color targets to reduce memory traffic.
-After merging render passes, DXMT checks which targets each draw can write to.
-It keeps targets that need a clear and preserves the original slot numbers.
-DXMT uses the original pass until all draws support the same layout.
-
-We saw no rendering issues on an M4 Max.
-[Trimming](../docs/BUILDING.md#skip-unused-render-targets) remains experimental and off by default
-until more players try it on other Macs.
-
-### Separate DXMT fixes
-
-Both fixes apply with trimming on or off.
-
-- `dxmt-default-dsv.patch` makes the default depth/stencil view writable when the caller omits the descriptor.
-- `dxmt-queue-shutdown.patch` stops the command queue before DXMT releases the pipeline cache.
-  It prevents a worker from waiting for itself during shutdown.
 
 ## Wine
 
@@ -395,26 +364,15 @@ the pad to games as an Xbox controller. Microsoft's pads stay on the path they a
 use. Starting a pad cannot block the bus: the first request to it gives up after a
 second.
 
-The SDL library opens some gamepads only as joysticks. Wine can present a
-joystick to XInput as a gamepad if it has six axes and at least 14 buttons.
-The generic HID layout uses indices 1 and 4 for the two Y axes. The SDL
-controller mapping uses indices 1 and 3.
-
-XInput expects a positive Y value when the player pushes either stick up.
-For gamepads with the generic layout, both engines now reverse the Y values
-when the gamepad connects and when either stick moves. Wheels, flight sticks
-and custom layouts keep their original axis directions.
-
-Some Bluetooth Xbox gamepads use the Physical Interface Device (PID) page for
-rumble. On FEX, Wine could select raw HID reports because of this page and
-ignore the SDL mapping. The raw reports could reverse vertical movement or
-make XInput treat movement of the right stick as a trigger press.
-
-With `wine12-recall.patch`, Wine applies the PID rule only if macOS identifies
-the device as a joystick. An explicit setting for raw HID still takes priority.
-
-`tests/test_controller_axes.py` compiles C code from both patches. The tests
-use simulated input to check how Wine selects a device and reads each axis.
+It also turns the sticks of some gamepads the right way up (2.2, contributed by @jxyz2298;
+`wine12-recall.patch` has the same change for the FEX engine). SDL opens a gamepad it has no
+mapping for as a plain joystick, and Wine presents one with six axes and at least 14 buttons
+to games as an Xbox controller. XInput expects a stick pushed up to be positive, and such a
+gamepad reports it negative, so up and down were reversed. Wine now reverses both sticks' Y
+axes on a gamepad with this plain layout, as it connects and as it moves. Wheels, flight
+sticks and layouts of their own stay as they are. `tests/test_controller_axes.py` compiles
+the code of both patches and tries every value; `tests/controllers/simulated.py` tries such a
+gamepad on an engine.
 
 `wine-xinput-hotplug-check.patch` (2.0, contributed by @Seglats) changes Wine's XInput
 library. A game that asks about an empty controller slot now gets a pad that was plugged
@@ -541,9 +499,37 @@ does:
 - two fixes to Wine 12 itself on ARM64EC: an x64 exception hook is given the right
   exception record, and an exception whose unwinding makes no progress ends the
   program with a reason instead of hanging it;
-- one change to the Mac port itself: a hidden Mac pointer is hidden with macOS's own
-  hide command, as the Rosetta engine does, rather than shown as a transparent
-  pointer image, which macOS could swap back for its arrow over the game;
+- a fix to Wine 12 itself on ARM processors (#105). When a program sends more than its
+  connection can take at once, Wine keeps the bytes that didn't fit and sends them later.
+  It put its record of that send right behind those bytes, and with 3 of every 16 sizes an
+  ARM processor refuses to write to the record there. The program's thread then ended, and
+  Overwatch's picture froze for good as a Workshop code was imported. The record now sits
+  where it can always be written (`tests/engines/leftovers.c`);
+- a fix to how Wine 12 starts programs on a Mac. A starting program sends Wine's server two
+  ports and asks for them a little later. When two started at once, the server could read
+  one's message while it waited for the other's. It threw that message away and then waited
+  for it for good, and every Windows program stood still. The message is now kept for its
+  program, as Wine itself does since December 18, 2026 (`tests/engines/`);
+- raw mouse input that keeps up when the Mac doesn't. Each report of the mouse used
+  to be a call of its own on the game's main Mac thread. When that thread fell a second behind,
+  as it can in the first matches after an installation, a thousand calls were waiting, with the
+  keys behind them: a key could stay held, and motion was lost. Motion that arrives while a call
+  waits now joins it, and a click still lands exactly where the mouse was
+  (`tests/test_raw_delivery.py`);
+- two changes to the Mac port itself:
+  - a hidden Mac pointer is hidden with macOS's own hide command, as the Rosetta
+    engine does, rather than shown as a transparent pointer image, which macOS could
+    swap back for its arrow over the game;
+  - only PlayStation controllers reach the game with their own reports, which
+    Overwatch reads itself; SDL makes an Xbox (XInput) controller of every other one,
+    as on the Rosetta engine. The Mac port passed on every device with force feedback
+    raw, for joysticks whose effects SDL loses on the Mac, and an Xbox controller on
+    Bluetooth is one, because it rumbles. Games read its own reports as an Xbox 360
+    controller's: up and down reversed, buttons and triggers mixed up, or no
+    controller at all. Wine 12 itself does the same with Nintendo's. A controller
+    that Wine had recorded as something else before gets a new record, because Wine
+    keeps the driver it first chose for one (`tests/controllers/simulated.py`);
+    @jxyz2298 found this cause on their own and sent a fix for the Xbox controllers;
 - three changes found while matching the Rosetta engine in play:
   - a key release that reaches Wine's server a few milliseconds late is never given
     an earlier message time than the server's own key repeat queued ahead of it.
@@ -618,7 +604,7 @@ page that had never been touched. The blocks for uploads are now 2 MB and 4 MB,
 small enough to come round again while they are warm. A larger upload gets a
 block of its own size, as before.
 
-`dxmt-hookable-methods.patch` applies last, for this engine only. Overlays and
+`dxmt-hookable-methods.patch` applies next, for this engine only. Overlays and
 anti-cheats hook Direct3D by writing an Intel jump over the first bytes of a
 method they find in an object's method table. In this engine DXMT's methods are
 ARM code, so the jump was read as ARM instructions and the game crashed at the
@@ -628,6 +614,51 @@ Every COM method is now built as Windows on ARM builds its own hookable
 functions (`hybrid_patchable`). The method table holds a short x86-64 stub that
 does nothing but jump to the ARM code, a hook is written over the stub, and
 DXMT's own calls go through the stub too. Calls take as long as before.
+
+`dxmt-async-pipelines.patch`, by Marazro (#102, #106), applies next, for this engine
+only. It adds the renderer setting `d3d11.asyncPipelines`. DXMT has it off unless
+it is set, and Recall sets it at each launch: this is Smooth shader loading in
+Settings › Graphics, on unless the player turns it off. A draw whose pipeline is
+still being compiled holds the whole frame until it is ready.
+With the setting on, the draw is left out until then, if the game repeats it
+every frame: a draw with a depth buffer and a pixel shader, without stream
+output, whose shaders write no buffers or textures. A draw inside an occlusion
+query and every other kind still wait. Compute pipelines start to compile when
+the game creates the shader.
+
+### Unused render targets
+
+`dxmt-attachment-trim.patch`, by [@jxyz2298](https://github.com/jxyz2298) (#100), applies next with the two
+fixes below, for this engine only. [PR #98](https://github.com/AsherJN/recall/pull/98) inspired the
+approach. It adds the renderer setting `d3d11.trimUnusedRenderTargets`, which DXMT has off unless it is
+set. Recall sets it at each launch: this is Efficient rendering in Settings › Graphics, on unless the
+player turns it off.
+
+DXMT can skip unused color targets to reduce memory traffic.
+After merging render passes, DXMT checks which targets each draw can write to.
+It keeps targets that need a clear and preserves the original slot numbers.
+DXMT uses the original pass until all draws support the same layout.
+The slimmer pipelines that needs are built only while nothing else is being built.
+
+### Separate DXMT fixes
+
+Both fixes apply with trimming on or off, and are @jxyz2298's too.
+
+- `dxmt-default-dsv.patch` makes the default depth/stencil view writable when the caller omits the descriptor.
+- `dxmt-queue-shutdown.patch` stops the command queue before DXMT releases the pipeline cache.
+  It prevents a worker from waiting for itself during shutdown.
+
+### Waiting for shaders
+
+`dxmt-async-pipelines-waits.patch` applies last and changes how `d3d11.asyncPipelines`
+waits. A pipeline that a frame waits for, with the shaders it needs, is compiled
+before those nothing waits for; at the first sight of a map hundreds were ahead
+of it. And a pipeline this Mac has compiled before is ready in a millisecond or
+two, so a frame waits once for each, 5 ms in all at most, before a draw is left
+out. A draw that writes only depth always waits, since a game may keep a shadow
+map for more than a frame. With the setting off the order and the waits are what
+they were. `tests/scheduler/run.py` checks the order. A pass that leaves a draw out
+keeps all of its render targets: what only the missing draw writes would look unused.
 
 Apply each patch once, in this order, first using `git apply --check`.
 Do not combine them with historical candidate patch variants.

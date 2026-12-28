@@ -1,13 +1,15 @@
 /* Controllers as a Windows game sees them through Wine: every HID game controller
  * (its device path carries the VID/PID and, for an XInput pad, "IG_") and the four
- * XInput slots. With a number of seconds, prints each XInput state change meanwhile.
- * Built by tests/controllers/run.py with the pinned LLVM-MinGW. */
+ * XInput slots. With a number of seconds, prints each XInput state change meanwhile;
+ * with "rumble" after it, rumbles the first pad for that long.
+ * Built by run.py and simulated.py with the pinned LLVM-MinGW. */
 #include <windows.h>
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <xinput.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static void list_hid(void)
 {
@@ -63,6 +65,15 @@ int main(int argc, char **argv)
         XInputGetState(slot, &last[slot]);
     }
     fflush(stdout);
+    if (argc > 2 && !strcmp(argv[2], "rumble"))
+    {
+        XINPUT_VIBRATION strong = {65535, 40000}, none = {0};
+        /* Wine finds the pads as the first XInput call starts looking for them. */
+        for (start = GetTickCount(); XInputSetState(0, &strong) != ERROR_SUCCESS && GetTickCount() - start < 10000;) Sleep(100);
+        Sleep(seconds * 1000);
+        printf("rumble: %s\n", XInputSetState(0, &none) == ERROR_SUCCESS ? "sent" : "no pad");
+        return 0;
+    }
     for (start = GetTickCount(); GetTickCount() - start < seconds * 1000; Sleep(10))
     {
         for (slot = 0; slot < XUSER_MAX_COUNT; slot++)

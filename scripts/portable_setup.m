@@ -1090,8 +1090,8 @@ static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL 
         if(play && !game && koreanSupportChosen() && !configureKoreanCertificate(engine,YES,YES))fail(@"korean_support_failed");
         // Overwatch reads its default microphone when it starts; one already running keeps its own.
         if(!game)configureVoiceMicrophone(engine,nil,YES,NO);
-        // The player's renderer lines as they are now, for the Overwatch this starts (REC-85).
-        if(!game)rendererRefresh(rendererCustom);
+        // The player's renderer lines, asyncShaders and trimTargets as they are now, for the Overwatch this starts (REC-85, REC-183).
+        if(!game)rendererRefresh(engine,rendererCustom);
         // Battle.net already open carries its own environment; this hands over the command only.
         if(play && !game)task(join(engine,@"bin/wine"),client,clientEnvironment(wineEnv(engine),sized,hud,gameMode,NO),@"battlenet-play.log");
         if(!game)task(NSProcessInfo.processInfo.arguments[0],watchArguments(engine,gameMode,state()[@"log_session"]),nil,[NSString stringWithFormat:@"client-monitor-%d.log",getpid()]);
@@ -1117,7 +1117,7 @@ static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL 
         event(@"display_fitted",@{@"width":@(gameWidth),@"height":@(gameHeight),@"chosen_width":@(width),@"chosen_height":@(height)});
     NSString *config=[NSString stringWithContentsOfFile:join(engine,@"config/dxmt.conf") encoding:NSUTF8StringEncoding error:nil];
     if(!config)fail(@"runtime_missing");
-    config=rendererProfile(sharpeningProfile(canvasProfile(config,gameWidth,gameHeight),sharpness),rendererCustom);
+    config=rendererProfile(engine,sharpeningProfile(canvasProfile(config,gameWidth,gameHeight),sharpness),rendererCustom);
     if(![config writeToFile:join(root,@"dxmt.conf") atomically:YES encoding:NSUTF8StringEncoding error:nil])fail(@"settings_write_failed");
     NSString *pipeline=helperPath(@"ow2-pipeline");
     stopAfterSession();
@@ -1150,7 +1150,7 @@ static void launchClient(BOOL diagnostic, BOOL play, BOOL sized, BOOL hud, BOOL 
     NSArray *chosen=loggingChoice(logging);
     NSMutableDictionary *record=[@{@"logging":loggingName(chosen),@"winedebug":env[@"WINEDEBUG"],@"dxmt_log_level":env[@"DXMT_LOG_LEVEL"],
         @"runtime":state()[@"active_runtime"],@"engine":engineKind(engine),@"region":state()[@"battlenet_region"] ?: @"global",@"korean_support":@(koreanSupportChosen()),
-        @"game_mode":@(gameMode),@"metalfx":@(metalfx),@"metal_hud":@(hud),@"mouse_input":mouseInput,
+        @"game_mode":@(gameMode),@"metalfx":@(metalfx),@"async_shaders":@(asyncShadersOn(engine)),@"trim_render_targets":@(trimTargetsOn(engine)),@"metal_hud":@(hud),@"mouse_input":mouseInput,
         @"mouse_rate":[mouseInput isEqual:@"classic"] ? @"classic" : mouseRate,@"faster_keys":@(fasterKeys),@"key_source":env[@"WINEMAC_KEY_SOURCE"] ?: @"appkit",@"speaker_setup":speakerSetup,@"game_shortcuts":@(shortcuts.length>0)} mutableCopy];
     if([chosen containsObject:@"custom"])record[@"logging_custom"]=loggingCustom;
     NSString *session=startSessionLog(record);
@@ -1357,6 +1357,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         if([@[@"classic",@"high-precision"] containsObject:options[@"mouse"] ?: @""])mouseInput=options[@"mouse"];
         if([@[@"2000",@"1000",@"500",@"250"] containsObject:options[@"mouse-rate"] ?: @""])mouseRate=options[@"mouse-rate"];
         fasterKeys=[options[@"faster-keys"] isEqual:@"1"];
+        asyncShaders=[options[@"async-shaders"] isEqual:@"1"];
+        trimTargets=[options[@"trim-render-targets"] isEqual:@"1"];
         if([@[@"appkit",@"hid"] containsObject:options[@"key-source"] ?: @""])keySource=options[@"key-source"];
         if([@[@"stereo",@"headphone-surround",@"surround"] containsObject:options[@"speaker-setup"] ?: @""])speakerSetup=options[@"speaker-setup"];
         surroundFilters=[options[@"surround-filters"] isKindOfClass:NSString.class] ? options[@"surround-filters"] : @"";
@@ -1476,6 +1478,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         // --metal-hud 1 shows Apple's Metal Performance HUD over Overwatch (Settings); off by default.
         // --game-mode 0 starts Overwatch without macOS Game Mode (the app's switch, off by default from 1.6); on otherwise.
         // --metalfx 1 offers DLSS on MetalFX, with --sharpening off|low|high (Settings); off by default.
+        // --async-shaders 1 leaves out of a frame what has its shader still being built, instead of holding the picture
+        // (Smooth shader loading in Settings › Graphics, on unless turned off; portable_renderer.h); only the FEX engine
+        // can. Off without it.
+        // --trim-render-targets 1 leaves out of a drawing step the targets it never writes to (Efficient rendering in
+        // Settings › Graphics, on unless turned off; portable_renderer.h); only the FEX engine can. Off without it.
         // --faster-keys 1 turns AppKit's display-synchronized event loop off and, with Input Monitoring, reads keys
         // from the keyboard itself (Settings › Controls); off by default.
         // --speaker-setup automatic|stereo|headphone-surround|surround, with --surround-filters <file> for

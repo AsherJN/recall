@@ -18,8 +18,10 @@ command is printed at the end). Steps, each resumable, in this order (or `all`):
   dxmt   DXMT as today's engine has it (scripts/build_portable_dxmt.py's source and patches) +
          patches/dxmt-arm64ec-build.patch + patches/dxmt-shader-list-growth.patch +
          patches/dxmt-fullscreen-query.patch + patches/dxmt-encoder-hold.patch +
-         patches/dxmt-staging-blocks.patch + patches/dxmt-hookable-methods.patch, as ARM64EC
-         libraries and an arm64 winemetal.so.
+         patches/dxmt-staging-blocks.patch + patches/dxmt-hookable-methods.patch +
+         patches/dxmt-async-pipelines.patch (Marazro's) + patches/dxmt-default-dsv.patch,
+         patches/dxmt-attachment-trim.patch and patches/dxmt-queue-shutdown.patch (jxyz2298's) +
+         patches/dxmt-async-pipelines-waits.patch, as ARM64EC libraries and an arm64 winemetal.so.
 
 Everything is compiled with the Command Line Tools and the macOS 26.5 SDK for macOS 26.0, and the
 workspace's own path is mapped out of every file (-ffile-prefix-map), so nothing names the build
@@ -55,7 +57,7 @@ INPUTS = {
 }
 PATCHES = {
     'wine12-mac-port.patch': 'faf3e6fed2f4800322f933b2dcd8df3324685c0bdfd1c4f0980d05f244512430',
-    'wine12-recall.patch': 'acf97bc2a4e5265d4c82ec1df504d390ddcf95b116d5db9c8ffb0a843b4bb67d',
+    'wine12-recall.patch': 'de965a970f70dd168f93206be2b86c41bc9589f797ab649519c34c502534a42b',
     'wine-text-to-speech.patch': '31e32b40cb2adf1f96c832bff6ceda257fc886589f23992005cf430786073616',
     'fex-mac-port.patch': '9e93ad967fc93b53f5a23396828c1321ed53083cd62dbdbb4eb2cfd0548a09cd',
     'fex-recall.patch': '0b165f2307402341cf7f0332f25caaad312e5a4f776609365589f8762a959155',
@@ -67,6 +69,11 @@ PATCHES = {
     'dxmt-encoder-hold.patch': '4d3756a925fb9203bfb1755337b9de73de30cf50040f617809e2bb4d6017325f',
     'dxmt-staging-blocks.patch': '58798c0a6b7440d21b72e2bc7ca5a6ec5422ae096912c082242b4a875b3fab9d',
     'dxmt-hookable-methods.patch': 'ce332612330544ad17da78a37f2a7af654ba9278b6c5f2f52d01eb383bcc38e4',
+    'dxmt-async-pipelines.patch': 'ce6f7ebe1c62d4bb386a24c9ff69ca68616223f44cd88819e3dd612eade90734',
+    'dxmt-default-dsv.patch': 'c5c880371c882a58716b089e616a4a14b1843ec5cad891eee104db41f67180ca',
+    'dxmt-attachment-trim.patch': '6b78cb84991531cd8cddd47159dbad86087ded371b04c658f6a42ab401ba8f43',
+    'dxmt-queue-shutdown.patch': 'a7bc29b14ac6c4b208afa040c886a2e1840e96acf8ad73a6805616a823dec750',
+    'dxmt-async-pipelines-waits.patch': '21924f0145a971e59566e3d56af854fe2d631c83e8a56ac6a3d3cedf4c4f46ea',
 }
 FEX_URL = 'https://github.com/FEX-Emu/FEX'
 FEX_BASE = '76adaa0f69d5534cd4d6978983d3a165ae39242c'  # the commit of the tag FEX-2612
@@ -402,7 +409,9 @@ class Build:
             _, applied = dxmt_build.prepare_source(work)
             # This engine's own, after the patches both engines share (the Rosetta engine is not rebuilt).
             own = ('dxmt-arm64ec-build.patch', 'dxmt-shader-list-growth.patch', 'dxmt-fullscreen-query.patch',
-                   'dxmt-encoder-hold.patch', 'dxmt-staging-blocks.patch', 'dxmt-hookable-methods.patch')
+                   'dxmt-encoder-hold.patch', 'dxmt-staging-blocks.patch', 'dxmt-hookable-methods.patch',
+                   'dxmt-async-pipelines.patch', 'dxmt-default-dsv.patch', 'dxmt-attachment-trim.patch',
+                   'dxmt-queue-shutdown.patch', 'dxmt-async-pipelines-waits.patch')
             for name in own:
                 apply_once(source, name)
             applied = {path.name: sha(path) for path in (*applied.values(), *(patch(name) for name in own))}

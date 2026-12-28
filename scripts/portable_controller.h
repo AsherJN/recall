@@ -8,10 +8,15 @@
  * which takes about half a minute and 400 MB while the check is open (controller_check_preparing).
  * Then each line the probe prints becomes one event:
  *   controller_check_started                                  Wine is starting the probe
- *   controller_waiting                                        no controller in any XInput slot yet
- *   controller_connected {slot}                               a controller; the events below are about it
- *   controller_input {buttons, left_trigger, right_trigger}   XInput's wButtons and the triggers (0-255)
- *   controller_rate {updates}                                 XInput updates in the last second
+ *   controller_waiting                                        no controller yet
+ *   controller_connected {slot}                               one that Overwatch reads through XInput: an Xbox
+ *                                                             controller, or one that Wine presents as one
+ *   controller_connected {model, connection}                  one it reads itself: ps4 or ps5, on usb or
+ *                                                             bluetooth (REC-185). The events below are
+ *                                                             about the controller connected last
+ *   controller_input {buttons, left_trigger, right_trigger}   XInput's wButtons and the triggers (0-255); a
+ *                                                             PlayStation controller's in the same places
+ *   controller_rate {updates}                                 updates in the last second
  *   controller_lost                                           the controller went away
  *   controller_check_ended                                    the check was closed
  * Refused while Battle.net or Overwatch runs (close_game_before_controller_check): a wired pad that
@@ -76,6 +81,8 @@ static void controllerCheckLine(NSString *line) {
     if([head isEqual:@"waiting"] && p.count==1)event(@"controller_waiting",nil);
     else if([head isEqual:@"lost"] && p.count==1)event(@"controller_lost",nil);
     else if([head isEqual:@"slot"] && p.count==2 && matches(p[1],@"^[0-3]$"))event(@"controller_connected",@{@"slot":@(p[1].intValue)});
+    else if([head isEqual:@"pad"] && p.count==3 && matches(p[1],@"^ps[45]$") && matches(p[2],@"^(usb|bluetooth)$"))
+        event(@"controller_connected",@{@"model":p[1],@"connection":p[2]});
     else if([head isEqual:@"rate"] && p.count==2 && matches(p[1],@"^[0-9]{1,6}$"))event(@"controller_rate",@{@"updates":@(p[1].intValue)});
     // state B LT RT [LX LY RX RY]: the sticks are there from REC-140's probe (-32768 to 32767).
     else if([head isEqual:@"state"] && (p.count==4 || p.count==8) && matches(p[1],@"^[0-9a-f]{4}$") && matches(p[2],@"^[0-9]{1,3}$") && matches(p[3],@"^[0-9]{1,3}$")) {

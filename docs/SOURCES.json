@@ -44,26 +44,6 @@
      "patch": "patches/dxmt-session-numbers.patch",
      "sha256": "5d424b93621c0fbabfa12fcf3c21ea418d5b96da261215cc8b5a66a115b8f576",
      "applies_after": "patches/dxmt-stream-output.patch"
-    },
-    {
-     "patch": "patches/dxmt-async-pipelines.patch",
-     "sha256": "ce6f7ebe1c62d4bb386a24c9ff69ca68616223f44cd88819e3dd612eade90734",
-     "applies_after": "patches/dxmt-session-numbers.patch"
-    },
-    {
-     "patch": "patches/dxmt-default-dsv.patch",
-     "sha256": "c5c880371c882a58716b089e616a4a14b1843ec5cad891eee104db41f67180ca",
-     "applies_after": "patches/dxmt-async-pipelines.patch"
-    },
-    {
-     "patch": "patches/dxmt-attachment-trim.patch",
-     "sha256": "6b78cb84991531cd8cddd47159dbad86087ded371b04c658f6a42ab401ba8f43",
-     "applies_after": "patches/dxmt-default-dsv.patch"
-    },
-    {
-     "patch": "patches/dxmt-queue-shutdown.patch",
-     "sha256": "a7bc29b14ac6c4b208afa040c886a2e1840e96acf8ad73a6805616a823dec750",
-     "applies_after": "patches/dxmt-attachment-trim.patch"
     }
    ],
    "nvapi_headers_commit": "d08488fcc82eef313b0464db37d2955709691e94",
@@ -215,10 +195,6 @@
    "sha256": "45a9baa8cfc1c1b666e72a3754e7ac5ca870f71f9ecfbfd316306881ab1578d3"
   },
   {
-   "path": "patches/dxmt-async-pipelines.patch",
-   "sha256": "ce6f7ebe1c62d4bb386a24c9ff69ca68616223f44cd88819e3dd612eade90734"
-  },
-  {
    "path": "patches/wine-portable-directory-boolean.patch",
    "sha256": "9c7f811b1eb83d8c322d42509a82c1bcd786f101ce1b26fc1dc0c5badebe619b"
   },
@@ -284,7 +260,12 @@
    "patches/dxmt-fullscreen-query.patch",
    "patches/dxmt-encoder-hold.patch",
    "patches/dxmt-staging-blocks.patch",
-   "patches/dxmt-hookable-methods.patch"
+   "patches/dxmt-hookable-methods.patch",
+   "patches/dxmt-async-pipelines.patch",
+   "patches/dxmt-default-dsv.patch",
+   "patches/dxmt-attachment-trim.patch",
+   "patches/dxmt-queue-shutdown.patch",
+   "patches/dxmt-async-pipelines-waits.patch"
   ]
  }
 }

@@ -18,6 +18,9 @@
  *                                 (portable_engine.h). Battle.net's own part is about 60 MB and
  *                                 Overwatch's about 900 MB once it has run, so under 256 MB the game
  *                                 started with its code translated afresh: a slower start;
+ *   async_shaders                 on the FEX engine, whether the game started with Smooth shader
+ *                                 loading, which players have unless they turn it off (portable_renderer.h);
+ *   trim_render_targets           the same for Efficient rendering;
  *   ending, details_captured      how it ended (below), and whether there is detail to send;
  *   conditions                    what makes a session unusual: on battery, Low Power Mode, a hot
  *                                 Mac, how short of memory macOS was (memory_pressure, its own
@@ -175,7 +178,7 @@ static void runStarted(NSDictionary *process) {
         NSDateFormatter *started=[NSDateFormatter new];started.locale=format.locale;started.dateFormat=@"EEE MMM d HH:mm:ss yyyy";
         NSDate *processStarted=[process[@"identity"] isKindOfClass:NSString.class] ? [started dateFromString:process[@"identity"]] : nil;
         if(processStarted)run[@"process_started_unix_ms"]=@((long long)(processStarted.timeIntervalSince1970*1000));
-        if(fexEngine(engine))run[@"fex_cache_mb"]=@(fexCacheMB());
+        if(fexEngine(engine)) {run[@"fex_cache_mb"]=@(fexCacheMB());run[@"async_shaders"]=@(launchedWith(asyncLine));run[@"trim_render_targets"]=@(launchedWith(trimLine));}
         runPID=[process[@"pid"] intValue];runBegan=now;runPictureStopped=nil;runFroze=NO;runLearnedAtStart=learnedShaders();
         runSample();
         writeRecord(run);pruneRuns();
@@ -389,6 +392,8 @@ static NSString *performanceText(NSString *app) {
             swapMB>=1024 ? [NSString stringWithFormat:@" (%.1f GB of swap in use)",swapMB/1024.0] : @""]];
         if([record[@"engine"] isEqual:@"fex"] && [record[@"fex_cache_mb"] isKindOfClass:NSNumber.class] && [record[@"fex_cache_mb"] longLongValue]<256)
             [notes addObject:@"FEX was rebuilding its cache, so the start was slower"];
+        if([record[@"async_shaders"] isEqual:@NO])[notes addObject:@"Smooth shader loading was off"];
+        if([record[@"trim_render_targets"] isEqual:@NO])[notes addObject:@"Efficient rendering was off"];
         if([conditions[@"shaders_learned"] integerValue]>0)[notes addObject:[NSString stringWithFormat:@"%@ shaders learned",wholeNumber(conditions[@"shaders_learned"])]];
         [text appendFormat:@"  Notes: %@\n",notes.count ? [notes componentsJoinedByString:@"; "] : @"none"];
     }

@@ -47,11 +47,21 @@ class DXMTSource(unittest.TestCase):
         self.assertEqual((self.source / 'two').read_text(), 'local edit\n')
 
     def test_source_settings_and_build_proof_use_the_same_patches(self):
-        commits = [builder.BASE, builder.HEADERS, builder.NVAPI]
-        with mock.patch.object(subprocess, 'check_output', side_effect=commits), \
-                mock.patch.object(builder, 'run'), mock.patch.object(builder, 'apply_patch_stack'):
-            _, patches = builder.prepare_source(self.work)
-        self.assertEqual(renderer_settings.build(), (builder.BASE, [p.name for p in patches.values()]))
-        expected = {key: derive_runtime.sha(derive_runtime.ROOT / path)
-                    for path, key in derive_runtime.ATTACHMENT_TRIM_PATCHES.items()}
-        self.assertEqual(builder.patch_proof(patches), expected)
+        # The patches both engines share, and the ones a Rosetta engine of one's own can add.
+        for trim, recorded in ((False, derive_runtime.SESSION_NUMBERS_PATCHES), (True, derive_runtime.ATTACHMENT_TRIM_PATCHES)):
+            commits = [builder.BASE, builder.HEADERS, builder.NVAPI]
+            with self.subTest(attachment_trim=trim), mock.patch.object(subprocess, 'check_output', side_effect=commits), \
+                    mock.patch.object(builder, 'run'), mock.patch.object(builder, 'apply_patch_stack'):
+                _, patches = builder.prepare_source(self.work, trim)
+                self.assertEqual(builder.patch_proof(patches), {key: derive_runtime.sha(derive_runtime.ROOT / path)
+                                                                for path, key in recorded.items()})
+                if not trim:
+                    # The app's list of settings starts with these. It goes on with the FEX engine's own, unless
+                    # the script is the public repository's, which lists the shared ones only.
+                    base, names = renderer_settings.build()
+                    shared = [path.name for path in patches.values()]
+                    self.assertEqual((base, names[:len(shared)]), (builder.BASE, shared))
+                    own = {name for name, _ in builder.TRIMMING.values()}
+                    if 'build_fex_engine.py' not in Path(renderer_settings.__file__).read_text():
+                        own = set()
+                    self.assertEqual(own & set(names[len(shared):]), own)

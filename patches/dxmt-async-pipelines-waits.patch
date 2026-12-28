@@ -1,0 +1,413 @@
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -20,6 +20,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <algorithm>
+ #include "dxmt_resource_log.hpp"
+ #include "Metal.hpp"
+ #include "d3d11_annotation.hpp"
+@@ -140,8 +141,12 @@ ResolvePendingPipeline(ArgumentEncodingContext &enc) {
+   auto pso = static_cast<MTLCompiledGraphicsPipeline *>(enc.currentRenderEncoder()->pending_pipeline);
+   if (likely(!pso))
+     return true;
+-  if (!pso->GetIsDone() && !enc.hasActiveVisibilityQuery())
++  if (!pso->GetIsDone() && !enc.hasActiveVisibilityQuery() && !pso->WaitBriefly(enc.optionalWait())) {
++    // What only the missing draw writes looks unused (d3d11.trimUnusedRenderTargets): this pass
++    // keeps all of its targets, and no slimmer pipeline is built for a picture that lacks something.
++    enc.currentRenderEncoder()->trim.eligible = false;
+     return false;
++  }
+   SetGraphicsPipeline(enc, pso);
+   return true;
+ }
+@@ -4973,11 +4978,18 @@ public:
+     device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
+     // Only draws the game repeats every frame may be left out: a pass with a depth buffer. A
+     // draw into a texture that is made once, one with stream output, and one whose shaders
+-    // write buffers or textures always wait, or what they make would stay missing.
++    // write buffers or textures always wait, or what they make would stay missing. A draw
++    // that writes only depth waits too: the game may keep a shadow map for more than a frame.
++    const bool draws_color = std::any_of(
++        pipelineDesc.ColorAttachmentFormats, pipelineDesc.ColorAttachmentFormats + pipelineDesc.NumColorAttachments,
++        [](WMTPixelFormat format) { return format != WMTPixelFormatInvalid; }
++    );
+     const bool may_skip = AsyncPipelinesEnabled() && pipelineDesc.PixelShader && !pipelineDesc.SOLayout &&
+-                          pipelineDesc.DepthStencilFormat != WMTPixelFormatInvalid &&
++                          draws_color && pipelineDesc.DepthStencilFormat != WMTPixelFormatInvalid &&
+                           !pipelineDesc.PixelShader->reflection().UAVSlotMask &&
+                           !pipelineDesc.VertexShader->reflection().UAVSlotMask;
++    if (AsyncPipelinesEnabled() && !may_skip && !pipeline->GetIsDone())
++      device->ExpeditePipeline(pipeline);
+     EmitST([pso = std::move(pipeline), may_skip](ArgumentEncodingContext& enc) {
+       if (may_skip && !pso->GetIsDone()) {
+         enc.currentRenderEncoder()->pending_pipeline = pso;
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1060,6 +1060,11 @@ public:
+     return S_OK;
+   };
+ 
++  void
++  ExpeditePipeline(ThreadpoolWork *pPipeline) override {
++    pipeline_cache_->ExpeditePipeline(pPipeline);
++  }
++
+   HRESULT
+   CreateComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
+                         MTLCompiledComputePipeline **ppPipeline) override {
+diff --git a/src/d3d11/d3d11_device.hpp b/src/d3d11/d3d11_device.hpp
+--- a/src/d3d11/d3d11_device.hpp
++++ b/src/d3d11/d3d11_device.hpp
+@@ -28,6 +28,7 @@ class MTLCompiledGraphicsPipeline;
+ class MTLCompiledComputePipeline;
+ class MTLCompiledGeometryPipeline;
+ class MTLCompiledTessellationMeshPipeline;
++class ThreadpoolWork;
+ 
+ class MTLD3D11Device : public ID3D11Device5 {
+ public:
+@@ -40,6 +41,8 @@ public:
+                                          MTLCompiledGraphicsPipeline *
+                                              *ppPipeline) = 0;
+ 
++  virtual void ExpeditePipeline(ThreadpoolWork * pPipeline) = 0;
++
+   virtual HRESULT CreateComputePipeline(MTL_COMPUTE_PIPELINE_DESC * pDesc,
+                                         MTLCompiledComputePipeline *
+                                             *ppPipeline) = 0;
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -126,6 +126,7 @@ public:
+     // The acquire in isReady() also makes the optional pipeline data visible to this thread.
+     if (!ready_.isReady()) {
+       PipelineOperationTrace trace(trace_id_, "graphics", true);
++      device_->ExpeditePipeline(this);
+       trace.finish(ready_.wait());
+     }
+     auto *pass = enc.currentRenderEncoder();
+@@ -140,6 +141,18 @@ public:
+     pass->trim.bind(enc, cmd, trim_);
+   }
+ 
++  bool WaitBriefly(std::chrono::microseconds &Time) final {
++    auto time = std::chrono::duration_cast<std::chrono::milliseconds>(Time);
++    if (waited_for_ || time.count() < 1)
++      return false;
++    device_->ExpeditePipeline(this);
++    auto began = std::chrono::steady_clock::now();
++    bool ready = ready_.waitFor(time);
++    Time -= std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began);
++    waited_for_ = true;
++    return ready;
++  }
++
+   ThreadpoolWork *RunThreadpoolWork() override {
+ 
+     TRACE("Start compiling 1 PSO");
+@@ -220,6 +233,7 @@ public:
+   }
+ 
+ private:
++  bool waited_for_ = false;
+   UINT num_rtvs;
+   std::shared_ptr<TrimQueue> trim_queue_;
+   std::shared_ptr<TrimVariant> trim_;
+@@ -259,6 +273,8 @@ public:
+ 
+   void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
+     PipelineOperationTrace trace(trace_id_, "compute", true, !ready_.isReady());
++    if (!ready_.isReady())
++      device_->ExpeditePipeline(this);
+     trace.finish(ready_.wait());
+     *pPipeline = {state_};
+   }
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -169,6 +169,12 @@ public:
+   NOTE: the current thread is blocked if it's not ready
+    */
+   virtual void Bind(ArgumentEncodingContext &enc) = 0;
++  /**
++  Whether it is ready within Time, which is reduced by the time that took. Waits for each
++  pipeline once: one that this Mac has built before is ready in a millisecond or two, and one
++  that is not is new and takes much longer.
++   */
++  virtual bool WaitBriefly(std::chrono::microseconds &Time) = 0;
+ };
+ 
+ class MTLCompiledComputePipeline : public ThreadpoolWork {
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -706,6 +706,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
+     *ppPipeline = iter->second.get();
+   }
+ 
++  void ExpeditePipeline(ThreadpoolWork *pPipeline) override {
++    if (async_pipelines_)
++      scheduler_.expedite(pPipeline);
++  }
++
+ public:
+   ~PipelineCache() override {
+     if (trim_queue_)
+diff --git a/src/d3d11/d3d11_pipeline_cache.hpp b/src/d3d11/d3d11_pipeline_cache.hpp
+--- a/src/d3d11/d3d11_pipeline_cache.hpp
++++ b/src/d3d11/d3d11_pipeline_cache.hpp
+@@ -29,6 +29,8 @@ public:
+   virtual void
+   GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc, MTLCompiledTessellationMeshPipeline **ppPipeline) = 0;
+   virtual void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc, MTLCompiledComputePipeline **ppPipeline) = 0;
++  /* With d3d11.asyncPipelines, builds a pipeline that a frame waits for before the others. */
++  virtual void ExpeditePipeline(ThreadpoolWork *pPipeline) = 0;
+ };
+ 
+ std::unique_ptr<MTLD3D11PipelineCacheBase>
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -64,6 +64,8 @@ public:
+ 
+   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+     PipelineOperationTrace trace(trace_id_, "gs", true, !ready_.isReady());
++    if (!ready_.isReady())
++      device_->ExpeditePipeline(this);
+     trace.finish(ready_.wait());
+     *pPipeline = {state_mesh_};
+   }
+diff --git a/src/d3d11/d3d11_pipeline_ready.hpp b/src/d3d11/d3d11_pipeline_ready.hpp
+--- a/src/d3d11/d3d11_pipeline_ready.hpp
++++ b/src/d3d11/d3d11_pipeline_ready.hpp
+@@ -25,6 +25,14 @@ public:
+     return published_us_;
+   }
+ 
++  /* Whether it is ready now or within the time given. */
++  bool waitFor(std::chrono::milliseconds time) {
++    if (isReady())
++      return true;
++    std::unique_lock<dxmt::mutex> lock(mutex_);
++    return changed_.wait_for(lock, time, [this] { return isReady(); });
++  }
++
+   void publish(bool capture_timestamp = false) {
+     {
+       std::lock_guard<dxmt::mutex> lock(mutex_);
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -84,6 +84,8 @@ public:
+ 
+   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
+     PipelineOperationTrace trace(trace_id_, "ts", true, !ready_.isReady());
++    if (!ready_.isReady())
++      device_->ExpeditePipeline(this);
+     trace.finish(ready_.wait());
+     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
+                   hull_reflection.ThreadsPerPatch};
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -35,6 +35,7 @@
+ #include "log/log.hpp"
+ #include "rc/util_rc_ptr.hpp"
+ #include "airconv_public.h"
++#include <chrono>
+ #include <cassert>
+ #include <new>
+ #include <type_traits>
+@@ -813,6 +814,17 @@ public:
+ 
+   uint64_t currentFrameId() {return frame_id_;}
+ 
++  /* How much longer this frame may wait for pipelines whose draws it could leave out
++     (d3d11.asyncPipelines). */
++  std::chrono::microseconds &
++  optionalWait() {
++    if (optional_wait_frame_ != frame_id_) {
++      optional_wait_frame_ = frame_id_;
++      optional_wait_ = std::chrono::milliseconds(5);
++    }
++    return optional_wait_;
++  }
++
+   CommandQueue& queue() { return queue_;}
+ 
+   void
+@@ -945,6 +957,8 @@ private:
+ 
+   uint64_t seq_id_;
+   uint64_t frame_id_;
++  uint64_t optional_wait_frame_ = ~0ull;
++  std::chrono::microseconds optional_wait_{};
+ 
+   struct chunk {
+     void *ptr;
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -4,8 +4,10 @@
+ #include "util_win32_compat.h"
+ #include <atomic>
+ #include <algorithm>
++#include <deque>
+ #include <queue>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ namespace dxmt {
+ 
+@@ -19,6 +21,10 @@ template <typename Task> class task_scheduler {
+ public:
+   void submit(Task task);
+ 
++  /* Something waits for this submitted task: it runs before the others, and so does whatever
++     it turns out to depend on. Without a call the tasks keep their order. */
++  void expedite(Task task);
++
+   // An optional compile must never make the encoder wait for a scheduler lock.
+   bool try_submit_if_idle(Task task, task_scheduler &primary) {
+     std::unique_lock lock(worker_mutex_, std::try_to_lock);
+@@ -27,7 +33,7 @@ public:
+     std::unique_lock other(primary.worker_mutex_, std::try_to_lock);
+     if (!other || !primary.idle_locked())
+       return false;
+-    task_queue_.push(task);
++    task_queue_.push_back(task);
+     worker_cond_.notify_one();
+     return true;
+   }
+@@ -46,13 +52,15 @@ private:
+ 
+   bool idle_locked() const {
+     return running.load(std::memory_order_relaxed) == 0 &&
+-           task_queue_.empty() && task_continuation_queue_.empty();
++           task_queue_.empty() && task_continuation_queue_.empty() && task_urgent_queue_.empty();
+   }
+ 
+   dxmt::mutex worker_mutex_;
+   dxmt::condition_variable worker_cond_;
+-  std::queue<Task> task_queue_;
+-  std::queue<Task> task_continuation_queue_;
++  std::deque<Task> task_queue_;
++  std::deque<Task> task_continuation_queue_;
++  std::deque<Task> task_urgent_queue_;
++  std::unordered_set<Task> urgent_; // expedited and not done yet
+ 
+   dxmt::mutex deps_mutex_;
+   std::unordered_multimap<Task, Task> task_continuation_;
+@@ -115,18 +123,21 @@ task_scheduler<Task>::worker_func() {
+     {
+       std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+ 
+-      if (task_queue_.empty() && task_continuation_queue_.empty()) {
++      if (task_queue_.empty() && task_continuation_queue_.empty() && task_urgent_queue_.empty()) {
+         worker_cond_.wait(lock, [this]() {
+-          return task_queue_.size() || task_continuation_queue_.size() || destroyed.load();
++          return task_queue_.size() || task_continuation_queue_.size() || task_urgent_queue_.size() || destroyed.load();
+         });
+       }
+ 
+-      if (!task_continuation_queue_.empty()) {
++      if (!task_urgent_queue_.empty()) {
++        task = task_urgent_queue_.front();
++        task_urgent_queue_.pop_front();
++      } else if (!task_continuation_queue_.empty()) {
+         task = task_continuation_queue_.front();
+-        task_continuation_queue_.pop();
++        task_continuation_queue_.pop_front();
+       } else if (!task_queue_.empty()) {
+         task = task_queue_.front();
+-        task_queue_.pop();
++        task_queue_.pop_front();
+       } else {
+         break;
+       }
+@@ -147,19 +158,29 @@ task_scheduler<Task>::worker_func() {
+         }
+         {
+           std::unique_lock<dxmt::mutex> lock(worker_mutex_);
++          urgent_.erase(continuation);
+           for (auto &task : continuation_buffer) {
+-            task_continuation_queue_.push(task);
++            (urgent_.contains(task) ? task_urgent_queue_ : task_continuation_queue_).push_back(task);
+           }
+         }
+         worker_cond_.notify_all();
+         continuation_buffer.clear();
+       } else {
+-        std::unique_lock<dxmt::mutex> lock(deps_mutex_);
+-        // spurious dependency
+-        if (task_trait.get_done(continuation)) {
+-          continue;
++        {
++          std::unique_lock<dxmt::mutex> lock(deps_mutex_);
++          // spurious dependency
++          if (task_trait.get_done(continuation)) {
++            continue;
++          }
++          task_continuation_.insert({continuation, task});
+         }
+-        task_continuation_.insert({continuation, task});
++        bool urgent;
++        {
++          std::unique_lock<dxmt::mutex> lock(worker_mutex_);
++          urgent = urgent_.contains(task);
++        }
++        if (urgent)
++          expedite(continuation);
+       }
+       break;
+     }
+@@ -171,7 +192,7 @@ template <typename Task>
+ void
+ task_scheduler<Task>::submit(Task task) {
+   std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+-  task_queue_.push(task);
++  task_queue_.push_back(task);
+ 
+   if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
+     workers_.emplace_back([this]() { worker_func(); });
+@@ -181,4 +202,36 @@ task_scheduler<Task>::submit(Task task) {
+   worker_cond_.notify_one();
+ }
+ 
++template <typename Task>
++void
++task_scheduler<Task>::expedite(Task task) {
++  struct task_trait<Task> task_trait;
++  {
++    std::unique_lock<dxmt::mutex> lock(worker_mutex_);
++    if (task_trait.get_done(task) || !urgent_.insert(task).second)
++      return;
++    for (auto queue : {&task_queue_, &task_continuation_queue_}) {
++      if (auto it = std::find(queue->begin(), queue->end(), task); it != queue->end()) {
++        queue->erase(it);
++        task_urgent_queue_.push_back(task);
++        return;
++      }
++    }
++  }
++  // A worker has it. If it waits for another task, that one is as urgent; if it is about to, the
++  // worker sees the mark made above after it has written the dependency down.
++  Task dependency{};
++  {
++    std::unique_lock<dxmt::mutex> lock(deps_mutex_);
++    for (auto &[needed, waiting] : task_continuation_) {
++      if (waiting == task) {
++        dependency = needed;
++        break;
++      }
++    }
++  }
++  if (dependency)
++    expedite(dependency);
++}
++
+ }; // namespace dxmt

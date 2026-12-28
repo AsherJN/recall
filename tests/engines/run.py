@@ -17,6 +17,13 @@ nothing run in between, as a player who changes their mind does, and runs the pr
 - speech: Overwatch's text to speech (REC-178). The worker registers the Mac's voices, as each launch
   does, and the program speaks with them as the game does. The sound goes to memory and is measured,
   or to the Mac's output at volume 0: nothing is heard;
+- starts: eight programs that start at the same moment, 20 times over; Wine 12.0-rc1's server could wait for one of
+  them for good, and everything stood still (it took 3 rounds at most);
+- leftovers: a program that sends more than its connection can take at once, as Overwatch does when a
+  Workshop code is imported (#105): with 32 leftover sizes in a row it must not stop, and every byte
+  must arrive;
+- controllers: every kind of controller, simulated, on a copy of each engine at the end
+  (tests/controllers/simulated.py, REC-185), read with the app's own check program with --app;
 - with --dlss-probe (DXMT's dxmt-nvngx-probe.exe, built by scripts/build_portable_dxmt.py), DLSS on
   MetalFX off-screen with the launch's MetalFX environment.
 
@@ -43,9 +50,9 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from build_portable_setup import build as build_worker  # noqa: E402
 
 MINGW = ROOT / 'runtime/toolchains/llvm-mingw-20251216-ucrt-macos-universal/bin'
-PROGRAMS = {'hello': [], 'https': ['-lwinhttp'], 'endings': [], 'speech': ['-lole32', '-luuid', '-lsapi', '-lwinmm'],
+PROGRAMS = {'hello': [], 'https': ['-lwinhttp'], 'endings': [], 'leftovers': ['-lws2_32'], 'starts': [], 'speech': ['-lole32', '-luuid', '-lsapi', '-lwinmm'],
             'hooks': ['-ld3d11', '-ldxgi', '-ldxguid', '-luuid']}
-ONLY_64_BIT = ('hooks',)
+ONLY_64_BIT = ('hooks', 'starts')
 CONTRACT = json.loads((ROOT / 'docs/candidate-parity-contract.json').read_text())
 MACHINE = {'rosetta': '0x8664', 'fex': '0xaa64'}
 ACCESS_VIOLATION = 0xC0000005
@@ -249,6 +256,30 @@ class Check:
         left = [row for row in subprocess.check_output(['/bin/ps', '-axo', 'comm='], text=True).splitlines() if row.startswith(str(self.root)) and row.endswith('/recall-speech')]
         self.note(not left, f'{kind}: the speaking program ends with the program it speaks for', str(left))
 
+    def starts(self, engine):
+        code, out = self.wine(engine, [self.programs / 'starts-x64.exe', 20, 8], timeout=90)
+        self.note(code == 0 and 'all 20 rounds, 0 failed' in out, f'{engine["kind"]}: programs can start at the same moment', out.strip()[-200:] or str(code))
+        self.stop(engine)
+
+    def leftovers(self, engine):
+        """The FEX engine of 2.0 and 2.1 stops at the first size of 13 beyond a multiple of 16 (REC-184)."""
+        for arch in ('x64', 'x86'):
+            code, out = self.wine(engine, [self.programs / f'leftovers-{arch}.exe'], timeout=60)
+            self.note(code == 0 and 'sizes 32 wrong bytes 0' in out, f'{engine["kind"]}: a full connection takes the rest later, {arch}',
+                      out.strip()[-200:] or str(code))
+        self.stop(engine)
+
+    def controllers(self, engine, program):
+        """tests/controllers/simulated.py on this engine: one check for each kind of controller."""
+        r = subprocess.run([sys.executable, str(ROOT / 'tests/controllers/simulated.py'), str(self.root / 'runtimes' / engine['version']),
+                            *(['--check-program', str(program)] if program else [])],
+                           env=dict(os.environ, TMPDIR=str(self.output)), capture_output=True, text=True)
+        tried = re.findall(r'^(ok|FAILED) +(.+)((?:\n {9}.*)*)', r.stdout, re.M)
+        for result, name, problems in tried:
+            self.note(result == 'ok', f'{engine["kind"]}: controller {name}', ' '.join(problems.split())[:400])
+        if not tried or (r.returncode and all(result == 'ok' for result, *_ in tried)):
+            self.note(False, f'{engine["kind"]}: the simulated controllers', (r.stderr or r.stdout).strip()[-400:])
+
     def dlss(self, engine, probe):
         kind = engine['kind']
         code, events = self.setup('metalfx', '--enabled', 1, '--apply', 1)
@@ -301,8 +332,10 @@ def main():
     parser.add_argument('--dlss-probe', type=Path, help="DXMT's dxmt-nvngx-probe.exe (an x86-64 build, as the game is)")
     parser.add_argument('--offline', action='store_true', help='skip the HTTPS request')
     args = parser.parse_args()
+    controller_check = None
     if args.app:
         resources = args.app.resolve() / 'Contents/Resources'
+        controller_check = resources / 'controller_check.exe'
         pins = json.loads((resources / 'release.json').read_text())['engines']
         args.fex, args.rosetta = resources / pins['fex']['archive'], resources / pins['rosetta']['archive']
     if not args.fex or not args.rosetta:
@@ -332,6 +365,9 @@ def main():
         check.kept(engine, step)
         check.programs_run(engine, args.offline)
         check.speech(engine, step == 'new installation', step != 'switch back')
+        if step != 'switch back':
+            check.leftovers(engine)
+            check.starts(engine)
         if args.dlss_probe:
             check.dlss(engine, args.dlss_probe.resolve())
     # A Windows program run after a switch applies what the update queued, so the steps above can't show what a
@@ -346,6 +382,8 @@ def main():
     listed = {entry['kind']: entry for entry in (events[-1].get('engines', []) if events else [])}
     check.note(all(listed.get(kind, {}).get('installed') for kind in engines) and listed.get(first['kind'], {}).get('in_use') is True,
                'the worker lists both engines installed, the first in use', json.dumps(listed))
+    for engine in (first, second):
+        check.controllers(engine, controller_check)
     (output / 'result.json').write_text(json.dumps({'engines': {kind: {key: str(value) for key, value in engine.items()}
                                                                 for kind, engine in engines.items()},
                                                     'failed': check.failed, 'checks': check.results}, indent=2) + '\n')

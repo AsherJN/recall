@@ -241,6 +241,19 @@ class Runs(unittest.TestCase):
         notes = [line for line in output.read_text().splitlines() if line.startswith('  Notes: ')]
         self.assertEqual(notes, ['  Notes: none', '  Notes: none', '  Notes: FEX was rebuilding its cache, so the start was slower', '  Notes: none'])
 
+    def test_the_performance_text_says_when_a_graphics_switch_was_off(self):
+        # Smooth shader loading and Efficient rendering are on by default (Settings › Graphics), so
+        # only a run without one is worth a note; an older run, or one on Rosetta, says nothing.
+        quit = {'schema': 1, 'status': 0, 'time_unix_ms': 1797102101000}
+        self.leave(exit=quit, conditions={'thermal_state': 0}, extra={'async_shaders': True, 'trim_render_targets': True})
+        self.leave(exit=quit, conditions={'thermal_state': 0}, extra={'async_shaders': False, 'trim_render_targets': True})
+        self.leave(exit=quit, conditions={'thermal_state': 0}, extra={'async_shaders': True, 'trim_render_targets': False})
+        self.leave(exit=quit, conditions={'thermal_state': 0})
+        output = Path(self.temp.name)/'Performance.txt'
+        self.call('performance', '--output', output)
+        notes = [line for line in output.read_text().splitlines() if line.startswith('  Notes: ')]
+        self.assertEqual(notes, ['  Notes: none', '  Notes: Efficient rendering was off', '  Notes: Smooth shader loading was off', '  Notes: none'])
+
     def test_force_quit_then_play_at_once_keeps_the_runs_end(self):
         """Force Quit ends the game; Play a moment later starts a launch, which stops the old
         session's monitor before its next look at the session (every ten seconds). The monitor

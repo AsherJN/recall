@@ -487,16 +487,16 @@ class DisplaySetup(setup.NativeSetup):
         probe=self.base/'Recall.app/Contents/Resources/controller_check.exe'
         probe.parent.mkdir(parents=True,exist_ok=True);probe.write_text('fixture')
         return probe,calls
-    def controller_check(self,probe,until):
-        """Runs the check until an event named UNTIL arrives, closes it as the app does, and returns
-        every event."""
+    def controller_check(self,probe,until,times=1):
+        """Runs the check until an event named UNTIL has arrived TIMES times, closes it as the app does,
+        and returns every event."""
         worker=subprocess.Popen([str(self.binary),'controller-check','--root',str(self.root),'--probe',str(probe)],
                                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
         self.addCleanup(worker.kill);self.addCleanup(worker.stdout.close)
         events=[]
         for line in worker.stdout:
             events.append(json.loads(line))
-            if events[-1]['stage']==until:break
+            if sum(e['stage']==until for e in events)==times:break
         worker.stdin.close()
         events+=[json.loads(line) for line in worker.stdout]
         self.assertEqual(worker.wait(timeout=20),0,events)
@@ -508,13 +508,18 @@ class DisplaySetup(setup.NativeSetup):
         # for numbers, is passed over.
         probe,calls=self.controller_fixture(['waiting','slot 0','state 0000 0 0','state 1000 0 255','state 0040 0 0 -12000 32767 0 -32768',
                                              'state 0000 0 0 1 2 3','state 0000 0 0 a b c d','rate 250','lost','waiting',
-                                             'state zz 0 0','slot 9','anything else'])
+                                             'state zz 0 0','slot 9','anything else','pad ps4','pad ps3 usb','pad ps5 wifi',
+                                             # REC-185: a PlayStation controller, which Overwatch reads itself, has no slot.
+                                             'pad ps4 bluetooth','state 1000 0 0 0 0 0 0','lost','pad ps5 usb','lost','waiting'])
         prefix=self.root/'controller-check/prefix'
-        events=self.controller_check(probe,'controller_waiting')
+        events=self.controller_check(probe,'controller_waiting',3)
         self.assertEqual([e['stage'] for e in events],['controller_check_preparing','controller_check_started','controller_waiting',
             'controller_connected','controller_input','controller_input','controller_input','controller_rate','controller_lost','controller_waiting',
+            'controller_connected','controller_input','controller_lost','controller_connected','controller_lost','controller_waiting',
             'controller_check_ended'])
-        self.assertEqual(events[3]['slot'],0)
+        self.assertEqual(events[3],{'stage':'controller_connected','slot':0})
+        self.assertEqual(events[10],{'stage':'controller_connected','model':'ps4','connection':'bluetooth'})
+        self.assertEqual(events[13],{'stage':'controller_connected','model':'ps5','connection':'usb'})
         self.assertEqual(events[5],{'stage':'controller_input','buttons':0x1000,'left_trigger':0,'right_trigger':255})
         self.assertEqual(events[6],{'stage':'controller_input','buttons':0x40,'left_trigger':0,'right_trigger':0,
                                     'left_x':-12000,'left_y':32767,'right_x':0,'right_y':-32768})

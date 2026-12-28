@@ -2260,6 +2260,30 @@ index 4dcf50d16f0..ac9f007ed28 100644
      /* a killed thread is not suspended, it ends when its unix call returns */
      if (data && data->aborted)
      {
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index b8e116669ef..1208c52eb5b 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1415,7 +1415,7 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+ 
+             addr_size = max( 0, async->addr_len );
+             async_size = offsetof( struct async_send_ioctl, iov[1] ) + data_size + addr_size
+-                         + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
++                         + 15 + sizeof(IO_STATUS_BLOCK) + sizeof(IO_STATUS_BLOCK32);
+             if (!(rem_async = (struct async_send_ioctl *)alloc_fileio( async_size, async_send_proc )))
+             {
+                 status = STATUS_NO_MEMORY;
+@@ -1442,6 +1442,10 @@ static NTSTATUS sock_send( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+                 rem_async->addr_len = async->addr_len;
+                 rem_async->iov_cursor = 0;
+                 rem_async->sent_len = 0;
++                /* Recall: the data can have any size, so align the status blocks that follow it.
++                 * set_async_iosb() writes the status with a store-release, which faults on ARM64
++                 * when it crosses a 16-byte boundary. */
++                p = (char *)(((ULONG_PTR)p + 15) & ~(ULONG_PTR)15);
+                 rem_io = (IO_STATUS_BLOCK *)p;
+                 p += sizeof(IO_STATUS_BLOCK);
+                 rem_io->Pointer = p;
 diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
 index a3bcbec4f97..cef80500697 100644
 --- a/dlls/ntdll/unix/sync.c
@@ -3572,43 +3596,136 @@ index c2823e13f8d..d02328cf23f 100644
  	main.c \
  	unixlib.c \
 diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
-index bea3f6ce923..f563ea45ab7 100644
+index bea3f6ce923..ebfccd49f28 100644
 --- a/dlls/winebus.sys/bus_iohid.c
 +++ b/dlls/winebus.sys/bus_iohid.c
-@@ -474,6 +474,16 @@ static void handle_RemovalCallback(void *context, IOReturn result, void *sender,
+@@ -381,12 +381,6 @@ exit:
+     if (!ret) desc->bus_type = BUS_TYPE_UNKNOWN;
+ }
+ 
+-static BOOL is_joystick_or_gamepad(const USAGE_AND_PAGE *usages)
+-{
+-    return usages->UsagePage == HID_USAGE_PAGE_GENERIC &&
+-           (usages->Usage == HID_USAGE_GENERIC_JOYSTICK || usages->Usage == HID_USAGE_GENERIC_GAMEPAD);
+-}
+-
+ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *sender, IOHIDDeviceRef IOHIDDevice)
+ {
+     struct device_desc desc =
+@@ -415,7 +409,8 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
+             desc.bus_type = BUS_TYPE_USB;
+     }
+ 
+-    if (!is_joystick_or_gamepad(&usages))
++    if (usages.UsagePage != HID_USAGE_PAGE_GENERIC ||
++        !(usages.Usage == HID_USAGE_GENERIC_JOYSTICK || usages.Usage == HID_USAGE_GENERIC_GAMEPAD))
+     {
+         /* winebus isn't currently meant to handle anything but these, and
+          * opening keyboards, mice, or the Touch Bar on older MacBooks triggers
+@@ -474,91 +469,6 @@ static void handle_RemovalCallback(void *context, IOReturn result, void *sender,
      else WARN("failed to find device for iohid device %p\n", IOHIDDevice);
  }
  
-+/* Some Bluetooth Xbox gamepads use the PID page for rumble.
-+ * Apply the PID rule only to joysticks. Use the primary usage from macOS
-+ * to identify the same device type for SDL and raw HID. */
-+/* joystick PID routing: begin (tests/test_controller_axes.py) */
-+static BOOL is_pid_joystick(const USAGE_AND_PAGE *usages)
-+{
-+    return usages->UsagePage == HID_USAGE_PAGE_GENERIC && usages->Usage == HID_USAGE_GENERIC_JOYSTICK;
-+}
-+/* joystick PID routing: end */
-+
- static BOOL report_descriptor_has_pid(const UInt8 *desc, CFIndex length)
- {
-     CFIndex pos = 0;
-@@ -544,13 +554,15 @@ NTSTATUS iohid_device_has_pid(void *args)
-         usages.UsagePage = get_ioregistry_number_value(service, CFSTR(kIOHIDPrimaryUsagePageKey), &value) ? value : 0;
-         usages.Usage = get_ioregistry_number_value(service, CFSTR(kIOHIDPrimaryUsageKey), &value) ? value : 0;
- 
+-static BOOL report_descriptor_has_pid(const UInt8 *desc, CFIndex length)
+-{
+-    CFIndex pos = 0;
+-
+-    while (pos < length)
+-    {
+-        UInt8 prefix = desc[pos], size = prefix & 3, type = (prefix >> 2) & 3, tag = prefix >> 4;
+-        UInt32 value = 0;
+-        UInt8 i;
+-
+-        if (prefix == 0xfe) /* long item: size, tag, then size bytes of data */
+-        {
+-            if (length - pos < 3) return FALSE;
+-            pos += 3 + desc[pos + 1];
+-            continue;
+-        }
+-
+-        if (size == 3) size = 4;
+-        if (length - pos - 1 < size) return FALSE;
+-        for (i = 0; i < size; i++) value |= (UInt32)desc[pos + 1 + i] << (8 * i);
+-        pos += 1 + size;
+-
+-        /* a global Usage Page item, or a local Usage item with its usage page in the high word */
+-        if (type == 1 && tag == 0 && value == HID_USAGE_PAGE_PID) return TRUE;
+-        if (type == 2 && tag == 0 && size == 4 && (value >> 16) == HID_USAGE_PAGE_PID) return TRUE;
+-    }
+-
+-    return FALSE;
+-}
+-
+-static BOOL set_matching_number(CFMutableDictionaryRef matching, CFStringRef key, SInt32 value)
+-{
+-    CFNumberRef number;
+-
+-    if (!(number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &value))) return FALSE;
+-    CFDictionarySetValue(matching, key, number);
+-    CFRelease(number);
+-    return TRUE;
+-}
+-
+-NTSTATUS iohid_device_has_pid(void *args)
+-{
+-    struct iohid_device_has_pid_params *params = args;
+-    CFMutableDictionaryRef matching;
+-    io_iterator_t iterator;
+-    io_service_t service;
+-    CFTypeRef data;
+-
+-    params->has_pid = FALSE;
+-
+-    if (!(matching = IOServiceMatching(kIOHIDDeviceKey))) return STATUS_NO_MEMORY;
+-    if (!set_matching_number(matching, CFSTR(kIOHIDVendorIDKey), params->vid) ||
+-        !set_matching_number(matching, CFSTR(kIOHIDProductIDKey), params->pid))
+-    {
+-        CFRelease(matching);
+-        return STATUS_NO_MEMORY;
+-    }
+-
+-    /* IOServiceGetMatchingServices releases the matching dictionary */
+-    if (IOServiceGetMatchingServices(0, matching, &iterator) != KERN_SUCCESS) return STATUS_UNSUCCESSFUL;
+-
+-    while (!params->has_pid && (service = IOIteratorNext(iterator)))
+-    {
+-        USAGE_AND_PAGE usages;
+-        UINT value;
+-
+-        /* only a service handle_DeviceMatchingCallback also takes, or the device would get no copy at all */
+-        usages.UsagePage = get_ioregistry_number_value(service, CFSTR(kIOHIDPrimaryUsagePageKey), &value) ? value : 0;
+-        usages.Usage = get_ioregistry_number_value(service, CFSTR(kIOHIDPrimaryUsageKey), &value) ? value : 0;
+-
 -        if (is_joystick_or_gamepad(&usages) &&
-+        /* joystick PID probe: begin (tests/test_controller_axes.py) */
-+        if (is_pid_joystick(&usages) &&
-             (data = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), kCFAllocatorDefault, 0)))
-         {
-             if (CFGetTypeID(data) == CFDataGetTypeID())
-                 params->has_pid = report_descriptor_has_pid(CFDataGetBytePtr(data), CFDataGetLength(data));
-             CFRelease(data);
-         }
-+        /* joystick PID probe: end */
-         IOObjectRelease(service);
-     }
-     IOObjectRelease(iterator);
+-            (data = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), kCFAllocatorDefault, 0)))
+-        {
+-            if (CFGetTypeID(data) == CFDataGetTypeID())
+-                params->has_pid = report_descriptor_has_pid(CFDataGetBytePtr(data), CFDataGetLength(data));
+-            CFRelease(data);
+-        }
+-        IOObjectRelease(service);
+-    }
+-    IOObjectRelease(iterator);
+-
+-    TRACE("vid %04x, pid %04x, has_pid %u.\n", params->vid, params->pid, params->has_pid);
+-    return STATUS_SUCCESS;
+-}
+-
+ NTSTATUS iohid_bus_init(void *args)
+ {
+     TRACE("args %p\n", args);
+@@ -633,11 +543,4 @@ NTSTATUS iohid_bus_stop(void *args)
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+-NTSTATUS iohid_device_has_pid(void *args)
+-{
+-    struct iohid_device_has_pid_params *params = args;
+-    params->has_pid = FALSE;
+-    return STATUS_NOT_IMPLEMENTED;
+-}
+-
+ #endif /* __APPLE__ */
 diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
 index 02ab022db01..e8dcf7f0708 100644
 --- a/dlls/winebus.sys/bus_sdl.c
@@ -4481,9 +4598,57 @@ index 00000000000..61d5445d13c
 +
 +#endif /* __APPLE__ */
 diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
-index fd7b85a5686..b9080ca8aef 100644
+index fd7b85a5686..50d16391d5d 100644
 --- a/dlls/winebus.sys/main.c
 +++ b/dlls/winebus.sys/main.c
+@@ -194,6 +194,7 @@ static BOOL has_unique_serial_number(struct device_desc *desc)
+ 
+ static WCHAR *get_instance_id(DEVICE_OBJECT *device)
+ {
++    static const WCHAR xinput_suffix[] = L"&xinput";
+     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
+     WCHAR *dst;
+ 
+@@ -205,8 +206,15 @@ static WCHAR *get_instance_id(DEVICE_OBJECT *device)
+      */
+     if (ext->desc.interface == -1 && ext->unique_serial)
+     {
+-        if ((dst = ExAllocatePool(PagedPool, (wcslen(ext->desc.serialnumber) + 1) * sizeof(WCHAR))))
++        SIZE_T len = wcslen(ext->desc.serialnumber) + ARRAY_SIZE(xinput_suffix);
++
++        /* Recall: the driver is chosen once for each instance ID and then kept. A pad that was plain HID before
++         * (Recall 2.0 and 2.1) would never become an XInput pad under the same ID, so those have their own. */
++        if ((dst = ExAllocatePool(PagedPool, len * sizeof(WCHAR))))
++        {
+             wcscpy(dst, ext->desc.serialnumber);
++            if (ext->desc.is_gamepad) wcscat(dst, xinput_suffix);
++        }
+         return dst;
+     }
+ 
+@@ -572,19 +580,11 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages,
+         if (pid == 0xbd64) prefer_hidraw = TRUE; /* Winwing Orion Throttle Base II */
+         if (pid == 0xbef0) prefer_hidraw = TRUE; /* Winwing Orion Combat Rudder Pedals */
+         break;
+-    case 0x057e:
+-        if (pid == 0x057e) prefer_hidraw = TRUE; /* Joy-Con L */
+-        if (pid == 0x2007) prefer_hidraw = TRUE; /* Joy-Con R */
+-        if (pid == 0x2009) prefer_hidraw = TRUE; /* Pro Controller */
+-        break;
+     }
+ 
+-    /* through SDL, a force feedback joystick on macOS has no effects; its own PID reports work */
+-    if (!prefer_hidraw)
+-    {
+-        struct iohid_device_has_pid_params params = {.vid = vid, .pid = pid};
+-        if (!winebus_call(iohid_has_pid, &params) && params.has_pid) prefer_hidraw = TRUE;
+-    }
++    /* Recall: only PlayStation pads are read raw by Overwatch. Every other pad reaches it as an XInput pad, which
++     * SDL makes of it; its own reports have another layout. Upstream prefers the raw copy of Nintendo's pads here,
++     * and the Mac port did of any device with force feedback, as every Xbox pad on Bluetooth is (REC-185). */
+ 
+     RtlInitUnicodeString(&str, L"EnableHidraw");
+     if (!NtQueryValueKey(driver_key, &str, KeyValuePartialInformation, info,
 @@ -1324,6 +1324,21 @@ static NTSTATUS iohid_driver_init(void)
      return bus_main_thread_start(&bus);
  }
@@ -4523,13 +4688,14 @@ index fd7b85a5686..b9080ca8aef 100644
          WaitForMultipleObjects(bus_count, bus_thread, TRUE, INFINITE);
          while (bus_count--) CloseHandle(bus_thread[bus_count]);
 diff --git a/dlls/winebus.sys/unix_private.h b/dlls/winebus.sys/unix_private.h
-index 75adb9ae0d9..cbc7cd18e04 100644
+index 75adb9ae0d9..19fe00d171e 100644
 --- a/dlls/winebus.sys/unix_private.h
 +++ b/dlls/winebus.sys/unix_private.h
-@@ -234,6 +234,9 @@ extern NTSTATUS iohid_bus_init(void *);
+@@ -233,7 +233,9 @@ extern NTSTATUS udev_bus_stop(void *);
+ extern NTSTATUS iohid_bus_init(void *);
  extern NTSTATUS iohid_bus_wait(void *);
  extern NTSTATUS iohid_bus_stop(void *);
- extern NTSTATUS iohid_device_has_pid(void *);
+-extern NTSTATUS iohid_device_has_pid(void *);
 +extern NTSTATUS xbox_bus_init(void *);
 +extern NTSTATUS xbox_bus_wait(void *);
 +extern NTSTATUS xbox_bus_stop(void *);
@@ -4537,13 +4703,14 @@ index 75adb9ae0d9..cbc7cd18e04 100644
  extern void bus_event_cleanup(struct bus_event *event);
  extern void bus_event_queue_destroy(struct list *queue);
 diff --git a/dlls/winebus.sys/unixlib.c b/dlls/winebus.sys/unixlib.c
-index 81adcab81e4..3cbaded3f29 100644
+index 81adcab81e4..0ae00e549e9 100644
 --- a/dlls/winebus.sys/unixlib.c
 +++ b/dlls/winebus.sys/unixlib.c
-@@ -317,6 +317,9 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+@@ -316,7 +316,9 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     iohid_bus_init,
      iohid_bus_wait,
      iohid_bus_stop,
-     iohid_device_has_pid,
+-    iohid_device_has_pid,
 +    xbox_bus_init,
 +    xbox_bus_wait,
 +    xbox_bus_stop,
@@ -4551,7 +4718,7 @@ index 81adcab81e4..3cbaded3f29 100644
      keyboard_device_create,
      unix_device_remove,
 diff --git a/dlls/winebus.sys/unixlib.h b/dlls/winebus.sys/unixlib.h
-index 038db491b8d..20c0efbe0e5 100644
+index 038db491b8d..f774cd2a041 100644
 --- a/dlls/winebus.sys/unixlib.h
 +++ b/dlls/winebus.sys/unixlib.h
 @@ -71,6 +71,11 @@ struct bus_options
@@ -4566,10 +4733,25 @@ index 038db491b8d..20c0efbe0e5 100644
  enum bus_event_type
  {
      BUS_EVENT_TYPE_NONE,
-@@ -156,6 +161,9 @@ enum unix_funcs
+@@ -137,13 +142,6 @@ struct device_report_params
+     IO_STATUS_BLOCK *io;
+ };
+ 
+-struct iohid_device_has_pid_params
+-{
+-    UINT vid;
+-    UINT pid;
+-    BOOL has_pid;
+-};
+-
+ enum unix_funcs
+ {
+     sdl_init,
+@@ -155,7 +153,9 @@ enum unix_funcs
+     iohid_init,
      iohid_wait,
      iohid_stop,
-     iohid_has_pid,
+-    iohid_has_pid,
 +    xbox_init,
 +    xbox_wait,
 +    xbox_stop,
@@ -5679,10 +5861,10 @@ index b450cffee98..9504ab29fe0 100644
  
  
 diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
-index 61ce346d506..965d1bfd31f 100644
+index 61ce346d506..3fe82c769ef 100644
 --- a/dlls/winemac.drv/cocoa_app.m
 +++ b/dlls/winemac.drv/cocoa_app.m
-@@ -19,17 +19,1258 @@
+@@ -19,17 +19,1394 @@
   */
  
  #import "config.h"
@@ -5802,6 +5984,106 @@ index 61ce346d506..965d1bfd31f 100644
 +    long long posted_x, posted_y;   /* the whole counts delivered, Windows orientation */
 +    unsigned int sources;
 +} raw_stats;
++
++/* Motion on its way to the Cocoa main thread, which sends it to Wine (raw_flush).  One
++ * delivery at a time is under way, and motion that arrives before it runs joins it.  Each
++ * report used to queue a delivery of its own: with the main thread behind (a slow answer
++ * from Wine's server, a stall) they piled up, a second of a 1000 Hz mouse a thousand of
++ * them, each one a call into Wine, and AppKit's events waited behind them all: the keys
++ * AppKit carries arrived seconds late, a release among them (a key stuck down), and with
++ * no pointer event in time HID's motion went unconfirmed and was dropped (December 27,
++ * 2026: a first session with every cache empty, where macOS itself reported the game a
++ * second slow to take its input).  Now the main thread is never more than one delivery
++ * behind, and that one carries everything.  A button change takes the motion before it
++ * into its own delivery (raw_button), which keeps their order: raw_hop_epoch moves on, so
++ * the delivery under way finds nothing of its own and what follows the change starts a
++ * new one.  Under raw_hop_lock; raw_hop_since is atomic. */
++static os_unfair_lock raw_hop_lock = OS_UNFAIR_LOCK_INIT;
++static int raw_hop_x, raw_hop_y;
++static HWND raw_hop_hwnd;
++static unsigned long raw_hop_time_ms;
++static unsigned long long raw_hop_first;        /* statistics: the oldest report in it */
++static unsigned int raw_hop_epoch;
++static BOOL raw_hop_under_way;
++static unsigned long long raw_hop_since;        /* uptime ns since when deliveries have waited; 0: none waits */
++/* Statistics, atomic: reports that joined a delivery under way, and Wine's time per delivery. */
++static unsigned long long raw_hop_merged, raw_send_count, raw_send_ns, raw_send_max_ns;
++
++/* Whether this is still the Cocoa main thread.  When the process exits Wine ends that thread, and
++ * libdispatch then runs what is left of its queue on a worker, a thread Wine does not know: a
++ * delivery made there crashed in Wine's server call, and macOS showed "quit unexpectedly" after
++ * the game had closed (six lab visits in a row, December 27, 2026). */
++static inline BOOL raw_on_main_thread(void)
++{
++    return pthread_main_np() != 0;
++}
++
++/* Main thread: motion to Wine. */
++static void raw_send(HWND hwnd, int x, int y, unsigned long time_ms, unsigned long long first_ns)
++{
++    unsigned long long start = macdrv_stat_clock();
++
++    if (!raw_on_main_thread()) return;
++
++    /* MOUSEEVENTF_MOVE_NOCOALESCE: win32u keeps plain motion back
++       (accum_mouse_motion) until an input with this flag, a button or
++       the wheel sends it, and nothing else follows a raw delivery. */
++    macdrv_send_mouse_input(hwnd, MOUSEEVENTF_MOVE_NOCOALESCE, x, y, 0, time_ms, NULL);
++    if (start && macdrv_input_stats_on)
++    {
++        unsigned long long now = macdrv_stat_clock(), took = now - start;
++
++        __atomic_add_fetch(&raw_send_count, 1, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&raw_send_ns, took, __ATOMIC_RELAXED);
++        if (took > __atomic_load_n(&raw_send_max_ns, __ATOMIC_RELAXED))
++            __atomic_store_n(&raw_send_max_ns, took, __ATOMIC_RELAXED);
++        /* Statistics: from the oldest GCMouse report in it, whatever its event time. */
++        if (first_ns)
++        {
++            unsigned long long delay = now - first_ns;
++
++            MACDRV_STAT_ADD(delivered_timed, 1);
++            MACDRV_STAT_ADD(delivery_ns, delay);
++            MACDRV_STAT_MAX(delivery_max_ns, delay);
++        }
++    }
++}
++
++/* Main thread: the delivery queued while raw_hop_epoch was epoch. */
++static void raw_hop_deliver(unsigned int epoch)
++{
++    HWND hwnd;
++    int x, y;
++    unsigned long time_ms;
++    unsigned long long first_ns;
++
++    os_unfair_lock_lock(&raw_hop_lock);
++    if (epoch != raw_hop_epoch)
++    {
++        os_unfair_lock_unlock(&raw_hop_lock);
++        return;     /* a button change took its motion along */
++    }
++    x = raw_hop_x;
++    y = raw_hop_y;
++    hwnd = raw_hop_hwnd;
++    time_ms = raw_hop_time_ms;
++    first_ns = raw_hop_first;
++    raw_hop_x = raw_hop_y = 0;
++    raw_hop_first = 0;
++    raw_hop_under_way = FALSE;
++    __atomic_store_n(&raw_hop_since, 0, __ATOMIC_RELAXED);
++    os_unfair_lock_unlock(&raw_hop_lock);
++    if (x || y) raw_send(hwnd, x, y, time_ms, first_ns);
++}
++
++/* Main thread: the button change that made raw_hop_epoch epoch has its turn.  It waited like any
++ * delivery, so clicks do not cut short how long the main thread is known to be behind. */
++static void raw_hop_reached(unsigned int epoch)
++{
++    os_unfair_lock_lock(&raw_hop_lock);
++    if (epoch == raw_hop_epoch && !raw_hop_under_way) __atomic_store_n(&raw_hop_since, 0, __ATOMIC_RELAXED);
++    os_unfair_lock_unlock(&raw_hop_lock);
++}
 +
 +/* Cocoa-thread input statistics, reported with macdrv_input_stats. */
 +static struct
@@ -5930,6 +6212,7 @@ index 61ce346d506..965d1bfd31f 100644
 +static struct
 +{
 +    unsigned long long reports, buttons, withheld, released;
++    unsigned long long behind;      /* confirmed only because the main thread was behind (hid_confirmed) */
 +} hid_stats;
 +static struct
 +{
@@ -6435,23 +6718,23 @@ index 61ce346d506..965d1bfd31f 100644
 +        unsigned long time_ms = [[WineApplicationController sharedController]
 +                                 ticksForEventTime:real_time ? now / 1e9 : 0];
 +        unsigned long long first_ns = raw_pending_first;
++        unsigned int epoch;
++        BOOL start;
 +
 +        raw_pending_first = 0;
-+        dispatch_async(dispatch_get_main_queue(), ^{
-+            /* MOUSEEVENTF_MOVE_NOCOALESCE: win32u keeps plain motion back
-+               (accum_mouse_motion) until an input with this flag, a button or
-+               the wheel sends it, and nothing else follows a raw delivery. */
-+            macdrv_send_mouse_input(hwnd, MOUSEEVENTF_MOVE_NOCOALESCE, x, y, 0, time_ms, NULL);
-+            /* Statistics: from the oldest GCMouse report in it, whatever its event time. */
-+            if (first_ns && macdrv_input_stats_on)
-+            {
-+                unsigned long long delay = macdrv_stat_clock() - first_ns;
-+
-+                MACDRV_STAT_ADD(delivered_timed, 1);
-+                MACDRV_STAT_ADD(delivery_ns, delay);
-+                MACDRV_STAT_MAX(delivery_max_ns, delay);
-+            }
-+        });
++        os_unfair_lock_lock(&raw_hop_lock);
++        raw_hop_x += x;
++        raw_hop_y += y;
++        raw_hop_hwnd = hwnd;
++        raw_hop_time_ms = time_ms;
++        if (!raw_hop_first) raw_hop_first = first_ns;
++        start = !raw_hop_under_way;
++        raw_hop_under_way = TRUE;
++        epoch = raw_hop_epoch;
++        if (!raw_hop_since) __atomic_store_n(&raw_hop_since, now, __ATOMIC_RELAXED);
++        os_unfair_lock_unlock(&raw_hop_lock);
++        if (start) dispatch_async(dispatch_get_main_queue(), ^{ raw_hop_deliver(epoch); });
++        else __atomic_add_fetch(&raw_hop_merged, 1, __ATOMIC_RELAXED);
 +        mouselook_move_position(x, y);
 +        raw_pending_x -= x;
 +        raw_pending_y -= y;
@@ -6634,9 +6917,33 @@ index 61ce346d506..965d1bfd31f 100644
 +            data = 1 << (button - 3);
 +            break;
 +        }
-+        dispatch_async(dispatch_get_main_queue(), ^{
-+            macdrv_send_mouse_input(hwnd, flags, 0, 0, data, time_ms, NULL);
-+        });
++        {
++            /* The motion on its way goes first, in this delivery (raw_hop_epoch). */
++            HWND motion_hwnd;
++            int motion_x, motion_y;
++            unsigned long motion_time_ms;
++            unsigned long long motion_first;
++            unsigned int epoch;
++
++            os_unfair_lock_lock(&raw_hop_lock);
++            motion_x = raw_hop_x;
++            motion_y = raw_hop_y;
++            motion_hwnd = raw_hop_hwnd;
++            motion_time_ms = raw_hop_time_ms;
++            motion_first = raw_hop_first;
++            raw_hop_x = raw_hop_y = 0;
++            raw_hop_first = 0;
++            raw_hop_under_way = FALSE;
++            epoch = ++raw_hop_epoch;
++            if (!raw_hop_since) __atomic_store_n(&raw_hop_since, now, __ATOMIC_RELAXED);
++            os_unfair_lock_unlock(&raw_hop_lock);
++            dispatch_async(dispatch_get_main_queue(), ^{
++                if (!raw_on_main_thread()) return;
++                raw_hop_reached(epoch);
++                if (motion_x || motion_y) raw_send(motion_hwnd, motion_x, motion_y, motion_time_ms, motion_first);
++                macdrv_send_mouse_input(hwnd, flags, 0, 0, data, time_ms, NULL);
++            });
++        }
 +        button_remember(now, button, pressed, BUTTON_RAW, hid);
 +        button_stats.raw_posted++;
 +    }
@@ -6659,9 +6966,20 @@ index 61ce346d506..965d1bfd31f 100644
 +{
 +    unsigned long long now = raw_clock(), seen = __atomic_load_n(&macos_mouse_last, __ATOMIC_RELAXED);
 +
++    unsigned long long since = __atomic_load_n(&raw_hop_since, __ATOMIC_RELAXED);
++
 +    if (seen + hid_confirm_window > now)
 +    {
 +        hid_unconfirmed_since = 0;
++        return TRUE;
++    }
++    /* Deliveries have waited for the main thread since then, and AppKit's events wait with
++       them: none could be seen, so what was confirmed when the wait began still is, for as
++       long as motion may be held (after that it is held, then dropped, as before). */
++    if (since && seen + hid_confirm_window > since && now - since < hid_hold_limit)
++    {
++        hid_unconfirmed_since = 0;
++        hid_stats.behind++;
 +        return TRUE;
 +    }
 +    if (!hid_unconfirmed_since || seen > hid_unconfirmed_since) hid_unconfirmed_since = now;
@@ -6941,7 +7259,7 @@ index 61ce346d506..965d1bfd31f 100644
  static NSString* const WineAppWaitQueryResponseMode = @"WineAppWaitQueryResponseMode";
  
  // Posted in this process by winecoreaudio.drv around the system prompt for
-@@ -85,6 +1326,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -85,6 +1462,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
  }
  
  
@@ -6950,7 +7268,7 @@ index 61ce346d506..965d1bfd31f 100644
  @implementation WineApplication
  
  @synthesize wineController;
-@@ -125,6 +1368,35 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -125,6 +1504,35 @@ static NSString* WineLocalizedString(unsigned int stringID)
  @end
  
  
@@ -6986,7 +7304,7 @@ index 61ce346d506..965d1bfd31f 100644
  @implementation WineApplicationController
  
      @synthesize keyboardType, lastFlagsChanged;
-@@ -198,6 +1470,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -198,6 +1606,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
  
              windowsBeingDragged = [[NSMutableSet alloc] init];
  
@@ -7001,7 +7319,7 @@ index 61ce346d506..965d1bfd31f 100644
              if (!requests || !requestsManipQueue || !eventQueues || !eventQueuesLock ||
                  !keyWindows || !originalDisplayModes || !latentDisplayModes ||
                  !reportedLatentDisplayModes)
-@@ -209,6 +1489,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -209,6 +1625,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
              [self setupObservations];
  
              keyboardType = LMGetKbdType();
@@ -7012,7 +7330,7 @@ index 61ce346d506..965d1bfd31f 100644
  
              if ([NSApp isActive])
                  [self applicationDidBecomeActive:nil];
-@@ -243,6 +1527,62 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -243,6 +1663,62 @@ static NSString* WineLocalizedString(unsigned int stringID)
          [super dealloc];
      }
  
@@ -7075,7 +7393,7 @@ index 61ce346d506..965d1bfd31f 100644
      - (void) transformProcessToForeground:(BOOL)activateIfTransformed
      {
          if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular)
-@@ -298,6 +1638,23 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -298,6 +1774,23 @@ static NSString* WineLocalizedString(unsigned int stringID)
              [item setSubmenu:submenu];
              [mainMenu addItem:item];
  
@@ -7099,7 +7417,7 @@ index 61ce346d506..965d1bfd31f 100644
              // Window menu
              submenu = [[[NSMenu alloc] initWithTitle:WineLocalizedString(STRING_MENU_WINDOW)] autorelease];
              [submenu addItemWithTitle:WineLocalizedString(STRING_MENU_ITEM_MINIMIZE)
-@@ -324,6 +1681,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -324,6 +1817,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
              [NSApp setMainMenu:mainMenu];
              [NSApp setWindowsMenu:submenu];
  
@@ -7109,7 +7427,7 @@ index 61ce346d506..965d1bfd31f 100644
              [NSApp setApplicationIconImage:self.applicationIcon];
          }
      }
-@@ -436,15 +1796,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -436,15 +1932,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
      {
          TISInputSourceRef inputSource, inputSourceLayout;
  
@@ -7126,7 +7444,7 @@ index 61ce346d506..965d1bfd31f 100644
          if (!force && EqualInputSource(inputSource, lastKeyboardInputSource) &&
              EqualInputSource(inputSourceLayout, lastKeyboardLayoutInputSource))
          {
-@@ -453,6 +1806,30 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -453,6 +1942,30 @@ static NSString* WineLocalizedString(unsigned int stringID)
              return;
          }
  
@@ -7157,7 +7475,7 @@ index 61ce346d506..965d1bfd31f 100644
          if (lastKeyboardInputSource)
              CFRelease(lastKeyboardInputSource);
          lastKeyboardInputSource = inputSource;
-@@ -491,12 +1868,36 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -491,12 +2004,36 @@ static NSString* WineLocalizedString(unsigned int stringID)
          }
      }
  
@@ -7194,7 +7512,7 @@ index 61ce346d506..965d1bfd31f 100644
      - (void) setKeyboardType:(CGEventSourceKeyboardType)newType
      {
          if (newType != keyboardType)
-@@ -510,6 +1911,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -510,6 +2047,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
      {
          TRACE("\n");
          macdrv_layout_list_needs_update = TRUE;
@@ -7203,7 +7521,7 @@ index 61ce346d506..965d1bfd31f 100644
      }
  
      - (CGFloat) primaryScreenHeight
-@@ -818,6 +2221,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -818,6 +2357,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
          macdrv_event* event;
          WineEventQueue* queue;
  
@@ -7215,7 +7533,7 @@ index 61ce346d506..965d1bfd31f 100644
          event = macdrv_create_event(DISPLAYS_CHANGED, nil);
          event->displays_changed.activating = activating;
  
-@@ -999,8 +2407,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -999,8 +2543,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 displays are captured, macOS neither switches applications on
                 Command-Tab nor passes the key to the application, so the user
                 could not leave.  The modes are given back when the application
@@ -7230,7 +7548,7 @@ index 61ce346d506..965d1bfd31f 100644
              {
                  // If we don't know the original mode of the display, the current
                  // mode must be the original.  We should re-query the current mode
-@@ -1046,39 +2458,6 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1046,39 +2594,6 @@ static NSString* WineLocalizedString(unsigned int stringID)
          return displaysCapturedForFullscreen;
      }
  
@@ -7270,7 +7588,7 @@ index 61ce346d506..965d1bfd31f 100644
      /* Cursor Location Assistance (shake to locate) can hold back presents the
         way hiding the cursor does, so it is off while the pointer is on a Wine
         window, whatever the cursor.  The options are left alone while inactive
-@@ -1102,7 +2481,15 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1102,7 +2617,15 @@ static NSString* WineLocalizedString(unsigned int stringID)
              [NSApp setPresentationOptions:options];
      }
  
@@ -7287,7 +7605,7 @@ index 61ce346d506..965d1bfd31f 100644
         application set, not what the window server shows.  The two can
         differ, for example when the cursor was set while the application was
         inactive, or when activation or a full-screen switch put the arrow
-@@ -1112,29 +2499,39 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1112,29 +2635,39 @@ static NSString* WineLocalizedString(unsigned int stringID)
      {
          if (force || lastTargetWindow)
          {
@@ -7336,7 +7654,7 @@ index 61ce346d506..965d1bfd31f 100644
              }
          }
      }
-@@ -1180,6 +2577,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1180,6 +2713,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
          {
              clientWantsCursorHidden = TRUE;
              [self updateCursor:TRUE];
@@ -7344,7 +7662,7 @@ index 61ce346d506..965d1bfd31f 100644
          }
      }
  
-@@ -1188,7 +2586,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1188,7 +2722,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
          if (clientWantsCursorHidden)
          {
              clientWantsCursorHidden = FALSE;
@@ -7355,7 +7673,7 @@ index 61ce346d506..965d1bfd31f 100644
          }
      }
  
-@@ -1257,6 +2658,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1257,6 +2794,14 @@ static NSString* WineLocalizedString(unsigned int stringID)
          [cursorTimer invalidate];
          self.cursorTimer = nil;
  
@@ -7370,7 +7688,7 @@ index 61ce346d506..965d1bfd31f 100644
          if ([frames count])
          {
              if ([frames count] > 1)
-@@ -1293,7 +2702,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1293,7 +2838,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
      {
          NSImage* nsimage = nil;
  
@@ -7381,7 +7699,7 @@ index 61ce346d506..965d1bfd31f 100644
          {
              NSSize bestSize = NSZeroSize;
              id image;
-@@ -1342,164 +2753,1002 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1342,164 +2889,1008 @@ static NSString* WineLocalizedString(unsigned int stringID)
              CGDisplayModeRelease(mode);
          }
  
@@ -8234,6 +8552,10 @@ index 61ce346d506..965d1bfd31f 100644
 +        __block __typeof__(hid_stats) hid = {0};
 +        __block __typeof__(hid_shadow) shadow = {0};
 +        __typeof__(button_stats) buttons;
++        unsigned long long hop_merged = __atomic_exchange_n(&raw_hop_merged, 0, __ATOMIC_RELAXED);
++        unsigned long long hop_sends = __atomic_exchange_n(&raw_send_count, 0, __ATOMIC_RELAXED);
++        unsigned long long hop_send_ns = __atomic_exchange_n(&raw_send_ns, 0, __ATOMIC_RELAXED);
++        unsigned long long hop_send_max_ns = __atomic_exchange_n(&raw_send_max_ns, 0, __ATOMIC_RELAXED);
 +        const char* handler = !clipCursorHandler ? "none" :
 +            [clipCursorHandler isKindOfClass:[WineConfinementClipCursorHandler class]] ? "confinement" : "eventtap";
 +        WineWindow* key = (WineWindow*)[NSApp keyWindow];
@@ -8324,7 +8646,7 @@ index 61ce346d506..965d1bfd31f 100644
 +                "\"raw_timing\":\"%s\",\"raw_posted_x\":%lld,\"raw_posted_y\":%lld,"
 +                "\"raw_source\":\"%s\",\"hid_access\":\"%s\",\"hid_open\":\"0x%08x\",\"hid_mice\":%d,"
 +                "\"hid_reports\":%llu,\"hid_buttons\":%llu,\"hid_shadow_moves\":%llu,\"hid_shadow_buttons\":%llu,"
-+                "\"hid_shadow_dx\":%.1f,\"hid_shadow_dy\":%.1f,\"hid_withheld\":%llu,\"hid_released\":%llu,"
++                "\"hid_shadow_dx\":%.1f,\"hid_shadow_dy\":%.1f,\"hid_withheld\":%llu,\"hid_released\":%llu,\"hid_behind\":%llu,"
 +                "\"pointer_ignored\":%llu,\"pointer_fallback\":%llu,"
 +                "\"pointer_unmatched\":%llu,\"pointer_unmatched_dx\":%.1f,\"pointer_unmatched_dy\":%.1f,"
 +                "\"moves_delivered\":%llu,\"deliver_us\":%.1f,\"setpos_calls\":%llu,\"setpos_fast\":%llu,"
@@ -8357,6 +8679,7 @@ index 61ce346d506..965d1bfd31f 100644
 +                "\"click_gaps\":%llu,\"click_gap_ms_avg\":%.3f,\"click_gap_ms_max\":%.3f,"
 +                "\"click_counts_avg\":%.1f,\"click_counts_max\":%.1f,"
 +                "\"rearms\":%llu,\"inputs_replaced\":%llu,\"counts_per_point\":%.4f,"
++                "\"raw_merged\":%llu,\"raw_sends\":%llu,\"send_ms_avg\":%.3f,\"send_ms_max\":%.3f,"
 +                "\"consumer_tid\":%u,\"setpos_tid\":%u}\n",
 +                [[NSDate date] timeIntervalSince1970] * 1000, getpid(), mouselook_process,
 +                mouselook_allowed ? "true" : "false",
@@ -8376,7 +8699,7 @@ index 61ce346d506..965d1bfd31f 100644
 +                (input_flags() & INPUT_REAL_TIME) ? "fixed" : "legacy", raw.posted_x, raw.posted_y,
 +                __atomic_load_n(&hid_active, __ATOMIC_ACQUIRE) ? "hid" : "gcmouse", hid_access_name(),
 +                (unsigned int)__atomic_load_n(&hid_open_result, __ATOMIC_RELAXED), __atomic_load_n(&hid_mice, __ATOMIC_RELAXED),
-+                hid.reports, hid.buttons, shadow.moves, shadow.buttons, shadow.dx, shadow.dy, hid.withheld, hid.released,
++                hid.reports, hid.buttons, shadow.moves, shadow.buttons, shadow.dx, shadow.dy, hid.withheld, hid.released, hid.behind,
 +                cocoa_stats.pointer_ignored, cocoa_stats.pointer_fallback,
 +                cocoa_stats.pointer_unmatched, cocoa_stats.pointer_unmatched_dx, cocoa_stats.pointer_unmatched_dy,
 +                wine.moves_delivered, wine.deliver_ns / 1e3, wine.setpos_calls, wine.setpos_fast,
@@ -8409,6 +8732,7 @@ index 61ce346d506..965d1bfd31f 100644
 +                buttons.gaps, buttons.gaps ? buttons.gap_ns / 1e6 / buttons.gaps : 0.0, buttons.gap_max_ns / 1e6,
 +                buttons.gaps ? buttons.gap_counts / buttons.gaps : 0.0, buttons.gap_counts_max,
 +                cocoa_stats.rearms, cocoa_stats.inputs_replaced, [rawMice count] ? [self rawCountsPerPoint] : 0.0,
++                hop_merged, hop_sends, hop_sends ? hop_send_ns / 1e6 / hop_sends : 0.0, hop_send_max_ns / 1e6,
 +                wine.consumer_tid, wine.setpos_tid);
 +        fflush(inputStatsFile);
 +        memset(&cocoa_stats, 0, sizeof(cocoa_stats));
@@ -8490,7 +8814,7 @@ index 61ce346d506..965d1bfd31f 100644
      }
  
      - (void) window:(WineWindow*)window isBeingDragged:(BOOL)dragged
-@@ -1512,6 +3761,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1512,6 +3903,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
  
      - (void) windowWillOrderOut:(WineWindow*)window
      {
@@ -8500,7 +8824,7 @@ index 61ce346d506..965d1bfd31f 100644
          if ([windowsBeingDragged containsObject:window])
          {
              [self window:window isBeingDragged:NO];
-@@ -1556,6 +3808,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1556,6 +3950,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
              event->window_drag_begin.no_activate = [NSEvent wine_commandKeyDown];
          [window.queue postEvent:event];
          macdrv_release_event(event);
@@ -8509,7 +8833,7 @@ index 61ce346d506..965d1bfd31f 100644
      }
  
      /* The WineWindow whose content area is under a point in Cocoa screen
-@@ -1567,7 +3821,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1567,7 +3963,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
  
          windowUnderNumber = [NSWindow windowNumberAtPoint:point
                                belowWindowWithWindowNumber:0];
@@ -8519,7 +8843,7 @@ index 61ce346d506..965d1bfd31f 100644
          if (![window isKindOfClass:[WineWindow class]] ||
              !NSMouseInRect(point, [window contentRectForFrameRect:[window frame]], NO))
              window = nil;
-@@ -1580,6 +3835,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1580,6 +3977,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
          BOOL drag = [anEvent type] != NSEventTypeMouseMoved;
          BOOL wasOnWineWindow = lastTargetWindow != nil;
  
@@ -8532,7 +8856,7 @@ index 61ce346d506..965d1bfd31f 100644
          if ([windowsBeingDragged count])
              targetWindow = nil;
          else if (mouseCaptureWindow)
-@@ -1612,7 +3873,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1612,7 +4015,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
              if (lastSetCursorPositionTime)
              {
                  if ([anEvent timestamp] <= lastSetCursorPositionTime)
@@ -8543,7 +8867,7 @@ index 61ce346d506..965d1bfd31f 100644
  
                  lastSetCursorPositionTime = 0;
                  forceNextMouseMoveAbsolute = TRUE;
-@@ -1677,6 +3941,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1677,6 +4083,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                  point = cgpoint_win_from_mac(point);
                  x = floor(point.x);
                  y = floor(point.y);
@@ -8551,7 +8875,7 @@ index 61ce346d506..965d1bfd31f 100644
                  flags |= MOUSEEVENTF_ABSOLUTE;
  
                  mouseMoveDeltaX = 0;
-@@ -1700,6 +3965,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1700,6 +4107,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
              }
  
              macdrv_send_mouse_input(macdrv_get_window_hwnd(targetWindow), flags, x, y, 0, time_ms, NULL);
@@ -8562,7 +8886,7 @@ index 61ce346d506..965d1bfd31f 100644
  
              lastTargetWindow = targetWindow;
          }
-@@ -1819,6 +4088,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1819,6 +4230,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
                  unmatchedMouseDowns &= ~downMask;
              }
  
@@ -8574,7 +8898,7 @@ index 61ce346d506..965d1bfd31f 100644
              if (process)
              {
                  unsigned int button = [theEvent buttonNumber], flags = MOUSEEVENTF_ABSOLUTE, data = 0;
-@@ -1852,7 +4126,19 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -1852,7 +4268,19 @@ static NSString* WineLocalizedString(unsigned int stringID)
                      }
                  }
  
@@ -8595,7 +8919,7 @@ index 61ce346d506..965d1bfd31f 100644
                                          data, time_ms, NULL);
              }
          }
-@@ -2028,14 +4314,22 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2028,14 +4456,22 @@ static NSString* WineLocalizedString(unsigned int stringID)
                      accumScrollY -= y_scroll;
                  }
  
@@ -8622,7 +8946,7 @@ index 61ce346d506..965d1bfd31f 100644
  
                  // Since scroll wheel events deliver absolute cursor position, the
                  // accumulating delta from move events is invalidated.  Make sure next
-@@ -2053,18 +4347,51 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2053,18 +4489,51 @@ static NSString* WineLocalizedString(unsigned int stringID)
          BOOL ret = FALSE;
          NSEventType type = [anEvent type];
  
@@ -8674,7 +8998,7 @@ index 61ce346d506..965d1bfd31f 100644
              [self handleMouseButton:anEvent];
              ret = mouseCaptureWindow && ![windowsBeingDragged count];
          }
-@@ -2073,8 +4400,20 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2073,8 +4542,20 @@ static NSString* WineLocalizedString(unsigned int stringID)
              [self handleScrollWheel:anEvent];
              ret = mouseCaptureWindow != nil;
          }
@@ -8695,7 +9019,7 @@ index 61ce346d506..965d1bfd31f 100644
              // -[NSApplication sendEvent:] seems to consume presses of the Help
              // key (Insert key on PC keyboards), so we have to bypass it and
              // send the event directly to the window.
-@@ -2090,10 +4429,29 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2090,10 +4571,29 @@ static NSString* WineLocalizedString(unsigned int stringID)
              if ([self isKeyPressed:keyCode])
              {
                  WineWindow* window = (WineWindow*)[anEvent window];
@@ -8727,7 +9051,7 @@ index 61ce346d506..965d1bfd31f 100644
          }
  
          return ret;
-@@ -2124,6 +4482,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2124,6 +4624,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
          NSNotificationCenter* wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
          NSDistributedNotificationCenter* dnc = [NSDistributedNotificationCenter defaultCenter];
  
@@ -8736,7 +9060,7 @@ index 61ce346d506..965d1bfd31f 100644
          [nc addObserverForName:NSWindowDidBecomeKeyNotification
                          object:nil
                           queue:nil
-@@ -2132,6 +4492,16 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2132,6 +4634,16 @@ static NSString* WineLocalizedString(unsigned int stringID)
              TRACE("NSWindowDidBecomeKeyNotification win %p\n", window);
              [keyWindows removeObjectIdenticalTo:window];
              [keyWindows insertObject:window atIndex:0];
@@ -8753,7 +9077,7 @@ index 61ce346d506..965d1bfd31f 100644
          }];
  
          [nc addObserverForName:NSWindowWillCloseNotification
-@@ -2168,6 +4538,21 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2168,6 +4680,21 @@ static NSString* WineLocalizedString(unsigned int stringID)
                  [self handleWindowDrag:(WineWindow *)window begin:YES];
          }];
  
@@ -8775,7 +9099,7 @@ index 61ce346d506..965d1bfd31f 100644
          [nc addObserverForName:NSWindowDidEndDraggingNotification
                          object:nil
                           queue:[NSOperationQueue mainQueue]
-@@ -2207,6 +4592,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2207,6 +4734,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
                      name:(NSString*)kTISNotifyEnabledKeyboardInputSourcesChanged
                    object:nil];
  
@@ -8787,7 +9111,7 @@ index 61ce346d506..965d1bfd31f 100644
          [nc addObserverForName:WineWillShowPermissionDialogNotification
                          object:nil
                           queue:[NSOperationQueue mainQueue]
-@@ -2232,6 +4622,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2232,6 +4764,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 modes for its next activation. */
              if (displaysTemporarilyUncapturedForDialog)
              {
@@ -8795,7 +9119,7 @@ index 61ce346d506..965d1bfd31f 100644
                  if (active)
                      [self applicationDidBecomeActive:nil];
                  displaysTemporarilyUncapturedForDialog = FALSE;
-@@ -2493,12 +4884,24 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2493,12 +5026,24 @@ static NSString* WineLocalizedString(unsigned int stringID)
      - (void)cgDisplay:(CGDirectDisplayID)display wasReconfiguredWithFlags:(CGDisplayChangeSummaryFlags)flags
      {
          NSDictionary *userInfo;
@@ -8822,7 +9146,7 @@ index 61ce346d506..965d1bfd31f 100644
  
          /* When the display configuration changes, the cursor position may jump.
             Accumulated mouse movement deltas are invalidated.  Make sure the
-@@ -2538,6 +4941,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2538,6 +5083,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
  
      - (void)applicationDidBecomeActive:(NSNotification *)notification
      {
@@ -8830,7 +9154,7 @@ index 61ce346d506..965d1bfd31f 100644
          NSNumber* displayID;
          NSDictionary* modesToRealize = [latentDisplayModes autorelease];
  
-@@ -2563,9 +4967,18 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2563,9 +5109,18 @@ static NSString* WineLocalizedString(unsigned int stringID)
          [self updateFullscreenWindows];
          [self adjustWindowLevels:YES];
  
@@ -8849,7 +9173,7 @@ index 61ce346d506..965d1bfd31f 100644
  
          // If a Wine process terminates abruptly while it has the display captured
          // and switched to a different resolution, Mac OS X will uncapture the
-@@ -2576,8 +4989,27 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2576,8 +5131,27 @@ static NSString* WineLocalizedString(unsigned int stringID)
          //
          // To solve this, we synthesize a displays-changed event whenever we're
          // activated.  This will provoke a re-synchronization of Wine's notion of
@@ -8879,7 +9203,7 @@ index 61ce346d506..965d1bfd31f 100644
  
          // The cursor probably moved while we were inactive.  Accumulated mouse
          // movement deltas are invalidated.  Make sure the next mouse move event
-@@ -2593,6 +5025,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2593,6 +5167,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
          lastTargetWindow = [self wineWindowUnderPoint:[NSEvent mouseLocation]];
          [self updateCursor:lastTargetWindow != nil];
          [self updateCursorLocationAssistance];
@@ -8888,7 +9212,7 @@ index 61ce346d506..965d1bfd31f 100644
      }
  
      - (void) reportAppDeactivated
-@@ -2618,9 +5052,15 @@ static NSString* WineLocalizedString(unsigned int stringID)
+@@ -2618,9 +5194,15 @@ static NSString* WineLocalizedString(unsigned int stringID)
  
      - (void)applicationDidResignActive:(NSNotification *)notification
      {
@@ -8904,7 +9228,7 @@ index 61ce346d506..965d1bfd31f 100644
  
          if (!temporarilyIgnoreResignEventsForDialog)
              [self reportAppDeactivated];
-@@ -2787,7 +5227,7 @@ void macdrv_get_input_source_info(CFDataRef* uchr, CGEventSourceKeyboardType* ke
+@@ -2787,7 +5369,7 @@ void macdrv_get_input_source_info(CFDataRef* uchr, CGEventSourceKeyboardType* ke
      OnMainThread(^{
          TISInputSourceRef inputSourceLayout;
  
@@ -8913,7 +9237,7 @@ index 61ce346d506..965d1bfd31f 100644
          if (inputSourceLayout)
          {
              CFDataRef data = TISGetInputSourceProperty(inputSourceLayout,
-@@ -2916,7 +5356,7 @@ int macdrv_get_cursor_position(CGPoint *pos)
+@@ -2916,7 +5498,7 @@ int macdrv_get_cursor_position(CGPoint *pos)
      OnMainThread(^{
          NSPoint location = [NSEvent mouseLocation];
          location = [[WineApplicationController sharedController] flippedMouseLocation:location];
@@ -8922,7 +9246,7 @@ index 61ce346d506..965d1bfd31f 100644
          ret = TRUE;
      });
  
-@@ -2934,12 +5374,56 @@ int macdrv_set_cursor_position(CGPoint pos)
+@@ -2934,12 +5516,56 @@ int macdrv_set_cursor_position(CGPoint pos)
      __block int ret = 0;
  
      OnMainThread(^{
@@ -8980,7 +9304,7 @@ index 61ce346d506..965d1bfd31f 100644
  /***********************************************************************
   *              macdrv_clip_cursor
   *
-@@ -2954,7 +5438,7 @@ int macdrv_clip_cursor(CGRect r)
+@@ -2954,7 +5580,7 @@ int macdrv_clip_cursor(CGRect r)
      OnMainThread(^{
          WineApplicationController* controller = [WineApplicationController sharedController];
          BOOL clipping = FALSE;
@@ -8989,7 +9313,7 @@ index 61ce346d506..965d1bfd31f 100644
  
          if (!CGRectIsInfinite(rect))
              rect = cgrect_mac_from_win(rect);
-@@ -2978,6 +5462,7 @@ int macdrv_clip_cursor(CGRect r)
+@@ -2978,6 +5604,7 @@ int macdrv_clip_cursor(CGRect r)
              }
          }
  
@@ -8997,7 +9321,7 @@ index 61ce346d506..965d1bfd31f 100644
          if (clipping)
              ret = [controller startClippingCursor:rect];
          else
-@@ -3020,10 +5505,38 @@ void macdrv_quit_reply(int reply)
+@@ -3020,10 +5647,38 @@ void macdrv_quit_reply(int reply)
  bool macdrv_using_input_method(void)
  {
      __block bool ret = false;
@@ -19773,7 +20097,7 @@ index 2f4d4a5c26c..571a0055f16 100644
  
  DWORD __cdecl svcctl_QueryServiceStatus(
 diff --git a/server/mach.c b/server/mach.c
-index ecd17086174..193dd7455da 100644
+index ecd17086174..d11fb78b82b 100644
 --- a/server/mach.c
 +++ b/server/mach.c
 @@ -27,6 +27,7 @@
@@ -19797,6 +20121,28 @@ index ecd17086174..193dd7455da 100644
  }
  
  static void mach_set_error(kern_return_t mach_error)
+@@ -201,7 +206,12 @@ static int receive_mach_port( struct process *process )
+     if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) return 0;
+     if (!MACH_PORT_VALID(port = msg.header.msgh_remote_port)) return 0;
+ 
+-    if (!(thread = get_thread_from_id( msg.tid )) || thread->process != process || thread->state == TERMINATED)
++    /* Recall: every process sends its ports to this one port, a while before the request that asks
++     * for them (init_process_done). When two start at once, one's message can come while the other's
++     * is awaited. It is kept for the thread it names. It used to be thrown away, and when that
++     * process's turn came the server waited for it for good, and every program with it. Wine itself
++     * keeps it since December 18, 2026 (079aa879). */
++    if (!(thread = get_thread_from_id( msg.tid )) || thread->state == TERMINATED)
+     {
+         if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad thread id\n", msg.tid, msg.handle, port );
+         mach_port_deallocate( mach_task_self(), port );
+@@ -234,6 +244,7 @@ mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t cl
+         {
+             mach_port_t ret = port->server;
+             clear_inflight_port( port );
++            clear_error();  /* of a message thrown away meanwhile (Wine: ccb929c4) */
+             return ret;
+         }
+     } while (!receive_mach_port( thread->process ));  /* in case it is still in the socket buffer */
 diff --git a/server/object.h b/server/object.h
 index dfd65896837..5f444ccdbf3 100644
 --- a/server/object.h

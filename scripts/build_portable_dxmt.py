@@ -39,7 +39,24 @@ def apply_patch_stack(source, paths):
             raise ValueError('Cannot apply DXMT patches in ' + str(source) + '\n' + result.stderr.decode(errors='replace'))
 
 
-def prepare_source(work):
+# For a Rosetta engine of your own that can leave out unused render targets (--attachment-trim): PR #100's
+# patches, and PR #106's, which they apply after. Recall's Rosetta engine is built without them. The FEX
+# engine takes them from build_fex_engine.py's own list.
+TRIMMING={'async_pipelines':('dxmt-async-pipelines.patch','ce6f7ebe1c62d4bb386a24c9ff69ca68616223f44cd88819e3dd612eade90734'),
+          'default_dsv':('dxmt-default-dsv.patch','c5c880371c882a58716b089e616a4a14b1843ec5cad891eee104db41f67180ca'),
+          'attachment_trim':('dxmt-attachment-trim.patch','6b78cb84991531cd8cddd47159dbad86087ded371b04c658f6a42ab401ba8f43'),
+          'queue_shutdown':('dxmt-queue-shutdown.patch','a7bc29b14ac6c4b208afa040c886a2e1840e96acf8ad73a6805616a823dec750')}
+
+
+def trimming_patches():
+    patches={}
+    for key,(name,pinned) in TRIMMING.items():
+        patches[key]=ROOT/'patches'/name
+        if hashlib.sha256(patches[key].read_bytes()).hexdigest()!=pinned:raise ValueError('Accepted patch changed: '+name)
+    return patches
+
+
+def prepare_source(work,attachment_trim=False):
     """DXMT at its pinned commit with the accepted patches, in WORK/dxmt-source. It is all the app
     build needs (build_native_app.py --workspace WORK): its pipeline sources come from here."""
     source=work/'dxmt-source'
@@ -89,20 +106,9 @@ def prepare_source(work):
     # (DXMT_SESSION_REPORT), on every session, for the summaries in Save Logs.
     session_numbers=ROOT/'patches/dxmt-session-numbers.patch'
     if hashlib.sha256(session_numbers.read_bytes()).hexdigest()!='5d424b93621c0fbabfa12fcf3c21ea418d5b96da261215cc8b5a66a115b8f576':raise ValueError('Accepted session numbers patch changed')
-    # d3d11.asyncPipelines: a draw whose pipeline is still compiling is skipped instead of holding
-    # the frame. Off unless the renderer profile sets it.
-    async_pipelines=ROOT/'patches/dxmt-async-pipelines.patch'
-    if hashlib.sha256(async_pipelines.read_bytes()).hexdigest()!='ce6f7ebe1c62d4bb386a24c9ff69ca68616223f44cd88819e3dd612eade90734':raise ValueError('Accepted async pipelines patch changed')
-    default_dsv=ROOT/'patches/dxmt-default-dsv.patch'
-    if hashlib.sha256(default_dsv.read_bytes()).hexdigest()!='c5c880371c882a58716b089e616a4a14b1843ec5cad891eee104db41f67180ca':raise ValueError('Accepted default DSV patch changed')
-    attachment_trim=ROOT/'patches/dxmt-attachment-trim.patch'
-    if hashlib.sha256(attachment_trim.read_bytes()).hexdigest()!='6b78cb84991531cd8cddd47159dbad86087ded371b04c658f6a42ab401ba8f43':raise ValueError('Accepted attachment trim patch changed')
-    queue_shutdown=ROOT/'patches/dxmt-queue-shutdown.patch'
-    if hashlib.sha256(queue_shutdown.read_bytes()).hexdigest()!='a7bc29b14ac6c4b208afa040c886a2e1840e96acf8ad73a6805616a823dec750':raise ValueError('Accepted queue shutdown patch changed')
     patches={'patch':patch,'performance':performance,'portable':portable_patch,'metalfx':metalfx,'shader_pack':shader_pack,
-             'gpu_errors':gpu_errors,'stream_output':stream_output,'session_numbers':session_numbers,
-             'async_pipelines':async_pipelines,'default_dsv':default_dsv,
-             'attachment_trim':attachment_trim,'queue_shutdown':queue_shutdown}
+             'gpu_errors':gpu_errors,'stream_output':stream_output,'session_numbers':session_numbers}
+    if attachment_trim:patches|=trimming_patches()
     apply_patch_stack(source, patches.values())
     return source,patches
 
@@ -114,9 +120,9 @@ def patch_proof(patches):
             for name, path in patches.items()}
 
 
-def build(work,tools,jobs,signing=SIGNING):
+def build(work,tools,jobs,signing=SIGNING,attachment_trim=False):
     if not (signing/sign_pe.KEY).is_file():raise ValueError(f'No signing certificate in {signing} (scripts/sign_pe.py create-certificate)')
-    source,patches=prepare_source(work);builddir=work/'dxmt-build';install=work/'dxmt-install'
+    source,patches=prepare_source(work,attachment_trim);builddir=work/'dxmt-build';install=work/'dxmt-install'
     proof=patch_proof(patches)
     wrapper=source/'portable_metal.py'
     shutil.copy2(ROOT/'scripts/portable_metal.py',wrapper);wrapper.chmod(0o755)
@@ -149,6 +155,7 @@ if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--workspace',type=Path,required=True)
     p.add_argument('--toolchains',type=Path,default=ROOT/'runtime/toolchains');p.add_argument('--jobs',type=int,choices=range(1,5),default=2)
     p.add_argument('--source-only',action='store_true',help='only fetch and patch DXMT (enough for build_native_app.py --workspace); no toolchains or signing needed')
+    p.add_argument('--attachment-trim',action='store_true',help="add PR #100's patches, for a Rosetta engine of your own (derive_runtime.py --attachment-trim)")
     a=p.parse_args()
-    if a.source_only:a.workspace.mkdir(parents=True,exist_ok=True);prepare_source(a.workspace.resolve())
-    else:build(a.workspace.resolve(),a.toolchains.resolve(),a.jobs)
+    if a.source_only:a.workspace.mkdir(parents=True,exist_ok=True);prepare_source(a.workspace.resolve(),a.attachment_trim)
+    else:build(a.workspace.resolve(),a.toolchains.resolve(),a.jobs,attachment_trim=a.attachment_trim)

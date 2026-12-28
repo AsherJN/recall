@@ -90,10 +90,20 @@ it to a developer team, with a provisioning profile; without it macOS does not s
 the loader. DXMT's Metal shaders need Xcode's Metal toolchain, or `--metal-cache`
 with shaders compiled before.
 
+To try a `d3d11.dll` of your own in an engine, build it with DXMT's full
+`meson compile`, which also marks each library as Wine's own, or mark it yourself with
+`winebuild --builtin d3d11.dll`. Wine passes over a library without the mark and says
+nothing: it uses the copy in the installation's `system32` instead of yours, and if
+that copy has no mark either, Overwatch closes at once with exit code 0xC0000135.
+
 `tests/engines/run.py` checks both engines on one installation without a game: a new
 installation on one engine, a switch to the other and back, and after each step
 small Windows programs, whether one can hook Direct3D as overlays and anti-cheats do,
-the record a program leaves as it ends, text to speech and DLSS on MetalFX off-screen.
+the record a program leaves as it ends, text to speech, sends that a full connection
+finishes later and DLSS on MetalFX off-screen.
+At the end it tries every kind of controller on both, Xbox, Switch Pro, PS4 and PS5, over USB
+and Bluetooth, without owning one; `tests/controllers/simulated.py` does that by itself, on
+an engine folder.
 
 ## Existing development layout
 
@@ -168,10 +178,22 @@ app's Highlights window and the Recall mark without Wine.
 
 ## Skip unused render targets
 
-Trimming requires a runtime with the [DXMT trimming patch](../patches/README.md#unused-render-targets).
-It remains experimental and off by default until more players try it on other Macs.
-The [depth/stencil and shutdown fixes](../patches/README.md#separate-dxmt-fixes)
-apply with trimming on or off.
+From 2.2 this is Efficient rendering in **Settings › Graphics**, on unless the player turns it
+off. It needs the FEX engine, whose build applies the
+[trimming patch](../patches/README.md#unused-render-targets).
+
+Recall's Rosetta engine is built without it. To try it in a Rosetta engine of your own, set
+`BASE_VERSION` to its directory name under `runtime/phase-2/artifacts/`. Set `VERSION` to a new
+version. Set `IDENTITY` to your Developer ID Application certificate fingerprint. The following
+commands rebuild DXMT with the patches and replace `d3d11.dll` and `winemetal.so`.
+
+```sh
+python3 scripts/build_portable_dxmt.py --workspace runtime/phase-2 --jobs 2 --attachment-trim
+python3 scripts/derive_runtime.py --base-version "$BASE_VERSION" \
+    --version "$VERSION" --identity "$IDENTITY" --attachment-trim runtime/phase-2
+```
+
+The switch is for the FEX engine, so turn trimming on yourself:
 
 1. Open **Settings › Advanced › Custom renderer settings › Edit…**.
 2. Add `d3d11.trimUnusedRenderTargets = True` on a separate line.
@@ -180,16 +202,6 @@ apply with trimming on or off.
 
 The change takes effect the next time you select **Play**.
 To disable trimming, remove the line. Select **Save**.
-
-To update a runtime, set `BASE_VERSION` to its directory name under `runtime/phase-2/artifacts/`.
-Set `VERSION` to a new version. Set `IDENTITY` to your Developer ID Application certificate fingerprint.
-The following commands rebuild DXMT and replace `d3d11.dll` and `winemetal.so`.
-
-```sh
-python3 scripts/build_portable_dxmt.py --workspace runtime/phase-2 --jobs 2
-python3 scripts/derive_runtime.py --base-version "$BASE_VERSION" \
-    --version "$VERSION" --identity "$IDENTITY" --attachment-trim runtime/phase-2
-```
 
 See the [offscreen tests](../tests/attachment_trim/README.md) for pixel and performance checks.
 

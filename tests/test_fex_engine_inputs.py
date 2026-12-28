@@ -46,6 +46,11 @@ class FexEngineInputs(unittest.TestCase):
         listed['patches/dxmt-encoder-hold.patch'] = sources['dxmt']['encoder_hold_patch_sha256']
         listed['patches/dxmt-staging-blocks.patch'] = sources['dxmt']['staging_blocks_patch_sha256']
         listed['patches/dxmt-hookable-methods.patch'] = sources['dxmt']['hookable_methods_patch_sha256']
+        listed['patches/dxmt-async-pipelines.patch'] = sources['dxmt']['async_pipelines_patch_sha256']
+        listed['patches/dxmt-default-dsv.patch'] = sources['dxmt']['default_dsv_patch_sha256']
+        listed['patches/dxmt-attachment-trim.patch'] = sources['dxmt']['attachment_trim_patch_sha256']
+        listed['patches/dxmt-queue-shutdown.patch'] = sources['dxmt']['queue_shutdown_patch_sha256']
+        listed['patches/dxmt-async-pipelines-waits.patch'] = sources['dxmt']['async_pipelines_waits_patch_sha256']
         self.assertEqual(listed, {'patches/' + name: digest for name, digest in build_fex_engine.PATCHES.items()})
         self.assertEqual((sources['fex']['url'], sources['fex']['commit'], sources['fex']['submodules']),
                          (build_fex_engine.FEX_URL, build_fex_engine.FEX_BASE, build_fex_engine.FEX_SUBMODULES))

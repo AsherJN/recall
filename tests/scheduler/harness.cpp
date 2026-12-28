@@ -19,6 +19,9 @@ std::mutex gate_mutex;
 std::condition_variable gate_condition;
 bool gate_open = false;
 int expected_priority = THREAD_PRIORITY_NORMAL;
+std::atomic_bool record_order{false};
+std::mutex finished_mutex;
+std::vector<uint64_t> finished;
 }
 
 namespace dxmt {
@@ -46,6 +49,10 @@ template <> struct task_trait<scheduler_test::Task *> {
   bool get_done(Task *task) { return task->done.load(); }
   void set_done(Task *task) {
     if (task->done.exchange(true)) scheduler_test::failures.fetch_add(1);
+    if (scheduler_test::record_order.load()) {
+      std::lock_guard lock(scheduler_test::finished_mutex);
+      scheduler_test::finished.push_back(task->id);
+    }
     scheduler_test::completed.fetch_add(1);
   }
 };
@@ -127,10 +134,19 @@ void run_case(uint64_t requested, uint32_t hardware, uint64_t expected_cap, int 
             << " completed=" << completed.load() << std::endl;
 }
 
-void test_contended_submission(dxmt::task_scheduler<scheduler_test::Task *> &locked) {
+// The FEX engine's patches/dxmt-async-pipelines-waits.patch adds expedite() and
+// patches/dxmt-attachment-trim.patch adds try_submit_if_idle(); the other engine's scheduler
+// has neither.
+template <typename Scheduler>
+concept Expedites = requires(Scheduler &scheduler, scheduler_test::Task *task) { scheduler.expedite(task); };
+template <typename Scheduler>
+concept SubmitsWhenIdle = requires(Scheduler &scheduler, scheduler_test::Task *task) { scheduler.try_submit_if_idle(task, scheduler); };
+
+template <typename Scheduler>
+void test_contended_submission(Scheduler &locked) {
   using namespace scheduler_test;
   Task first{}, second{};
-  dxmt::task_scheduler<Task *> other(1, THREAD_PRIORITY_NORMAL);
+  Scheduler other(1, THREAD_PRIORITY_NORMAL);
   std::atomic_bool finished{false};
   bool accepted = false;
   std::thread submitter([&] {
@@ -145,6 +161,11 @@ void test_contended_submission(dxmt::task_scheduler<scheduler_test::Task *> &loc
   }
 }
 
+template <typename Scheduler>
+void test_contended_submission_if_present(Scheduler &locked) {
+  if constexpr (SubmitsWhenIdle<Scheduler>) test_contended_submission(locked);
+}
+
 void test_shutdown_handoff(bool check_contention = false) {
   using namespace scheduler_test;
   require(alive_threads.load() == 0, "shutdown test must start without workers");
@@ -152,7 +173,7 @@ void test_shutdown_handoff(bool check_contention = false) {
   auto scheduler = std::make_unique<dxmt::task_scheduler<Task *>>(1, THREAD_PRIORITY_NORMAL);
   wait_for([] { return handoff_ready.load(); }, "worker must reach predicate-to-wait handoff");
   // The worker still holds the queue lock here. A busy task alone cannot expose a lock wait.
-  if (check_contention) test_contended_submission(*scheduler);
+  if (check_contention) test_contended_submission_if_present(*scheduler);
   std::thread destroyer([&] { scheduler.reset(); });
   // With the fix, shutdown first tries to lock the worker mutex and blocks.
   // Without it, notify_all runs before the worker can start waiting. Both
@@ -204,6 +225,7 @@ void test_cold_burst() {
   std::cout << "PASS: four-job cold burst reaches configured concurrency without a later submit.\n";
 }
 
+template <typename Scheduler>
 void test_idle_submission() {
   using namespace scheduler_test;
   require(alive_threads.load() == 0, "idle test must start without workers");
@@ -222,10 +244,15 @@ void test_idle_submission() {
     gate_condition.notify_all();
   };
   {
-    dxmt::task_scheduler<Task *> primary(1, THREAD_PRIORITY_NORMAL);
-    dxmt::task_scheduler<Task *> background(2, THREAD_PRIORITY_NORMAL);
+    Scheduler primary(1, THREAD_PRIORITY_NORMAL);
+    Scheduler background(2, THREAD_PRIORITY_NORMAL);
     primary.submit(&required);
     bool queued = background.try_submit_if_idle(&optional, primary);
+    // Expedited work sits in a queue of its own, which counts as well.
+    if constexpr (Expedites<Scheduler>) {
+      primary.expedite(&required);
+      queued = queued || background.try_submit_if_idle(&optional, primary);
+    }
     release_worker_entry = true;
     release_worker_entry.notify_all();
     wait_for([] { return active.load() != 0; }, "primary worker never started");
@@ -252,7 +279,152 @@ void test_idle_submission() {
   std::cout << "PASS: optional work defers to both worker pools and retries after completion.\n";
 }
 
+template <typename Scheduler>
+void test_idle_submission_if_present() {
+  if constexpr (SubmitsWhenIdle<Scheduler>)
+    test_idle_submission<Scheduler>();
+  else
+    std::cout << "SKIP: this source's scheduler takes no optional work.\n";
+}
+
+// What something waits for runs first, with what it depends on; the others keep their order.
+template <typename Scheduler>
+void test_expedite() {
+  using namespace scheduler_test;
+  require(alive_threads.load() == 0, "expedite test must start without workers");
+  expected_priority = THREAD_PRIORITY_NORMAL;
+  auto order_of = [](auto prepare) {
+    active = peak = completed = failures = 0;
+    gate_open = false;
+    record_order = true;
+    finished.clear();
+    std::deque<Task> tasks;
+    for (uint64_t i = 0; i < 12; ++i) {
+      tasks.emplace_back();
+      tasks.back().id = i;
+    }
+    tasks[0].gated = true; // holds the one worker while the others are queued
+    {
+      Scheduler scheduler(1, THREAD_PRIORITY_NORMAL);
+      scheduler.submit(&tasks[0]);
+      wait_for([] { return active.load() == 1; }, "the worker must be busy");
+      prepare(scheduler, tasks);
+      {
+        std::lock_guard lock(gate_mutex);
+        gate_open = true;
+      }
+      gate_condition.notify_all();
+      wait_for([&] { return completed.load() == tasks.size(); }, "every task must finish");
+    }
+    record_order = false;
+    require(failures.load() == 0, "a task must complete once");
+    return finished;
+  };
+  using Order = std::vector<uint64_t>;
+  auto submit_rest = [](auto &scheduler, auto &tasks) {
+    for (size_t i = 1; i < tasks.size(); ++i) scheduler.submit(&tasks[i]);
+  };
+
+  require(order_of(submit_rest) == Order{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, "without expedite the order is the submitted one");
+  require(order_of([&](auto &scheduler, auto &tasks) {
+    submit_rest(scheduler, tasks);
+    scheduler.expedite(&tasks[9]);
+    scheduler.expedite(&tasks[4]);
+    scheduler.expedite(&tasks[9]); // again: no effect
+  }) == Order{0, 9, 4, 1, 2, 3, 5, 6, 7, 8, 10, 11}, "expedited tasks run first, in the order asked");
+  // 11 needs 10, which needs 8: a pipeline, its shader, and what that waits for.
+  require(order_of([&](auto &scheduler, auto &tasks) {
+    tasks[11].dependencies = {&tasks[10]};
+    tasks[10].dependencies = {&tasks[8]};
+    submit_rest(scheduler, tasks);
+    scheduler.expedite(&tasks[11]);
+  }) == Order{0, 8, 10, 11, 1, 2, 3, 4, 5, 6, 7, 9}, "what an expedited task depends on is expedited too");
+  // 1 is picked up first and parked on 11 before anyone asks; 2 is held until the request is in.
+  active = peak = completed = failures = 0;
+  {
+    std::deque<Task> tasks;
+    for (uint64_t i = 0; i < 12; ++i) {
+      tasks.emplace_back();
+      tasks.back().id = i;
+    }
+    tasks[1].dependencies = {&tasks[11]};
+    tasks[2].gated = true;
+    gate_open = false;
+    record_order = true;
+    finished.clear();
+    Scheduler scheduler(1, THREAD_PRIORITY_NORMAL);
+    for (size_t i = 1; i < tasks.size(); ++i) scheduler.submit(&tasks[i]);
+    wait_for([] { return active.load() == 1; }, "the worker must be past the parked task");
+    scheduler.expedite(&tasks[1]);
+    {
+      std::lock_guard lock(gate_mutex);
+      gate_open = true;
+    }
+    gate_condition.notify_all();
+    wait_for([] { return completed.load() == 11; }, "every task must finish");
+    record_order = false;
+    require(finished == Order{2, 11, 1, 3, 4, 5, 6, 7, 8, 9, 10}, "a parked task's dependency is expedited");
+    scheduler.expedite(&tasks[1]); // done: no effect
+  }
+  require(alive_threads.load() == 0 && failures.load() == 0, "expedite workers must join");
+
+  // Requests from other threads at any moment of a dependency graph's life.
+  for (unsigned round = 0; round < 40; ++round) {
+    active = peak = completed = failures = 0;
+    std::deque<Task> graph;
+    constexpr uint64_t count = 600;
+    for (uint64_t i = 0; i < count; ++i) {
+      graph.emplace_back();
+      auto &task = graph.back();
+      task.id = i;
+      if (i > 0) task.dependencies.push_back(&graph[(i - 1) / 2]);
+      if (i > 3) task.dependencies.push_back(&graph[i - 3]);
+    }
+    {
+      Scheduler scheduler(4, THREAD_PRIORITY_NORMAL);
+      std::atomic_uint64_t submitted{0};
+      std::vector<std::thread> askers;
+      for (unsigned a = 0; a < 3; ++a)
+        askers.emplace_back([&, a] {
+          uint64_t x = round * 7919 + a * 104729 + 1;
+          while (completed.load() < count) {
+            x = x * 6364136223846793005ull + 1442695040888963407ull;
+            if (auto n = submitted.load()) scheduler.expedite(&graph[count - 1 - (x >> 33) % n]);
+            std::this_thread::yield();
+          }
+        });
+      for (auto it = graph.rbegin(); it != graph.rend(); ++it) {
+        scheduler.submit(&*it);
+        submitted.fetch_add(1);
+      }
+      wait_for([&] { return completed.load() == count; }, "a graph with requests from other threads must finish");
+      for (auto &asker : askers) asker.join();
+    }
+    require(failures.load() == 0 && peak.load() <= 4, "one completion each, within the pool");
+    for (const auto &task : graph) {
+      uint64_t expected_value = task.id + 1;
+      for (auto *dependency : task.dependencies) expected_value += dependency->value;
+      require(task.value == expected_value, "dependencies must still run before their dependents");
+    }
+  }
+  require(alive_threads.load() == 0, "expedite workers must join");
+  std::cout << "PASS: expedited tasks and what they depend on run first; the rest keep their order; "
+               "40 graphs with requests from three threads finish.\n";
+}
+
+template <typename Scheduler>
+void test_expedite_if_present() {
+  if constexpr (Expedites<Scheduler>)
+    test_expedite<Scheduler>();
+  else
+    std::cout << "SKIP: this source's scheduler has no expedite().\n";
+}
+
 int main(int argc, char **argv) try {
+  if (argc == 2 && std::string(argv[1]) == "--expedite-only") {
+    test_expedite_if_present<dxmt::task_scheduler<scheduler_test::Task *>>();
+    return 0;
+  }
   if (argc == 2 && std::string(argv[1]) == "--burst-only") {
     test_cold_burst();
     return 0;
@@ -268,10 +440,11 @@ int main(int argc, char **argv) try {
   run_case(0, 3, 6, THREAD_PRIORITY_TIME_CRITICAL);
   run_case(std::numeric_limits<uint64_t>::max(), 10, 64, THREAD_PRIORITY_NORMAL);
   test_cold_burst();
-  test_idle_submission();
+  test_idle_submission_if_present<dxmt::task_scheduler<scheduler_test::Task *>>();
   test_shutdown_handoff(true);
+  test_expedite_if_present<dxmt::task_scheduler<scheduler_test::Task *>>();
   std::cout << "PASS: scheduler bounds, dependency progress, priority selection, automatic fallback, "
-               "override clamp, and shutdown (ASan/UBSan).\n";
+               "override clamp, and shutdown.\n";
 } catch (const std::exception &error) {
   std::cerr << "FAIL: " << error.what() << '\n';
   return 1;
