@@ -105,8 +105,11 @@ class Worker(unittest.TestCase):
         # the player has now; Recall's own part is the one the session started with.
         self.playable(self.M1+b'[Render.13]\r\n')
         self.call('display', '--width', '2560', '--height', '1440')
-        self.play('--renderer-custom', 'dxgi.maxFrameLatency = 2')
-        recalls = self.config().split(MARKER)[0]
+        trim = 'd3d11.trimUnusedRenderTargets'
+        self.play('--renderer-custom', f'dxgi.maxFrameLatency = 2\n{trim}=True')
+        recalls, custom = self.config().split(MARKER)
+        self.assertNotIn(trim, recalls)
+        self.assertIn(f'{trim} = True', custom.splitlines())
         self.battlenet_open()
 
         events = {e['stage']: e for e in self.call('launch', '--play', '1', '--renderer-custom', 'd3d11.preferredMaxFrameRate = 45')}

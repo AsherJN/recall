@@ -35,15 +35,19 @@ for kind, filename, original, output in [
     ("ts", "d3d11_pipeline_ts.cpp", "MTLCompiledTessellationPipelineImpl", "MTL_COMPILED_TESSELLATION_MESH_PIPELINE"),
 ]:
     source = (source_dir / filename).read_text()
-    class_start = source.index("class " + original)
-    get_body = block(source, source.index("void GetPipeline(", class_start))
-    get_done = block(source, source.index("bool GetIsDone()", class_start))
-    set_done = block(source, source.index("void SetIsDone(", class_start))
-    metal_start = source.index(f'PipelineOperationTrace trace(trace_id_, "{kind}", false);', class_start)
-    metal_body = block(source, source.rindex("{", class_start, metal_start))
+    # A file-wide search for GetPipeline can select the compute class for a graphics test.
+    source = block(source, source.index("class " + original))
+    binding = kind == "graphics" and "void Bind(" in source
+    method = "Bind" if binding else "GetPipeline"
+    parameter = "ArgumentEncodingContext &enc" if binding else f"{output} *pPipeline"
+    get_body = block(source, source.index(f"void {method}("))
+    get_done = block(source, source.index("bool GetIsDone()"))
+    set_done = block(source, source.index("void SetIsDone("))
+    metal_start = source.index(f'PipelineOperationTrace trace(trace_id_, "{kind}", false);')
+    metal_body = block(source, source.rindex("{", 0, metal_start))
     classes.append(f"""
 struct Test_{kind} : Fixture {{
-  void GetPipeline({output} *pPipeline) {get_body}
+  void {method}({parameter}) {get_body}
   bool GetIsDone() {get_done}
   void SetIsDone(bool state) {set_done}
   void create() {{ int info = 0, err = 0; {metal_body} }}

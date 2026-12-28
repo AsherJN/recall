@@ -18,12 +18,10 @@ spurious notifications, twelve simultaneous waiters, ordinary non-atomic result
 visibility, failed/null results, 1,200 publication races, and destruction after
 all waiters and publishers have joined. The primitive stubs are not used by Wine.
 
-The integration harness extracts the actual four `GetPipeline`, `GetIsDone`, and
-`SetIsDone` method bodies plus their Metal-call scopes, and includes the real
-completion helper and trace sink. Metal is stubbed for deterministic success and
-failure. It validates readiness publication, disabled timing, fast-path trace
-suppression, all four pipeline kinds, readiness-to-return timestamp arithmetic,
-bounded asynchronous log accounting, and shutdown:
+The integration test checks how each pipeline reports completion.
+It uses `Bind` for graphics and `GetPipeline` for the other three pipeline types.
+The [trace test](../shader_lifetime/README.md#downstream-metal-pipeline-creation-and-first-use-waits)
+checks both success and failure with a Metal stub.
 
 ```sh
 python3 tests/shader_lifetime/run_pipeline_trace.py

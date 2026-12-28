@@ -49,6 +49,21 @@
      "patch": "patches/dxmt-async-pipelines.patch",
      "sha256": "ce6f7ebe1c62d4bb386a24c9ff69ca68616223f44cd88819e3dd612eade90734",
      "applies_after": "patches/dxmt-session-numbers.patch"
+    },
+    {
+     "patch": "patches/dxmt-default-dsv.patch",
+     "sha256": "c5c880371c882a58716b089e616a4a14b1843ec5cad891eee104db41f67180ca",
+     "applies_after": "patches/dxmt-async-pipelines.patch"
+    },
+    {
+     "patch": "patches/dxmt-attachment-trim.patch",
+     "sha256": "6b78cb84991531cd8cddd47159dbad86087ded371b04c658f6a42ab401ba8f43",
+     "applies_after": "patches/dxmt-default-dsv.patch"
+    },
+    {
+     "patch": "patches/dxmt-queue-shutdown.patch",
+     "sha256": "a7bc29b14ac6c4b208afa040c886a2e1840e96acf8ad73a6805616a823dec750",
+     "applies_after": "patches/dxmt-attachment-trim.patch"
     }
    ],
    "nvapi_headers_commit": "d08488fcc82eef313b0464db37d2955709691e94",

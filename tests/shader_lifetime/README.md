@@ -69,8 +69,7 @@ not-ready waits lasting at most 100 microseconds contribute only to aggregate
 counts/totals. Longer waits and Metal creation calls enqueue bounded event rows.
 Each event stream is capped at 100,000 candidate attempts. Periodically and on explicit shutdown,
 `<prefix>-summary-<Windows process ID>.csv` reports written/dropped rows and
-pipeline wait/create sample counts and total durations. Wait aggregates cover
-initially not-ready calls, not every `GetPipeline` invocation.
+pipeline wait/create sample counts and total durations. The totals include only calls that found a pipeline still in progress.
 
 The sink and its bounded queue deliberately live for the process lifetime.
 One detached writer owns every FILE operation; producers use a try-lock and
@@ -80,16 +79,12 @@ already have been terminated while holding a lock. Explicit shutdown stops
 admission and waits at most 500 ms for the writer; late writes become no-ops.
 The summary distinguishes flushed records, pending records and dropped records.
 
-Run `python3 tests/shader_lifetime/run_pipeline_trace.py`. It executes the actual
-four pipeline `GetPipeline`, `GetIsDone`, and `SetIsDone` bodies, the actual
-completion helper, and actual Metal-call scopes with host stubs. It checks
-successful and failed/null results are published, calls are neither duplicated
-nor retried, already-ready paths emit no wait row, and quiet mode creates no
-trace files or publication timestamps. It also verifies the 100-microsecond
-threshold, row caps, aggregate/drop accounting, concurrent shutdown, and ignored
-late writes. Publication and wait-return monotonic timestamps measure wakeup
-delay separately from the whole wait. See `tests/pipeline_ready/README.md` for
-the actual Windows synchronization benchmark and additional concurrency checks.
+Run `python3 tests/shader_lifetime/run_pipeline_trace.py`.
+The test uses the graphics `Bind` method and the other three `GetPipeline` methods.
+It checks that each pipeline reports success or failure exactly once.
+It also checks trace limits and writes during shutdown.
+
+See the [pipeline tests](../pipeline_ready/README.md) for the Windows benchmark.
 
 ## Shader variant lookup
 

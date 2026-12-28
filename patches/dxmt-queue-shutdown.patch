@@ -1,0 +1,143 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 6f8c3ef..f98ee38 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1226,7 +1226,24 @@ public:
+     }
+   }
+ 
++  ULONG STDMETHODCALLTYPE Release() final {
++    const uint32_t count = --m_refCount;
++    if (unlikely(!count)) {
++      if (!cmd_queue_.OnWorkerThread()) {
++        ReleasePrivate();
++      } else {
++        // A query callback in CommandChunk::reset() can release the last public reference.
++        // The worker cannot join itself during device cleanup.
++        ReleaseFromWorker();
++      }
++    }
++    return count;
++  }
++
+   ~MTLD3D11DXGIDevice() {
++    // Queued commands still borrow pipelines and hold private references to command lists.
++    // The cache and the list pool must outlive those commands.
++    cmd_queue_.Shutdown();
+     if (local_kmt_) {
+       D3DKMT_DESTROYDEVICE destroy = {};
+       destroy.hDevice = local_kmt_;
+@@ -1392,6 +1409,24 @@ public:
+   D3DKMT_HANDLE STDMETHODCALLTYPE GetLocalD3DKMT() final { return local_kmt_; }
+ 
+ private:
++  void ReleaseFromWorker() {
++#ifdef _WIN32
++    // The cleanup thread can outlive the application's last call into this DLL.
++    HMODULE pin = nullptr;
++    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                            reinterpret_cast<LPCSTR>(&CreateD3D11Device), &pin)) {
++      ERR("Cannot pin D3D11 for device cleanup, retaining the device");
++      return;
++    }
++#endif
++    try {
++      dxmt::thread([this] { ReleasePrivate(); }).detach();
++    } catch (...) {
++      // A synchronous release here would make the worker wait for itself.
++      ERR("Cannot start device cleanup thread, retaining the device");
++    }
++  }
++
+   Com<IMTLDXGIAdapter> adapter_;
+   D3DKMT_HANDLE local_kmt_ = 0;
+   std::unique_ptr<Device> device;
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 57a292b..221c195 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -36,12 +36,12 @@ CommandChunk::allocate_cpu_heap(size_t size, size_t alignment) {
+ }
+ 
+ CommandQueue::CommandQueue(WMT::Device device) :
+-    encodeThread([this]() { this->EncodingThread(); }),
+-    finishThread([this]() { this->WaitForFinishThread(); }),
++    encodeThread([this]() { worker_queue_ = this; this->EncodingThread(); }),
++    finishThread([this]() { worker_queue_ = this; this->WaitForFinishThread(); }),
+     device(device),
+     commandQueue(device.newCommandQueue(kCommandChunkCount)),
+     shared_event_listener(SharedEventListener_create()),
+-    event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
++    event_listener_thread([this]() { worker_queue_ = this; SharedEventListener_start(this->shared_event_listener); }),
+     staging_allocator({
+         device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
+                     WMTResourceStorageModeManaged, false
+@@ -87,14 +87,26 @@ CommandQueue::CommandQueue(WMT::Device device) :
+ }
+ 
+ CommandQueue::~CommandQueue() {
++  Shutdown();
++}
++
++void
++CommandQueue::Shutdown() {
++  if (stop_encoding_at.load(std::memory_order_relaxed))
++    return;
++
+   TRACE("Destructing command queue");
+-  stopped.store(true);
+-  ready_for_encode++;
++  // The first unfinished chunk marks the end of the queue.
++  // The encoder still needs the cache and compiler workers for earlier submissions.
++  stop_encoding_at.store(ready_for_encode.load(std::memory_order_acquire), std::memory_order_relaxed);
++  ready_for_encode.fetch_add(1, std::memory_order_release);
+   atomic_notify_one(ready_for_encode);
++  encodeThread.join();
++
++  stopped.store(true);
+   ready_for_commit++;
+   atomic_notify_one(ready_for_commit);
+   SharedEventListener_destroy(shared_event_listener);
+-  encodeThread.join();
+   finishThread.join();
+   for (unsigned i = 0; i < kCommandChunkCount; i++) {
+     auto &chunk = chunks[i];
+@@ -199,9 +211,9 @@ CommandQueue::EncodingThread() {
+   env::setThreadName("dxmt-encode-thread");
+   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+   uint64_t internal_seq = 1;
+-  while (!stopped.load()) {
++  for (;;) {
+     atomic_wait(ready_for_encode, internal_seq, std::memory_order_acquire);
+-    if (stopped.load())
++    if (internal_seq == stop_encoding_at.load(std::memory_order_relaxed))
+       break;
+     // perform...
+     auto &chunk = chunks[internal_seq % kCommandChunkCount];
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index 286cf41..3a9a7e2 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -175,7 +175,9 @@ private:
+   std::atomic_uint64_t chunk_ongoing = 0;
+   CpuFence cpu_coherent;
+   CpuFence frame_latency_fence_;
+-  std::atomic_bool stopped;
++  inline static thread_local const CommandQueue *worker_queue_ = nullptr;
++  std::atomic_uint64_t stop_encoding_at = 0;
++  std::atomic_bool stopped{false};
+ 
+   std::array<CommandChunk, kCommandChunkCount> chunks;
+   uint64_t encoder_seq = 1;
+@@ -281,6 +283,11 @@ public:
+ 
+   ~CommandQueue();
+ 
++  // Only the owner can stop the queue after the last submission.
++  void Shutdown();
++
++  bool OnWorkerThread() const { return worker_queue_ == this; }
++
+   CommandChunk *
+   CurrentChunk() {
+     auto id = ready_for_encode.load(std::memory_order_relaxed);
