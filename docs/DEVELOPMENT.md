@@ -1,6 +1,8 @@
 # Architecture and development
 
-The Windows client and game run through Wine under Rosetta. DXMT translates
+The Windows client and game run through Wine. From Recall 2.0 the default engine
+runs the game's Intel code with FEX, without Rosetta; the earlier engine, which
+runs under Rosetta, is still included. DXMT translates
 Direct3D 11 rendering into Metal. A modified Wine Mac window driver maintains
 the game canvas through fullscreen and focus transitions. Pipeline preparation
 uses locally learned recipes; it cannot prepare effects never encountered before.
@@ -17,8 +19,9 @@ Where key-to-screen time goes, stage by stage, with what was measured and what w
 
 Layout:
 
-- `app/` — the SwiftUI Mac app: setup wizard, launch, settings, support and
-  in-app updates.
+- `app/` — the Recall 1.x Mac app (SwiftUI): setup wizard, launch, settings,
+  support and in-app updates. The Recall 2 app's code is not in this repository;
+  the engine, the setup worker and the build recipe it runs on are.
 - `scripts/` — portable runtime build pipeline, native setup worker sources,
   release packaging, and developer analysis tools.
 - `patches/` — the DXMT and Wine integration patches against pinned upstream commits.
@@ -26,32 +29,35 @@ Layout:
 - `config/` — DXMT profiles.
 - `licenses/` — upstream license texts.
 
-Good first places to look: `app/Sources/Brand.swift` for the app's name and
-links, `app/Sources/SetupService.swift` for the setup flow,
-`scripts/portable_setup.m` for the native worker, and `patches/` for the
-rendering and window-driver changes.
+Good first places to look: `scripts/portable_setup.m` for the native worker,
+`patches/` for the rendering and window-driver changes, and
+[BUILDING.md](BUILDING.md) for how both engines are built.
 
-## Quick start: build the app
+## Quick start: build the 1.x app
 
-To work on the Mac app (its screens, setup and settings), you don't need to
-build the Wine engine. Build the app around the engine from the matching Recall
-release. You need Apple's Command Line Tools (`xcode-select --install`), git and
-Python 3.10 or later.
+The app in `app/` is Recall 1.x's, as released in 1.6.7. You don't need to build
+the Wine engine to build it: build it around the engine from Recall 1.6.7. You
+need Apple's Command Line Tools (`xcode-select --install`), git and Python 3.10
+or later.
 
-1. Clone the repository. `main` matches the latest release; for an earlier one,
-   check out its tag, for example `git checkout v1.4.0`.
+1. Clone the repository and check out the 1.6.7 release. `main` carries the
+   engine source of the latest release; the tags up to `v1.6.7` hold the 1.x
+   releases, each with the app and engine source that belong together. The app
+   built from this tag names itself 1.6.3.
 
    ```sh
    git clone https://github.com/AsherJN/recall.git && cd recall
+   git checkout v1.6.7
    ```
 
-2. Copy the engine out of the Recall app of the same version. If the Recall you
-   have installed is a different version, download the matching one from
-   [Releases](https://github.com/AsherJN/recall/releases).
+2. Download Recall 1.6.7 from
+   [Releases](https://github.com/AsherJN/recall/releases/tag/v1.6.7), open the
+   disk image and copy the engine out of that app. Recall 2's engine does not fit
+   this app.
 
    ```sh
    mkdir -p runtime
-   cp /Applications/Recall.app/Contents/Resources/runtime.tar.gz runtime/
+   cp /Volumes/Recall/Recall.app/Contents/Resources/runtime.tar.gz runtime/
    ```
 
 3. Fetch the shader preparation source once. This clones DXMT at its pinned
@@ -67,21 +73,16 @@ Python 3.10 or later.
    python3 scripts/build_native_app.py --output runtime/build/Recall.app --workspace runtime/dxmt
    ```
 
-   The controller check's small Windows program is built with LLVM-MinGW
-   (`runtime/toolchains/llvm-mingw-20251216-ucrt-macos-universal`, the release named in
-   [BUILDING.md](BUILDING.md)). Without it the build goes on and that one check says this copy has
-   none; everything else works.
-
-5. Quit the installed Recall, then open your build with
-   `open runtime/build/Recall.app`. It uses the same data folder as the installed
-   app, so it sets up and plays the same way. To look at screens without touching
-   your installation, build with `--preview` and open it with
-   `open runtime/build/Recall.app --args --preview-state welcome`; its Preview menu
-   switches between screens and between light and dark appearance.
+5. To look at screens without touching your installation, build with `--preview`
+   and open it with `open runtime/build/Recall.app --args --preview-state welcome`;
+   its Preview menu switches between screens and between light and dark appearance.
+   A build without `--preview` uses the same data folder as an installed Recall.
+   Don't open one on a Mac with Recall 2 installed: the 1.x app can't run an
+   installation Recall 2 has set up.
 
 The build stops if the engine or the shader preparation source isn't the exact
 one this version of the app was tested with, and says what to fix. To try your
-own engine in a personal build, build it as [BUILDING.md](BUILDING.md) describes,
+own Rosetta engine in a personal build, build it as [BUILDING.md](BUILDING.md) describes,
 then set `runtimeArchive`, `runtimeVersion` and `runtimeSHA256` in
 `app/Resources/release.json` to match it. Don't share a build made that way.
 
@@ -93,6 +94,21 @@ Run the Mac app's setting/launch race regression with
 worker without changing an installed Recall environment.
 
 ## Contributing
+
+Engine changes are welcome as pull requests against `main`: the patches, the
+setup worker, the build scripts and their tests. If a change needs something in
+the Recall 2 app, such as a switch in Settings, describe in the pull request how
+you'd see it there. The change is tested, the switch is added to the app, and
+you are credited in the next release's notes. Ideas for the app itself are
+welcome as a
+[feature request](https://github.com/AsherJN/recall/issues/new?template=feature_request.yml)
+or in the [Recall Discord](https://discord.gg/pexasKezCn).
+
+To try a rendering change in the game, put your own `d3d11.dll` in an installed
+engine, as [BUILDING.md](BUILDING.md#the-fex-engine) describes. A pull request
+that adds a DXMT option also regenerates `app/Sources/RendererEngineSettings.swift`
+with `python3 scripts/renderer_settings.py`; `tests/test_renderer_settings.py`
+checks it.
 
 Keep changes focused, preserve upstream attribution, and describe relevant
 validation. Use synthetic fixtures for tests; never submit game files, installed
