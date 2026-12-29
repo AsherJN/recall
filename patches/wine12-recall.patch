@@ -12050,10 +12050,20 @@ index bf33b1d134d..967c3bb9d13 100644
      return TRUE;
  }
 diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
-index b317b1fc888..d67441ba6d4 100644
+index b317b1fc888..adf05bd104d 100644
 --- a/dlls/winemac.drv/keyboard.c
 +++ b/dlls/winemac.drv/keyboard.c
-@@ -439,10 +439,16 @@ static DWORD get_lcid(CFStringRef lang)
+@@ -396,6 +396,9 @@ static DWORD get_lcid(CFStringRef lang)
+     WCHAR str[10];
+     ULONG offset;
+ 
++    /* Recall: Traditional Chinese and Cantonese, which Overwatch's chat takes as Taiwan's. */
++    if (CFStringHasSuffix(lang, CFSTR("-Hant"))) lang = CFSTR("zh-TW");
++
+     if (!locale_table)
+     {
+         struct
+@@ -439,10 +442,16 @@ static DWORD get_lcid(CFStringRef lang)
      return locale->inotneutral ? entry->id : locale->idefaultlanguage;
  }
  
@@ -12072,7 +12082,7 @@ index b317b1fc888..d67441ba6d4 100644
  }
  
  /******************************************************************
-@@ -922,7 +928,7 @@ void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data)
+@@ -922,7 +931,7 @@ void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data)
  /***********************************************************************
   *              macdrv_send_keyboard_input
   */
@@ -12081,7 +12091,7 @@ index b317b1fc888..d67441ba6d4 100644
  {
      INPUT input;
  
-@@ -935,7 +941,8 @@ static void macdrv_send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned
+@@ -935,7 +944,8 @@ static void macdrv_send_keyboard_input(HWND hwnd, WORD vkey, WORD scan, unsigned
      input.ki.time           = time;
      input.ki.dwExtraInfo    = 0;
  
@@ -12091,7 +12101,7 @@ index b317b1fc888..d67441ba6d4 100644
  }
  
  
-@@ -997,6 +1004,8 @@ void macdrv_key_event(HWND hwnd, const macdrv_event *event)
+@@ -997,6 +1007,8 @@ void macdrv_key_event(HWND hwnd, const macdrv_event *event)
                  event->key.keycode, event->key.modifiers);
  
      thread_data->last_modifiers = event->key.modifiers;
@@ -12100,7 +12110,7 @@ index b317b1fc888..d67441ba6d4 100644
  
      if (event->key.keycode < ARRAY_SIZE(thread_data->keyc2vkey))
      {
-@@ -1009,13 +1018,20 @@ void macdrv_key_event(HWND hwnd, const macdrv_event *event)
+@@ -1009,13 +1021,20 @@ void macdrv_key_event(HWND hwnd, const macdrv_event *event)
      TRACE_(key)("keycode %hu converted to vkey 0x%X scan 0x%02x\n",
                  event->key.keycode, vkey, scan);
  
@@ -12123,7 +12133,7 @@ index b317b1fc888..d67441ba6d4 100644
  }
  
  
-@@ -1048,6 +1064,176 @@ void macdrv_keyboard_changed(const macdrv_event *event)
+@@ -1048,6 +1067,176 @@ void macdrv_keyboard_changed(const macdrv_event *event)
  }
  
  
