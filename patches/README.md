@@ -493,8 +493,10 @@ does:
   typing with an input method (#104): Windows programs see each Mac keyboard in its
   own language, where all of them used to have the Mac's, so Overwatch's chat takes
   Korean, Chinese and Japanese on a Mac in any language and its badge follows the
-  keyboard; a syllable in progress when the player switches keyboards is finished,
-  as on Windows, where it was sometimes lost; and no offer to download Mono or
+  keyboard, and Traditional Chinese and Cantonese ones, for which macOS names no
+  country, are Taiwan's (`tests/test_keyboard_language.py`); a syllable in progress
+  when the player switches keyboards is finished, as on Windows, where it was
+  sometimes lost; and no offer to download Mono or
   Gecko, which do not exist for this Wine;
 - two fixes to Wine 12 itself on ARM64EC: an x64 exception hook is given the right
   exception record, and an exception whose unwinding makes no progress ends the
