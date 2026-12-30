@@ -26,7 +26,7 @@
     },
     {
      "patch": "patches/wine12-recall.patch",
-     "sha256": "de965a970f70dd168f93206be2b86c41bc9589f797ab649519c34c502534a42b",
+     "sha256": "d1d0b32d5e00a72b875554f0c94f7d4596e67f2774d73f11be6c75c52ccbd95f",
      "applies_after": "patches/wine12-mac-port.patch",
      "license": "LGPL-2.1-or-later",
      "holds": "Recall's changes, and three pieces of CodeWeavers' CrossOver 26.3 Wine (LGPL), unchanged: the Xbox 360 controller driver, the Mac Edit menu and the Dock icon shape"

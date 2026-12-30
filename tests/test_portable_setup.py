@@ -58,13 +58,14 @@ class NativeSetup(unittest.TestCase):
         else:self.assertNotEqual(r.returncode,0,r.stdout)
         return [json.loads(line) for line in r.stdout.splitlines()]
 
-    def archive(self,version='v1',extra=(),corrupt=False,omit=()):
+    def archive(self,version='v1',extra=(),corrupt=False,omit=(),links={}):
         names=['bin/wine','bin/wineserver','config/dxmt.conf','lib/external/libd3dshared.dylib',
                'lib/wine/x86_64-unix/winemetal.so','lib/wine/x86_64-unix/winemac.so']
         names += ['lib/wine/'+arch+'/'+name for arch in ('x86_64-windows','i386-windows')
                   for name in ('winemac.drv','mountmgr.sys','nsiproxy.sys','kernel32.dll','ntdll.dll')]
         data={name:('fixture only '+name).encode() for name in names if name not in omit}
         manifest={'version':version,'files':{name:{'sha256':hashlib.sha256(content).hexdigest()} for name,content in data.items()}}
+        manifest['files'].update({name:{'symlink':to} for name,to in links.items()});extra=[*extra,*((name,'symlink',to) for name,to in links.items())]
         if corrupt:data[names[0]]=b'changed after manifest'
         data['runtime.json']=json.dumps(manifest).encode()
         target=self.base/(version+'-'+str(len(list(self.base.glob('*.tar.gz'))))+'.tar.gz')
@@ -183,6 +184,12 @@ class NativeSetup(unittest.TestCase):
                 self.call('install-runtime','--archive',archive,'--sha256',digest,'--version','v1',success=False)
                 self.assertFalse((self.base/'escaped').exists())
                 self.assertNotIn('active_runtime',self.call('status')[-1]['state'])
+
+    def test_an_engine_with_a_link_installs_into_a_new_folder_behind_a_link(self):
+        (self.base/'drive').mkdir();(self.base/'alias').symlink_to('drive')
+        self.root=self.base/'alias/Overwatch2Mac'  # not there yet, so its path is still the one through the link
+        self.install(links={'bin/wine64':'wine'})
+        self.call('verify')
 
     def test_symlink_parent_cannot_redirect_deferred_link_creation(self):
         archive,digest=self.archive(extra=[('alias','symlink','bin'),('alias/child','symlink','wine')])

@@ -133,6 +133,8 @@ def make(engine, identity=IDENTITY, timestamp=None):
             plist.write_bytes(plistlib.dumps(entitlements))
             args += ['--entitlements', plist]
         run(*args, bundle, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Wine starts the game through this link: Discord knows Overwatch only as overwatch.exe, Game Mode needs the .app.
+    bundle.with_suffix('.exe').symlink_to(bundle.name)
     check(engine)
     added = sorted(str(p.relative_to(engine)) for p in bundle.rglob('*') if p.is_file())
     if added != FILES:
@@ -145,6 +147,8 @@ def check(engine):
     engine = Path(engine)
     loader_app, bundle = engine / LOADER_APP, engine / BUNDLE
     run('codesign', '--verify', '--strict', '--deep', bundle)
+    if not bundle.with_suffix('.exe').samefile(bundle):
+        raise ValueError('Overwatch.exe is not a link to the game app')
     info = subprocess.run(['codesign', '-dvv', str(bundle)], capture_output=True, text=True).stderr
     if not re.search(r'^Identifier=' + re.escape(IDENTIFIER) + '$', info, re.M):
         raise ValueError('The game app is not signed with its identifier')

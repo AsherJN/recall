@@ -3,7 +3,10 @@
 published list of inputs must say the same thing. Nothing is downloaded or built."""
 import hashlib
 import json
+import os
 from pathlib import Path
+import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,6 +17,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import build_fex_engine  # noqa: E402
 import build_portable_dxmt  # noqa: E402
 import build_portable_runtime  # noqa: E402
+import fex_game_app  # noqa: E402
 
 INPUTS = json.loads((ROOT / 'docs/fex-engine-inputs.json').read_text())
 SOURCES = ROOT / 'docs/SOURCES.json'
@@ -74,6 +78,32 @@ class FexEngineInputs(unittest.TestCase):
     def test_every_patch_stays_under_the_repository_limit(self):
         for name in build_fex_engine.PATCHES:
             self.assertLess((ROOT / 'patches' / name).stat().st_size, 2 << 20, name)
+
+
+class GameApp(unittest.TestCase):
+    def test_wine_starts_overwatch_under_the_name_discord_knows(self):
+        """Discord's game list has Overwatch only as overwatch.exe; Game Mode needs a real .app folder."""
+        temp = tempfile.TemporaryDirectory(prefix='recall-game-app-')
+        self.addCleanup(temp.cleanup)
+        engine = Path(temp.name) / 'engine'
+        app = engine / fex_game_app.LOADER_APP
+        (app / 'Contents/MacOS').mkdir(parents=True)
+        (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(
+            {'CFBundleIdentifier': 'test.wine', 'CFBundleExecutable': 'wine', 'CFBundlePackageType': 'APPL'}))
+        (app / 'Contents/PkgInfo').write_text('APPL????')
+        (app / 'Contents/embedded.provisionprofile').write_text('test')
+        subprocess.run(['/usr/bin/clang', '-arch', 'arm64', '-x', 'c', '-', '-o', engine / fex_game_app.LOADER],
+                       input=b'int main(void) { return 0; }', check=True)
+        subprocess.run(['codesign', '--sign', '-', app], check=True, capture_output=True)
+        fex_game_app.make(engine, '-', 'none')
+        path, = re.findall(r'^\+.*"%s(/game-mode/%\.\*s[^"]*)"', (ROOT / 'patches/wine12-recall.patch').read_text(), re.M)
+        started = Path(f'{engine}/lib/wine' + path.replace('%.*s', 'Overwatch'))
+        self.assertTrue(os.access(started, os.X_OK))
+        self.assertEqual(started.parents[2].name, 'Overwatch.exe')
+        self.assertEqual(started.resolve().parents[2].name, 'Overwatch.app')
+        started.parents[2].unlink()
+        with self.assertRaises(FileNotFoundError):
+            fex_game_app.check(engine)
 
 
 class CopiedWorkspace(unittest.TestCase):
