@@ -2035,7 +2035,7 @@ index 4f05704221d..393edfbc59e 100644
 + * whose executable is the main executable of an app bundle that declares itself a game.
 + * WINE_GAME_MODE lists, by file name and separated by commas, the programs that start from such
 + * a bundle: for Overwatch.exe, a copy of the loader at
-+ * <dll_dir>/game-mode/Overwatch.app/Contents/MacOS/wine, signed like wine.app (its entitlements
++ * <dll_dir>/game-mode/Overwatch.exe/Contents/MacOS/wine, signed like wine.app (its entitlements
 + * and provisioning profile), so it starts with 4K pages like any other Wine process here.
 + * argv[1] stays the usual loader's path and becomes the new process's argv[0]; the copy finds
 + * ntdll.so through it (loader/main.c tries argv[0] after its own path). Any other program, or a
@@ -2062,7 +2062,7 @@ index 4f05704221d..393edfbc59e 100644
 +        if (!*end) goto done;
 +    }
 +    if (len > 4 && !strcasecmp( name + len - 4, ".exe" )) len -= 4;
-+    if (asprintf( &path, "%s/game-mode/%.*s.app/Contents/MacOS/wine", dll_dir, len, name ) < 0) goto done;
++    if (asprintf( &path, "%s/game-mode/%.*s.exe/Contents/MacOS/wine", dll_dir, len, name ) < 0) goto done;
 +    if (!access( path, X_OK ))
 +    {
 +        posix_spawnattr_init( &attr );

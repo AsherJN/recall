@@ -494,7 +494,9 @@ does:
   own language, where all of them used to have the Mac's, so Overwatch's chat takes
   Korean, Chinese and Japanese on a Mac in any language and its badge follows the
   keyboard; a syllable in progress when the player switches keyboards is finished,
-  as on Windows, where it was sometimes lost; and no offer to download Mono or
+  as on Windows, where it was sometimes lost; Overwatch started through
+  `lib/wine/game-mode/Overwatch.exe`, a link to its game app: Discord's game list has it
+  only under that name; and no offer to download Mono or
   Gecko, which do not exist for this Wine;
 - two fixes to Wine 12 itself on ARM64EC: an x64 exception hook is given the right
   exception record, and an exception whose unwinding makes no progress ends the

@@ -444,7 +444,7 @@ static void extract(NSString *archivePath, NSString *destination, void (^progres
         }
         for(NSArray *link in links) {
             NSString *resolved=[link[0] stringByResolvingSymlinksInPath];
-            if(![resolved hasPrefix:[destination stringByAppendingString:@"/"]])fail(@"archive_symlink_escapes_runtime");
+            if(![resolved hasPrefix:[[destination stringByResolvingSymlinksInPath] stringByAppendingString:@"/"]])fail(@"archive_symlink_escapes_runtime");
         }
     } @finally {archive_read_free(a);}
 }
